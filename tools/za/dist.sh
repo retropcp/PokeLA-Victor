@@ -10,6 +10,7 @@ cd "$(dirname "$0")/../.."
 unset INCLUDE LIB LIBPATH
 UCRT_DIR=""
 for candidate in \
+  "/ucrt64/bin" \
   "/d/a/_temp/setup-msys2/msys64/ucrt64/bin" \
   "/d/a/_temp/setup-msys2/ucrt64/bin" \
   "/c/msys64/ucrt64/bin" \
@@ -25,9 +26,9 @@ if [ -z "$UCRT_DIR" ]; then
 fi
 if [ -n "$UCRT_DIR" ]; then
   CLEAN_PATH=$(echo "$PATH" | tr ':' '\n' | grep -v -i "Program Files/LLVM" | grep -v -i "Windows Kits" | tr '\n' ':')
-  export PATH="$UCRT_DIR:$(dirname "$UCRT_DIR")/usr/bin:$CLEAN_PATH"
+  export PATH="$UCRT_DIR:${UCRT_DIR%/ucrt64/bin}/usr/bin:$CLEAN_PATH"
   echo "Using UCRT64 toolchain at: $UCRT_DIR"
-  echo "Clang binary: $(which clang)"
+  echo "Clang binary: $(command -v clang)"
 fi
 CURL_BIN="curl"
 command -v /c/Windows/System32/curl.exe >/dev/null 2>&1 && CURL_BIN="/c/Windows/System32/curl.exe"

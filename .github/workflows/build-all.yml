@@ -30,7 +30,7 @@ jobs:
           msystem: UCRT64
           update: false
           path-type: inherit
-          install: make nasm diffutils
+          install: make nasm diffutils unzip
 
       - name: Install MSYS2 UCRT64 Packages
         shell: msys2 {0}
@@ -41,6 +41,7 @@ jobs:
           for i in 1 2 3 4 5; do
             echo "Pacman install attempt $i..."
             if pacman -S --needed --noconfirm --disable-download-timeout \
+              unzip \
               mingw-w64-ucrt-x86_64-clang \
               mingw-w64-ucrt-x86_64-lld \
               mingw-w64-ucrt-x86_64-gcc \
@@ -71,33 +72,14 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Build Windows Package
-        shell: bash
+        shell: msys2 {0}
         run: |
-          unset INCLUDE LIB LIBPATH
-          UCRT_DIR=""
-          for candidate in \
-            "/d/a/_temp/setup-msys2/msys64/ucrt64/bin" \
-            "/d/a/_temp/setup-msys2/ucrt64/bin" \
-            "/c/msys64/ucrt64/bin" \
-            "/c/hostedtoolcache/windows/msys64/ucrt64/bin"; do
-            if [ -x "$candidate/clang.exe" ]; then
-              UCRT_DIR="$candidate"
-              break
-            fi
+          set -e
+          for tool in clang g++ make nasm python dotnet; do
+            command -v "$tool" || { echo "::error::Missing build tool $tool"; exit 127; }
           done
-          if [ -z "$UCRT_DIR" ]; then
-            UCRT_CLANG=$(find /d/a/_temp /c -maxdepth 5 -name "clang.exe" 2>/dev/null | grep -i "ucrt64/bin/clang.exe" | head -n 1 || true)
-            [ -n "$UCRT_CLANG" ] && UCRT_DIR=$(dirname "$UCRT_CLANG")
-          fi
-          if [ -n "$UCRT_DIR" ]; then
-            CLEAN_PATH=$(echo "$PATH" | tr ':' '\n' | grep -v -i "Program Files/LLVM" | grep -v -i "Windows Kits" | tr '\n' ':')
-            export PATH="$UCRT_DIR:$(dirname "$UCRT_DIR")/usr/bin:$CLEAN_PATH"
-            echo "Using UCRT64 toolchain at: $UCRT_DIR"
-            echo "Clang binary: $(which clang)"
-            clang --version
-          fi
-          export ZIP=1
-          bash tools/za/dist.sh
+          clang --version
+          ZIP=1 bash tools/za/dist.sh
 
       - name: Verify Output Zip
         shell: pwsh
