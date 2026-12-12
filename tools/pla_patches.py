@@ -110,6 +110,18 @@ def _pla_const_dt_sec(gen, a):
             f'  /* {a:#x}: movk w{reg}, #{0xbd08 if neg_xor else 0x3d08:#x}, lsl #16 -> dynamic dt */')
 
 
+def _pla_phase_step(gen, a):
+    """Preserve the two rates of the +0x328 phase accumulator relative to a 30 Hz frame."""
+    # 1/120 and 1/60 per original frame are dt/4 and dt/2. Scale the float
+    # exponent directly, since the frame clock always supplies normal positive floats.
+    shift = {0x7001d48930: 2, 0x7001d4983c: 1}[a]
+    lo, hi = struct.unpack_from('<II', gen.nso.image, a - 4 - gen.base)
+    assert lo == 0x52911128 and hi == (0x72a78108 if shift == 2 else 0x72a79108), hex(a)
+    return (f'{{ extern uint32_t rt_pla_dt_bits(void); '
+            f'c->x[8] = rt_pla_dt_bits() - ({shift}u << 23); }}'
+            f'  /* {a:#x}: phase += dt / {1 << shift} */')
+
+
 def _pla_vfx_dt_fcvt(gen, a):
     """Convert gfl::vfx::System::Update d0 (dt_ns / 16666666.0) to float s1 without integer truncation."""
     w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
@@ -187,6 +199,7 @@ def _pla_msg_typewriter_pace(gen, a):
 # - Character controller / movement / mounts: 0x7001983764 (dt helper), 0x7001982934..0x700257ce3c
 # - Time-of-day, weather, water/sky shader, credits timers: 0x7001d5d688, 0x7001b48a4c..93f8, 0x70029faf90, 0x70013b33a0
 _PLA_FIXED_DT_SITES = (
+    0x7000afbbc8,  # Vertical velocity change from 0x7001984fc8
     0x70013b33a0,  # Credits / Staffroll scroll timer ([x19, #0x48c])
     0x700167ff10,  # Elapsed timer ([x19, #0x190])
     0x70016832c4,  # Elapsed timer ([x20, #0x1a0])
@@ -197,8 +210,11 @@ _PLA_FIXED_DT_SITES = (
     0x700191d2bc,  # Battle effect/action duration / (1/30f) -> frame count
     0x7001982934,  # Character controller / Pokeball sweep displacement
     0x7001983764,  # Fixed-dt getter (used by gravity/displacement/velocity at 0x700252.., 0x70025a..)
+    0x7001984a74,  # Gravity scaled by [x19, #0xbe8], Y component
+    0x700198da90,  # Vertical motion step
     0x700198e024,  # Character angular/position integration
     0x700198ec70,  # Character rotation delta integration
+    0x7001a0b3b0,  # Scaled countdown [x19, #0x750]
     0x7001a0baf4,  # Character speed clamp integration
     0x7001a0bee8,  # Character velocity/displacement integration
     0x7001a0da24,  # Character angular step integration
@@ -206,10 +222,13 @@ _PLA_FIXED_DT_SITES = (
     0x7001a0f308,  # Character motion step arg
     0x7001a0f49c,  # Character motion step arg (w22)
     0x7001a0f560,  # Character motion scaled step arg
+    0x7001a158cc,  # Gravity scaled by [x19, #0xbe8], Y component
     0x7001a17b14,  # Character position += velocity * dt
     0x7001a17f40,  # Character deceleration integration
     0x7001a19108,  # Character blend/IK step
     0x7001a196c8,  # Character blend/IK step
+    0x7001aab5a8,  # Countdown [x19, #0x50]
+    0x7001aab5d8,  # Countdown [x19, #0x54]
     0x7001b47f60,  # Weather wetness fade-out [0] -= WeatherScale * dt (-1/30f)
     0x7001b47f98,  # Weather dirt fade-out [x19, #0x250] -= WeatherScale * dt (-1/30f)
     0x7001b47fd0,  # Weather snow fade-out [x19, #0x254] -= WeatherScale * dt (-1/30f)
@@ -222,6 +241,7 @@ _PLA_FIXED_DT_SITES = (
     0x700257ac34,  # Player/mount motion step
     0x700257c9f8,  # Player/mount speed integration
     0x700257ce3c,  # Player/mount displacement integration
+    0x70025ac3dc,  # Vertical velocity [x20, #0xcf0] before damping
     0x7002795234,  # Havok AI navigation (hkaiWorld::stepWorld fixed 1/30f override)
     0x70029faf90,  # WaterCurrentTime / Sky shader time accumulator
     0x7002af25f8,  # Havok physics (hknpWorld fixed 1/30f override)
@@ -306,6 +326,8 @@ def pla_patches(build):
             0x7001e21dd8: _pla_inv_dt_freg,
             0x700254a8f0: _pla_inv_dt_freg,
             0x70025543dc: _pla_inv_dt_freg,
+            0x7001d48930: _pla_phase_step,
+            0x7001d4983c: _pla_phase_step,
             0x7002b90040: _pla_vfx_dt_fcvt,
             0x7002b90048: _pla_vfx_skip_scvtf,
         }

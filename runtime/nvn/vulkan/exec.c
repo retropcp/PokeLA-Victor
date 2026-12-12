@@ -3559,7 +3559,7 @@ static VkSpan rscale_dedupe(int sg, const float rs[66][4], int nt) {
 #define SNAP_HALF (8ull << 20)
 #define SNAP_RING (2 * SNAP_HALF)
 enum { RS_PROBE, RS_COPY, RS_PLACE };
-typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
+typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq, vertex_frame; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
 static RangeState rs_tab[512];
 static uint64_t rs_store_frame[512];  // (watch: the frame of the previous CPU write seen on a range's own pages)
 static int nrs, nrs_cs_copy;
@@ -3586,6 +3586,11 @@ static uint64_t range_hash(uint64_t addr, uint64_t size) {
     const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
     uint64_t h = 1469598103934665603ull, n = size / 8;
     for (uint64_t i = 0; i < n; i++) h = (h ^ w[i]) * 1099511628211ull;
+    if (size & 7) {
+        uint64_t tail = 0;
+        memcpy(&tail, (const uint8_t *)w + n * 8, size & 7);
+        h = (h ^ tail) * 1099511628211ull;
+    }
     return h;
 }
 static void snap_ring_import_tail(void);  // (with the lazy chunks below)
@@ -3748,7 +3753,7 @@ static void rs_release_unused(uint64_t f) {  // (every 600 frames) copies of ent
     if (f - last < 600) return;
     last = f;
     bool changed = false;
-    for (int i = 0; i < nrs; i++) if (rs_tab[i].copy && f - rs_tab[i].frame > 600) {
+    for (int i = 0; i < nrs; i++) if (rs_tab[i].copy && f - rs_tab[i].frame > 600 && f - rs_tab[i].vertex_frame > 600) {
         rs_tab[i].copy = rs_tab[i].pristine = rs_tab[i].gpu_seq = 0;
         changed = true;
     }
@@ -4071,7 +4076,8 @@ static void snap_note_cs_store(void) {
         uint64_t eff = sb_eff[5][i].addr;
         if (!eff || eff == st.sbuf[5][i].addr) continue;
         for (int k = 0; k < nrs; k++)
-            if (rs_tab[k].cs_bound && rs_tab[k].copy == eff) rs_tab[k].gpu_seq = seq;
+            if (rs_tab[k].cs_bound && rs_tab[k].copy && eff >= rs_tab[k].copy &&
+                eff - rs_tab[k].copy < rs_tab[k].size) rs_tab[k].gpu_seq = seq;
     }
 }
 
@@ -4088,19 +4094,40 @@ static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
         RangeState *e = &rs_tab[i];
         if (!e->cs_bound || e->mode != RS_COPY || !e->copy) continue;
         if (addr < e->addr || addr >= e->addr + e->size) continue;
-        if (addr + size <= e->addr + e->size) { if (!best || e->frame >= best->frame) best = e; }
+        if (addr + size <= e->addr + e->size) {
+            // Prefer a stream's own binding over an enclosing allocation on a tie.
+            if (!best || e->frame > best->frame ||
+                (e->frame == best->frame && e->addr > best->addr)) best = e;
+        }
         else if (!ext || e->frame >= ext->frame) ext = e;
     }
-    if (best) { *snapped = true; return best->copy + (addr - best->addr); }
+    extern uint64_t renderer_exec_frame(void);
+    uint64_t f = renderer_exec_frame();
+    if (best) {
+        // A former compute output can be streamed by the CPU for many frames
+        // without another storage bind. Check it once per vertex-only frame.
+        // Keep the storage bind timestamp separate for overlapping ranges.
+        if (best->frame != f && best->vertex_frame != f) {
+            uint64_t h = range_hash(best->addr, best->size);
+            if (h != best->hash) {
+                if (!rs_copy_make(best, h, best->size)) return addr;
+                if (getenv("LARECOMP_LOG_BINDS"))
+                    LOG("[snap] %llx+%llu refreshed on vertex/index read (frame %llu)\n",
+                        (unsigned long long)best->addr, (unsigned long long)best->size, (unsigned long long)f);
+            }
+            best->vertex_frame = f;
+        }
+        *snapped = true;
+        return best->copy + (addr - best->addr);
+    }
     if (!ext) return addr;
     uint64_t need = addr + size - ext->addr;
     if (need > SNAP_HALF / 2) return addr;
-    extern uint64_t renderer_exec_frame(void);
     uint64_t old_size = ext->size, old_copy = ext->copy;
     ext->size = need;
-    ext->frame = renderer_exec_frame();
     uint64_t c = rs_copy_make(ext, range_hash(ext->addr, need), old_size);
     if (!c) { ext->size = old_size; return addr; }  // (no room in the ring now: the original, as before)
+    ext->vertex_frame = f;
     if (sb_eff_on)  // (the draw's storage slots that bind the old copy read the grown one - its bytes include it)
         for (int s = 0; s < 6; s++)
             for (int i = 0; i < 16; i++)
