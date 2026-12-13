@@ -1608,7 +1608,10 @@ static void vk_end_pass_at(int line) {
         char path[256];
         static uint64_t debug_pass_frame = ~0ull;
         static int multi = -1;
-        if (multi < 0) multi = ENV("LARECOMP_DEBUG_FRAMES") != NULL;
+        if (multi < 0) {
+            mkdir("build", 0755);
+            multi = ENV("LARECOMP_DEBUG_FRAMES") != NULL;
+        }
         if (multi && renderer_present_count() != debug_pass_frame) { debug_pass_frame = renderer_present_count(); debug_pass_no = 0; }
         if (multi) snprintf(path, sizeof path, "build/pass_%llu_%03d.png", (unsigned long long)debug_pass_frame, debug_pass_no++);
         else snprintf(path, sizeof path, "build/pass_%03d.png", debug_pass_no++);
@@ -3563,7 +3566,8 @@ typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq, vert
 static RangeState rs_tab[512];
 static uint64_t rs_store_frame[512];  // (watch: the frame of the previous CPU write seen on a range's own pages)
 static int nrs, nrs_cs_copy;
-static _Atomic int snap_state = -1;  // -1 not decided (the heap / physical window not set up yet), 0 off, 1 on
+enum { SNAP_OFF, SNAP_STORAGE, SNAP_UNIFORMS_ONLY };
+static _Atomic int snap_state = -1;  // undecided until the heap / physical window is set up
 static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t snap_base;         // offset from snap_win_base() of the ring (on)
 static uint64_t snap_off;          // used bytes of the current half
@@ -3575,10 +3579,20 @@ static Range sb_eff[6][16];        // the current draw's / dispatch's storage ta
 static bool sb_eff_on;
 static inline const Range *sbufs(int stage) { return sb_eff_on ? sb_eff[stage] : st.sbuf[stage]; }
 static inline uint64_t snap_win_base(void) { return gwin()->phys ? gwin_base : HEAP_BASE; }
+// Most vertex streams are outside all compute snapshots. Reject them without
+// walking the storage table on every vertex and index bind.
+static uint64_t rs_cs_lo, rs_cs_hi;
 static void rs_sync_cs_copy(void) {
+    rs_cs_lo = ~0ull;
+    rs_cs_hi = 0;
     int c = 0;
-    for (int i = 0; i < nrs; i++)
-        if (rs_tab[i].cs_bound && rs_tab[i].mode == RS_COPY && rs_tab[i].copy) c++;
+    for (int i = 0; i < nrs; i++) {
+        const RangeState *e = &rs_tab[i];
+        if (!e->cs_bound || e->mode != RS_COPY || !e->copy) continue;
+        if (e->addr < rs_cs_lo) rs_cs_lo = e->addr;
+        if (e->addr + e->size > rs_cs_hi) rs_cs_hi = e->addr + e->size;
+        c++;
+    }
     nrs_cs_copy = c;
 }
 
@@ -3595,9 +3609,9 @@ static uint64_t range_hash(uint64_t addr, uint64_t size) {
 }
 static void snap_ring_import_tail(void);  // (with the lazy chunks below)
 // Decided once the game's heap (SetHeapSize) or physical window (MapPhysicalMemory) is set up: the ring follows it.
-static bool snap_on(void) {
+static int snap_mode(void) {
     int s = atomic_load_explicit(&snap_state, memory_order_acquire);
-    if (s >= 0) return s != 0;
+    if (s >= 0) return s;
     pthread_mutex_lock(&snap_lock);
     s = atomic_load_explicit(&snap_state, memory_order_relaxed);
     if (s < 0) {
@@ -3605,7 +3619,9 @@ static bool snap_on(void) {
         uint64_t heap = kernel_heap_size();
         if (phys || heap) {
             const char *e = getenv("LARECOMP_OVERLAP_SNAP");
-            int on = (!e || atoi(e) != 0) && overlap_on();
+            // Compute uniforms outside the physical pool need a GPU-visible
+            // address even when the user disables storage snapshots or overlap.
+            int on = (!e || atoi(e) != 0) && overlap_on() ? SNAP_STORAGE : (phys ? SNAP_UNIFORMS_ONLY : SNAP_OFF);
             if (on) {
                 if (phys) {
                     if (!gwin_max || gwin_base + gwin_max + SNAP_RING > GUEST_HI ||
@@ -3615,7 +3631,7 @@ static bool snap_on(void) {
                     } else {
                         snap_base = gwin_max;
                         plat_commit(gwin_base + snap_base, SNAP_RING);
-                        LOG("[vk] storage buffers the CPU rewrites: copies at %llx (%llu MB ring after the physical window)\n",
+                        LOG("[vk] compute uniform staging at %llx (%llu MB ring after the physical window)\n",
                             (unsigned long long)(gwin_base + snap_base), (unsigned long long)(SNAP_RING >> 20));
                     }
                 } else {
@@ -3636,9 +3652,10 @@ static bool snap_on(void) {
         } else s = 0;
     }
     pthread_mutex_unlock(&snap_lock);
-    return s != 0;
+    return s;
 }
-static uint64_t snap_ring_end(void) { return snap_on() ? snap_base + SNAP_RING : 0; }  // (window offset; 0: no ring)
+static bool snap_on(void) { return snap_mode() == SNAP_STORAGE; }
+static uint64_t snap_ring_end(void) { return snap_mode() ? snap_base + SNAP_RING : 0; }  // (window offset; 0: no ring)
 static void snap_reset(void) {  // (vk_exec_reset: a reboot - the heap is set up again, its pages replaced)
     atomic_store_explicit(&snap_state, -1, memory_order_release);
     snap_base = snap_off = 0;
@@ -4088,7 +4105,7 @@ static void snap_note_cs_store(void) {
 // built from it before this runs.
 static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
     *snapped = false;
-    if (!nrs_cs_copy || !snap_on() || !addr || !size) return addr;
+    if (!nrs_cs_copy || addr < rs_cs_lo || addr >= rs_cs_hi || !size || !snap_on()) return addr;
     RangeState *best = NULL, *ext = NULL;  // (best: holds the whole read; ext: holds its start, the read runs past it)
     for (int i = 0; i < nrs; i++) {
         RangeState *e = &rs_tab[i];
@@ -4166,6 +4183,39 @@ static VkSpan drv_dedupe(int stage, uint64_t size) {
     return s;
 }
 
+// Compute shaders fetch some uniforms through addresses in driver cbuf 0
+// (0x210 + 16 * slot). PLA keeps these in a different allocation from its
+// storage buffers. An out-of-window load returns zero, including the particle
+// count and time step. Stage the complete blocks together for this dispatch.
+// The ring retires them with the submission. Never change the NVN bindings.
+static void stage_compute_uniforms(uint64_t ub[16][2]) {
+    if (!gwin()->phys || !snap_ring_end()) return;
+    uint64_t lo, len;
+    gmem_window_get(&lo, &len);
+    uint64_t base = gwin_base + lo, need = 0;
+    unsigned mask = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t a = ub[i][0], n = ub[i][1];
+        if (!a || !n || n > 65536 || a > GUEST_HI - n) continue;
+        if (a >= base && n <= len && a - base <= len - n) continue;
+        if (!kernel_guest_mapped(a, n)) continue;
+        mask |= 1u << i;
+        need += (n + 255) & ~255ull;
+    }
+    if (!mask) return;
+    uint64_t dst = ring_take(need);
+    if (!dst) return;
+    for (int i = 0; i < 16; i++) if (mask & (1u << i)) {
+        uint64_t a = ub[i][0], n = ub[i][1];
+        memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)a, n);
+        if (g_debug_frame)
+            LOG("[cs-ubo] slot %d %llx+%llu -> %llx\n", i, (unsigned long long)a,
+                (unsigned long long)n, (unsigned long long)dst);
+        ub[i][0] = dst;
+        dst += (n + 255) & ~255ull;
+    }
+}
+
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
@@ -4184,6 +4234,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         for (int i = 0; i < 16; i++) key.sb[i][0] = sb[i].addr, key.sb[i][1] = sb[i].size;
         if (stage == 5) {
             for (int i = 0; i < 16; i++) key.ub[i][0] = st.ubuf[5][i].addr, key.ub[i][1] = st.ubuf[5][i].size;
+            // Include the staged addresses in the descriptor reuse key.
+            if (si->uses_gmem) stage_compute_uniforms(key.ub);
             key.g[0] = gx, key.g[1] = gy, key.g[2] = gz;
         }
         static struct { uint64_t seq; __typeof__(key) key; VkSpan span; } last[3];
@@ -4206,7 +4258,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             drv[0x200 / 4] = gx; drv[0x204 / 4] = gy; drv[0x208 / 4] = gz;
             for (int i = 0; i < 16; i++) {
                 uint32_t *u = &drv[(0x210 + 16 * i) / 4];
-                u[0] = (uint32_t)st.ubuf[5][i].addr; u[1] = (uint32_t)(st.ubuf[5][i].addr >> 32); u[2] = (uint32_t)st.ubuf[5][i].size;
+                u[0] = (uint32_t)key.ub[i][0]; u[1] = (uint32_t)(key.ub[i][0] >> 32); u[2] = (uint32_t)key.ub[i][1];
                 uint32_t *e = &drv[(0x310 + 16 * i) / 4];
                 e[0] = (uint32_t)sb[i].addr; e[1] = (uint32_t)(sb[i].addr >> 32); e[2] = (uint32_t)sb[i].size;
             }
@@ -4388,7 +4440,8 @@ static void gmem_window_get(uint64_t *lo, uint64_t *len) {
     pthread_once(&once, gmem_window_init);
     uint64_t w = gmem_window;
     if (w && w < (1ull << 30) && !ENV("LARECOMP_VK_GMEM_WINDOW") && kernel_heap_size()) w = 1ull << 30;
-    uint64_t end = gwin()->phys && snap_on() ? snap_ring_end() : gwin_max;
+    uint64_t end = gwin()->phys ? snap_ring_end() : 0;
+    if (!end) end = gwin_max;
     if (!w || !gwin()->phys || end <= w) { *lo = 0; *len = end; return; }
     *lo = (end - w) & ~0xFFFFFull;
     *len = end - *lo;
@@ -6182,8 +6235,10 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
         *off = o - ((uint64_t)k << gc_shift);
         return true;
     }
-    uint64_t want = gmem_want_end();
-    if (addr + size > gwin_base + gmem_lo + gmem_size && want != gmem_tried) { gmem_tried = want; gmem_info(); }
+    if (addr + size > gwin_base + gmem_lo + gmem_size) {
+        uint64_t want = gmem_want_end();
+        if (want != gmem_tried) { gmem_tried = want; gmem_info(); }
+    }
     if (!snapped && gmem_lo && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
     if (!GM_IN(addr, size)) return false;
     if (!snapped && vcache_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
@@ -8064,6 +8119,14 @@ static void draw_(CmdRec *r, bool indexed) {
             VkBuffer dbuf;
             VkDeviceSize doff;
             if (v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff)) {
+                if (g_debug_frame && st.nstream >= 5 && vl.stride[s] == 16) {
+                    if (dbuf == gmem_buf)
+                        LOG("[vertex-source] slot=%d guest=%llx effective=%llx\n", s,
+                            (unsigned long long)v.addr, (unsigned long long)(gwin_base + gmem_lo + doff));
+                    else
+                        LOG("[vertex-source] slot=%d guest=%llx separate buffer offset=%llx\n", s,
+                            (unsigned long long)v.addr, (unsigned long long)doff);
+                }
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
@@ -8196,6 +8259,8 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
     for (int s = 0; s < st.nstream && s < 16; s++)
         if (st.vbuf[s].addr) LOG(" %d:%llx+%llx/%u", s, (unsigned long long)st.vbuf[s].addr, (unsigned long long)st.vbuf[s].size, st.stream[s][0]);
     LOG("\n");
+    LOG("[draw]   first=%llu base_instance=%llu\n", (unsigned long long)r->x[1],
+        (unsigned long long)r->x[indexed ? 5 : 3]);
     if (ENV("LARECOMP_DEBUG_DATA")) {  // vertex streams 0-1 and fragment cbufs: the first floats
         for (int s = 0; s < 2; s++) {
             if (!st.vbuf[s].addr) continue;
