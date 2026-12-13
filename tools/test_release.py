@@ -31,7 +31,12 @@ def test_release():
             assert "FILEVERSION " + tag[1:].replace(".", ",") + ",0" in rc
     repo = "retropcp/PokeLA-Victor"
     assert f'VICTOR_REPOSITORY "{repo}"' in (root / "runtime/project.h").read_text()
-    assert "github.com/" + repo + "/releases/latest" in (root / "README.md").read_text(encoding="utf-8")
+    for file in ("README.md", ".github/RELEASE_NOTES.md", ".github/ISSUE_TEMPLATE/bug_report.yml"):
+        assert "github.com/" + repo + "/releases" in (root / file).read_text(encoding="utf-8")
+    for script in ("dist.sh", "dist-linux.sh"):
+        package = (root / "tools/za" / script).read_text(encoding="utf-8")
+        assert "cp docs/icon/icon.svg" in package
+        assert "README.pt-BR" not in package
 
 
 if __name__ == "__main__":

@@ -1,3 +1,9 @@
+## PokeLA-Victor for Windows and Linux
+
+The launcher and settings are in English. The port requests English from the game and preserves your existing save data. Open the [project guide](https://github.com/retropcp/PokeLA-Victor#quick-start) for setup instructions.
+
+If you used an earlier build from another repository, download this version manually once. Future update notices point to [RetroPCP releases](https://github.com/retropcp/PokeLA-Victor/releases).
+
 ## Downloads
 
 - **Windows x64** — Extract `PokeLA-Victor-windows-x64.zip` into a writable folder and run `PokeLA-Victor.exe`.
