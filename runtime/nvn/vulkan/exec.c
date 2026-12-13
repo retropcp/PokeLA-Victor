@@ -72,6 +72,7 @@ static _Atomic int stat_compiles;
 static uint64_t op_counts[CMD_COUNT];
 bool g_debug_frame;
 static char stats_text[2048];
+static uint64_t stat_xfb_outside;
 void vk_collect_dead(void);
 
 // ================================================================== submissions
@@ -1310,13 +1311,15 @@ const char *renderer_stats(void) {
     }
     snprintf(stats_text, sizeof stats_text,
              "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, wait %.0fms, compile %d, fbcopy %llu, upload %.1fMB, "
-             "vertices %.0fMB cached %.0fMB host, xfb sessions %llu, scene waits %.0fms, deferred %llu, snap %lluKB/%llu",
+             "vertices %.0fMB cached %.0fMB host, xfb sessions %llu, scene waits %.0fms, deferred %llu, snap %lluKB/%llu, xfb outside %llu",
              (unsigned long long)stat_draws, (unsigned long long)stat_skipped, (unsigned long long)stat_passes,
              (unsigned long long)stat_dispatches, (unsigned long long)stat_flushes, (double)stat_wait_ns / 1e6,
              atomic_exchange(&stat_compiles, 0), (unsigned long long)stat_feedback_copies, (double)stat_upload_bytes / 1048576.0,
              (double)stat_vtx_cached / 1048576.0, (double)stat_vtx_host / 1048576.0, (unsigned long long)stat_xfb_sessions,
              (double)stat_scene_wait_ns / 1e6, (unsigned long long)__atomic_exchange_n(&stat_deferred, 0, __ATOMIC_RELAXED),
-             (unsigned long long)(stat_snap_bytes >> 10), (unsigned long long)stat_snap_copies);  // (overlap: SyncWaits returned early; storage copies made)
+             (unsigned long long)(stat_snap_bytes >> 10), (unsigned long long)stat_snap_copies,
+             (unsigned long long)stat_xfb_outside);
+    stat_xfb_outside = 0;
     stat_scene_wait_ns = 0;
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     stat_vtx_cached = stat_vtx_host = stat_xfb_sessions = 0;
@@ -5447,15 +5450,18 @@ static VkDescriptorBufferInfo gfast_info(void) {
 // 96 MB below covers the whole arena (0 slow draws, 0.42 ms a frame, 51.8 -> 57.2 fps). It costs 128 MB of
 // device-local memory. On smaller NVIDIA cards PLA can still cover both segments
 // with 96 MiB placed 76 MiB below the first buffer (Floaro Main Street, GTX 1660 SUPER).
+// The first buffer varied by 13 MiB between Jubilife sessions. Leave extra
+// room on both sides when the device-local budget allows it.
 // LARECOMP_XM_SIZE_MB / LARECOMP_XM_BELOW_MB override the automatic choice.
 #define XM_SIZE_MB 64u
 #define XM_BELOW_MB 16u
 #define XM_PLA_SIZE_MB 96u
 #define XM_PLA_BELOW_MB 76u
 #define XM_PLA_MIN_FREE (1ull << 30)
+#define XM_PLA_BIG_MIN_FREE (2ull << 30)
 #define XM_BIG_SIZE_MB 128u
 #define XM_BIG_BELOW_MB 96u
-#define XM_BIG_MIN_FREE (8ull << 30)  // (device-local budget this process must have left to ask for 128 MB)
+#define XM_BIG_MIN_FREE (8ull << 30)  // default for other titles and devices
 #define XM_CHUNK 256ull
 static VkBuffer xm_buf;
 static bool xm_try_smaller;
@@ -5519,11 +5525,14 @@ static void xm_window(void) {
             if ((mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && b[i].budget > b[i].usage &&
                 b[i].budget - b[i].usage > room)
                 room = b[i].budget - b[i].usage;
-        if (room >= XM_BIG_MIN_FREE && g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_BIG_SIZE_MB << 20))
+        bool pla = g_program_id == 0x01001f5010dfa000ull && g_vk.props.vendorID == 0x10de &&
+                   g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        if (room >= (pla ? XM_PLA_BIG_MIN_FREE : XM_BIG_MIN_FREE) &&
+            g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_BIG_SIZE_MB << 20)) {
             xm_size = (uint64_t)XM_BIG_SIZE_MB << 20, xm_below = (uint64_t)XM_BIG_BELOW_MB << 20;
-        else if (g_program_id == 0x01001f5010dfa000ull && g_vk.props.vendorID == 0x10de &&
-                 g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-                 room >= XM_PLA_MIN_FREE && g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_PLA_SIZE_MB << 20)) {
+            xm_try_smaller = pla;
+        } else if (pla && room >= XM_PLA_MIN_FREE &&
+                   g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_PLA_SIZE_MB << 20)) {
             xm_size = (uint64_t)XM_PLA_SIZE_MB << 20;
             xm_below = (uint64_t)XM_PLA_BELOW_MB << 20;
             xm_try_smaller = true;
@@ -5535,6 +5544,13 @@ static void xm_window(void) {
         xm_below = (uint64_t)XM_BELOW_MB << 20;
     LOG("[vk] transform feedback mirror: %llu MB, %llu MB below the first buffer\n",
         (unsigned long long)(xm_size >> 20), (unsigned long long)(xm_below >> 20));
+}
+
+static void xm_shrink(void) {
+    bool big = xm_size == ((uint64_t)XM_BIG_SIZE_MB << 20);
+    xm_size = (uint64_t)(big ? XM_PLA_SIZE_MB : XM_SIZE_MB) << 20;
+    xm_below = (uint64_t)(big ? XM_PLA_BELOW_MB : XM_BELOW_MB) << 20;
+    xm_try_smaller = big;
 }
 
 // The mirror and the heap differ by a fixed offset. Keep their pending
@@ -5567,11 +5583,10 @@ static bool xm_prepare(void) {
                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VkResult allocated = vmaCreateBuffer(g_vk.vma, &bi, &ai, &xm_buf, &xm_mem, NULL);
-        if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY && xm_try_smaller && !xm_lo && !xm_written) {
-            xm_try_smaller = false;
-            bi.size = xm_size = (uint64_t)XM_SIZE_MB << 20;
-            xm_below = (uint64_t)XM_BELOW_MB << 20;
-            LOG("[vk] transform feedback mirror: retrying with 64 MiB\n");
+        while (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY && xm_try_smaller && !xm_lo && !xm_written) {
+            xm_shrink();
+            bi.size = xm_size;
+            LOG("[vk] transform feedback mirror: retrying with %llu MiB\n", (unsigned long long)(xm_size >> 20));
             allocated = vmaCreateBuffer(g_vk.vma, &bi, &ai, &xm_buf, &xm_mem, NULL);
         }
         if (allocated != VK_SUCCESS) { xm_buf = VK_NULL_HANDLE; return false; }
@@ -5589,7 +5604,11 @@ static bool xm_prepare(void) {
             xm_lo = lo < gwin_base || !lo ? gwin_base : lo;
             LOG("[vk] transform feedback mirror at %llx (+%llu MB)\n", (unsigned long long)xm_lo, (unsigned long long)(xm_size >> 20));
         }
-        if ((xfb_addr[b] & 3) || !xm_inside(xfb_addr[b], xfb_size[b])) return false;
+        if (xfb_addr[b] & 3) return false;
+        if (!xm_inside(xfb_addr[b], xfb_size[b])) {
+            stat_xfb_outside++;
+            return false;
+        }
         if (!GM_IN(xfb_addr[b], xfb_size[b])) {  // (also with the whole heap imported: the mirror may reach past its end)
             static int nl;
             if (nl++ < 8) LOG("[gmem] transform feedback buffer %llx is outside the import window\n", (unsigned long long)xfb_addr[b]);
@@ -6551,7 +6570,8 @@ typedef struct SetCache { uint64_t seq; uint32_t view_gen, ds_gen; int n; VkDesc
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[RECOLOUR_TINT_FLOATS], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
-    VkWriteDescriptorSet w[MAX_BIND];
+    // Record only the binding and type until we know a descriptor update is needed.
+    SetEnt e[MAX_BIND];
     VkDescriptorBufferInfo bi[MAX_BIND];
     VkDescriptorImageInfo ii[MAX_BIND];
     uint32_t dbind[MAX_BIND], doff[MAX_BIND];
@@ -6580,8 +6600,8 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
-        w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding,
-                                      .descriptorCount = 1, .descriptorType = b->type};
+        e[n].binding = b->binding;
+        e[n].type = (uint32_t)b->type;
         if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
             int ti = (int)b->binding - 32;
             float sc[2], fr[2]; uint32_t wh[2];
@@ -6596,14 +6616,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                 tex_wh[sg][ti][0] = wh[0]; tex_wh[sg][ti][1] = wh[1];
                 tex_fr[sg][ti][0] = fr[0]; tex_fr[sg][ti][1] = fr[1];
             }
-            w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
-            w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info()
                   : b->binding == XFB_BUFFER_INDEX && xm_draw ? (VkDescriptorBufferInfo){xm_buf, 0, xm_size} : gmem_info();
-            w[n].pBufferInfo = &bi[n];
         } else {
             continue;  // rscale / tint: written below, once the textures (and their scales) are known
         }
@@ -6612,8 +6629,8 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set || !is_ubo(b->type) || (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX)) continue;
-        w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding,
-                                      .descriptorCount = 1, .descriptorType = b->type};
+        e[n].binding = b->binding;
+        e[n].type = (uint32_t)b->type;
         if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
             bi[n] = ubo_span(vk_transient_copy(gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
         } else if (b->binding == 18) {
@@ -6626,15 +6643,14 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             float zero[RECOLOUR_TINT_FLOATS] = {0};
             bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, sizeof zero, 256), sizeof zero);
         }
-        w[n].pBufferInfo = &bi[n];
         n++;
     }
     // dynamic buffers: the offset moves to the bind (the descriptor keeps buffer and range)
     for (int i = 0; i < n; i++)
-        if (w[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+        if (e[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             int j = nd++;  // (insertion by binding: the order vkCmdBindDescriptorSets takes the offsets in)
-            while (j > 0 && dbind[j - 1] > w[i].dstBinding) { dbind[j] = dbind[j - 1]; doff[j] = doff[j - 1]; j--; }
-            dbind[j] = w[i].dstBinding;
+            while (j > 0 && dbind[j - 1] > e[i].binding) { dbind[j] = dbind[j - 1]; doff[j] = doff[j - 1]; j--; }
+            dbind[j] = e[i].binding;
             doff[j] = (uint32_t)bi[i].offset;
             bi[i].offset = 0;
         }
@@ -6645,15 +6661,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     }
     extern uint32_t vk_view_gen;
     SetCache *c = NULL;
-    SetEnt e[MAX_BIND];
     if (p->reuse && set < 2) {  // the same contents as this program's last set of this index: bind that one again
         if (!p->scache[set]) p->scache[set] = calloc(1, sizeof *p->scache[set]);
         c = p->scache[set];
-        memset(e, 0, (size_t)n * sizeof e[0]);  // (padding: compared with memcmp)
+        _Static_assert(sizeof(SetEnt) == 32, "descriptor keys must have no padding");
         for (int i = 0; i < n; i++) {
-            e[i].binding = w[i].dstBinding;
-            e[i].type = (uint32_t)w[i].descriptorType;
-            if (w[i].pImageInfo) {
+            if (e[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                 e[i].a = (uint64_t)(uintptr_t)ii[i].sampler; e[i].b = (uint64_t)(uintptr_t)ii[i].imageView; e[i].c = (uint64_t)ii[i].imageLayout;
             } else {
                 e[i].a = (uint64_t)(uintptr_t)bi[i].buffer; e[i].b = bi[i].offset; e[i].c = bi[i].range;
@@ -6666,7 +6679,13 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         }
     }
     VkDescriptorSet ds = vk_alloc_set(layout);
-    for (int i = 0; i < n; i++) w[i].dstSet = ds;
+    VkWriteDescriptorSet w[MAX_BIND];
+    for (int i = 0; i < n; i++) {
+        bool image = e[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+                                      .dstBinding = e[i].binding, .descriptorCount = 1, .descriptorType = (VkDescriptorType)e[i].type,
+                                      .pImageInfo = image ? &ii[i] : NULL, .pBufferInfo = image ? NULL : &bi[i]};
+    }
     if (n) rec_UpdateDescriptorSets((uint32_t)n, w);
     prof_sets_new++;
     if (c) {
