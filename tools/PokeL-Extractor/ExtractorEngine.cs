@@ -54,24 +54,24 @@ public class ExtractorEngine
         {
             try
             {
-                OnLog?.Invoke(LogType.Info, "Iniciando processo de extração e mesclagem...");
+                OnLog?.Invoke(LogType.Info, "Starting extraction...");
 
                 if (keySet.HeaderKey.IsZeros())
                 {
-                    OnLog?.Invoke(LogType.Error, "O prod.keys não possui header_key válida. Certifique-se de que é um dump completo.");
+                    OnLog?.Invoke(LogType.Error, "The header_key in prod.keys is invalid or missing.");
                     return false;
                 }
 
                 var selectedPkgs = packages.Where(p => p.IsSelected).ToList();
                 if (selectedPkgs.Count == 0)
                 {
-                    OnLog?.Invoke(LogType.Warning, "Nenhum pacote selecionado para extração.");
+                    OnLog?.Invoke(LogType.Warning, "No packages selected.");
                     return false;
                 }
 
                 Directory.CreateDirectory(outDir);
 
-                // 1. Coleta todas as NCAs de todos os pacotes selecionados
+                // Collect NCAs from the selected packages.
                 var ncas = new List<(Nca nca, string name, string pkgPath)>();
                 var openStorages = new List<LocalStorage>();
 
@@ -80,7 +80,7 @@ public class ExtractorEngine
                     foreach (var pkg in selectedPkgs)
                     {
                         ct.ThrowIfCancellationRequested();
-                        OnLog?.Invoke(LogType.Info, $"Lendo pacote: {pkg.FileName} ({pkg.TypeDescription})...");
+                        OnLog?.Invoke(LogType.Info, $"Reading {pkg.FileName} ({pkg.TypeDescription})...");
 
                         var st = new LocalStorage(pkg.FilePath, FileAccess.Read);
                         openStorages.Add(st);
@@ -91,7 +91,7 @@ public class ExtractorEngine
                             var xci = new Xci(keySet, st);
                             if (!xci.HasPartition(XciPartitionType.Secure))
                             {
-                                OnLog?.Invoke(LogType.Warning, $"{pkg.FileName}: sem partição secure, ignorando.");
+                                OnLog?.Invoke(LogType.Warning, $"Skipping {pkg.FileName} because the secure partition is missing.");
                                 continue;
                             }
                             fs = xci.OpenPartition(XciPartitionType.Secure);
@@ -101,13 +101,13 @@ public class ExtractorEngine
                             var pfs = new PartitionFileSystem();
                             if (pfs.Initialize(st).IsFailure())
                             {
-                                OnLog?.Invoke(LogType.Warning, $"{pkg.FileName}: falha ao ler contêiner NSP.");
+                                OnLog?.Invoke(LogType.Warning, $"Could not read the NSP container for {pkg.FileName}.");
                                 continue;
                             }
                             fs = pfs;
                         }
 
-                        // Registra tickets
+                        // Register tickets.
                         foreach (var e in fs.EnumerateEntries("/", "*.tik"))
                         {
                             using var f = new UniqueRef<IFile>();
@@ -118,7 +118,7 @@ public class ExtractorEngine
                                 if (key != null)
                                 {
                                     keySet.ExternalKeySet.Add(new RightsId(t.RightsId), new AccessKey(key));
-                                    OnLog?.Invoke(LogType.Success, $"Chave de título registrada via ticket ({Convert.ToHexString(t.RightsId)}).");
+                                    OnLog?.Invoke(LogType.Success, $"Registered the title key from the ticket ({Convert.ToHexString(t.RightsId)}).");
                                 }
                             }
                         }
@@ -135,13 +135,13 @@ public class ExtractorEngine
                                 }
                                 catch (Exception ex)
                                 {
-                                    OnLog?.Invoke(LogType.Warning, $"NCA {e.Name} não pôde ser aberta: {ex.Message}");
+                                    OnLog?.Invoke(LogType.Warning, $"Could not open NCA {e.Name}. {ex.Message}");
                                 }
                             }
                         }
                     }
 
-                    // 2. Classifica Base, Update e DLCs
+                    // Identify the base game, update and DLC.
                     ulong targetBaseId = selectedPkgs.First().BaseTitleId;
                     Nca? baseNca = null;
                     Nca? updateNca = null;
@@ -157,45 +157,45 @@ public class ExtractorEngine
                             if (PackageScanner.IsPatch(nca) || (tid & 0x1FFFUL) == 0x800)
                             {
                                 updateNca = nca;
-                                OnLog?.Invoke(LogType.Success, $"NCA de Atualização encontrada: Title {tid:x16}");
+                                OnLog?.Invoke(LogType.Success, $"Found update NCA for title {tid:x16}");
                             }
                             else if (tid == targetBaseId)
                             {
                                 baseNca = nca;
-                                OnLog?.Invoke(LogType.Success, $"NCA de Jogo Base encontrada: Title {tid:x16}");
+                                OnLog?.Invoke(LogType.Success, $"Found base game NCA for title {tid:x16}");
                             }
                         }
                         else if (nca.Header.ContentType == NcaContentType.PublicData)
                         {
                             dlcNcas.Add(nca);
-                            OnLog?.Invoke(LogType.Success, $"NCA de DLC encontrada: Title {tid:x16}");
+                            OnLog?.Invoke(LogType.Success, $"Found DLC NCA for title {tid:x16}");
                         }
                     }
 
                     if (baseNca == null)
                     {
-                        OnLog?.Invoke(LogType.Error, "O Jogo Base não foi encontrado entre os pacotes selecionados.");
+                        OnLog?.Invoke(LogType.Error, "No base game found in the selected packages.");
                         return false;
                     }
 
-                    // 3. Validação de chaves de título
+                    // Validate title keys.
                     foreach (var n in new[] { baseNca, updateNca }.Concat(dlcNcas))
                     {
                         if (n != null && n.Header.HasRightsId && !keySet.ExternalKeySet.Contains(new RightsId(n.Header.RightsId)))
                         {
-                            OnLog?.Invoke(LogType.Error, $"Falta a chave de título para {n.Header.TitleId:x16}. Coloque o title.keys na pasta do jogo.");
+                            OnLog?.Invoke(LogType.Error, $"Missing title key for {n.Header.TitleId:x16}. Place title.keys in the game folder.");
                             return false;
                         }
                     }
 
-                    // 4. Extração do ExeFS
+                    // Extract ExeFS.
                     ct.ThrowIfCancellationRequested();
                     string exefsDir = Path.Combine(outDir, "exefs");
                     Directory.CreateDirectory(exefsDir);
                     var codeNca = updateNca ?? baseNca;
-                    string codeSource = updateNca != null ? "Atualização (Update)" : "Jogo Base";
+                    string codeSource = updateNca != null ? "Update" : "Base game";
 
-                    OnLog?.Invoke(LogType.Info, $"Extraindo código executável (exefs/) a partir de {codeSource}...");
+                    OnLog?.Invoke(LogType.Info, $"Extracting executable code (exefs/) from {codeSource}...");
 
                     using (var exefs = codeNca.OpenFileSystem(NcaSectionType.Code, IntegrityCheckLevel.None))
                     {
@@ -211,9 +211,9 @@ public class ExtractorEngine
                             OnLog?.Invoke(LogType.Info, $"  -> exefs/{e.Name} ({SwitchPackageInfo.FormatBytes(sz)})");
                         }
                     }
-                    OnLog?.Invoke(LogType.Success, "Extração do ExeFS concluída com sucesso!");
+                    OnLog?.Invoke(LogType.Success, "ExeFS extracted.");
 
-                    // 5. Preparação dos sistemas de arquivos RomFS e DLCs
+                    // Prepare RomFS and DLC file systems.
                     string romfsDir = Path.Combine(outDir, "romfs");
                     Directory.CreateDirectory(romfsDir);
 
@@ -221,18 +221,18 @@ public class ExtractorEngine
 
                     if (updateNca != null)
                     {
-                        OnLog?.Invoke(LogType.Info, "Montando partição RomFS com fusão BKTR (Jogo Base + Update 1.1.1)...");
+                        OnLog?.Invoke(LogType.Info, "Mounting the base game and update 1.1.1 together using BKTR...");
                         filesystemsToExtract.Add((baseNca.OpenFileSystemWithPatch(updateNca, NcaSectionType.Data, IntegrityCheckLevel.None),
                                                   "RomFS (Base + Update)"));
                     }
                     else
                     {
-                        OnLog?.Invoke(LogType.Info, "Montando partição RomFS Base (sem atualização)...");
+                        OnLog?.Invoke(LogType.Info, "Mounting the base RomFS without an update...");
                         filesystemsToExtract.Add((baseNca.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.None),
-                                                  "RomFS Base"));
+                                                  "Base RomFS"));
                     }
 
-                    // Se houver DLCs, adicionar cada uma ordenada por TitleId (sobreposição LayeredFS)
+                    // Overlay DLC in title ID order.
                     if (dlcNcas.Count > 0)
                     {
                         var sortedDlcs = dlcNcas.OrderBy(d => d.Header.TitleId).ToList();
@@ -242,20 +242,20 @@ public class ExtractorEngine
                             {
                                 if (d.CanOpenSection(NcaSectionType.Data))
                                 {
-                                    OnLog?.Invoke(LogType.Info, $"Montando camada DLC: {d.Header.TitleId:x16}...");
+                                    OnLog?.Invoke(LogType.Info, $"Mounting DLC {d.Header.TitleId:x16}...");
                                     filesystemsToExtract.Add((d.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.None),
                                                               $"DLC {d.Header.TitleId:x16}"));
                                 }
                             }
                             catch (Exception ex)
                             {
-                                OnLog?.Invoke(LogType.Warning, $"Não foi possível abrir partição de dados da DLC {d.Header.TitleId:x16}: {ex.Message}");
+                                OnLog?.Invoke(LogType.Warning, $"Could not open the data partition for DLC {d.Header.TitleId:x16}. {ex.Message}");
                             }
                         }
                     }
 
-                    // 6. Indexação e cálculo do total de bytes e arquivos
-                    OnLog?.Invoke(LogType.Info, "Indexando arquivos do RomFS para cálculo de progresso...");
+                    // Count files and bytes for the progress bar.
+                    OnLog?.Invoke(LogType.Info, "Indexing RomFS files to track progress...");
                     long totalBytes = 0;
                     int totalFiles = 0;
                     var extractTasks = new List<(IFileSystem fs, DirectoryEntryEx entry)>();
@@ -274,12 +274,12 @@ public class ExtractorEngine
                         }
                     }
 
-                    OnLog?.Invoke(LogType.Info, $"Total de arquivos: {totalFiles} ({SwitchPackageInfo.FormatBytes(totalBytes)})");
+                    OnLog?.Invoke(LogType.Info, $"Found {totalFiles} files ({SwitchPackageInfo.FormatBytes(totalBytes)})");
 
-                    // 7. Extração com streaming eficiente, barra de progresso, velocidade e ETA
+                    // Stream files and report progress, speed and time remaining.
                     long doneBytes = 0;
                     int fileIndex = 0;
-                    var buf = new byte[4 << 20]; // 4 MB buffer por bloco
+                    var buf = new byte[4 << 20]; // 4 MiB per block
                     var sw = Stopwatch.StartNew();
                     long lastDone = 0;
                     var lastTime = sw.Elapsed;
@@ -301,7 +301,7 @@ public class ExtractorEngine
                         var res = fs.OpenFile(ref f.Ref, entry.FullPath.ToU8Span(), OpenMode.Read);
                         if (res.IsFailure())
                         {
-                            OnLog?.Invoke(LogType.Warning, $"Aviso: Não foi possível ler romfs/{rel}: {res.ToString()}");
+                            OnLog?.Invoke(LogType.Warning, $"Could not read romfs/{rel}. {res.ToString()}");
                             continue;
                         }
 
@@ -348,26 +348,26 @@ public class ExtractorEngine
 
                         if (fileIndex % 100 == 0 || fileIndex == totalFiles)
                         {
-                            OnLog?.Invoke(LogType.Info, $"Extraindo [{fileIndex}/{totalFiles}]: romfs/{rel} ({SwitchPackageInfo.FormatBytes(fileSize)})");
+                            OnLog?.Invoke(LogType.Info, $"Extracting [{fileIndex}/{totalFiles}] romfs/{rel} ({SwitchPackageInfo.FormatBytes(fileSize)})");
                         }
                     }
 
-                    // Liberar filesystems
+                    // Release file systems.
                     foreach (var (fs, _) in filesystemsToExtract)
                     {
                         fs.Dispose();
                     }
 
                     sw.Stop();
-                    OnLog?.Invoke(LogType.Success, $"🎉 Processo 100% CONCLUÍDO em {sw.Elapsed.TotalSeconds:F1}s!");
-                    OnLog?.Invoke(LogType.Success, $"Arquivos prontos para o Recomp na pasta: {outDir}");
+                    OnLog?.Invoke(LogType.Success, $"Finished in {sw.Elapsed.TotalSeconds:F1} seconds.");
+                    OnLog?.Invoke(LogType.Success, $"Files ready for PokeLA-Victor in {outDir}");
 
                     OnProgress?.Invoke(new ProgressInfo
                     {
                         BytesDone = totalBytes,
                         TotalBytes = totalBytes,
                         SpeedMBs = 0,
-                        Operation = "Concluído!",
+                        Operation = "Done",
                         Eta = TimeSpan.Zero
                     });
 
@@ -380,12 +380,12 @@ public class ExtractorEngine
             }
             catch (OperationCanceledException)
             {
-                OnLog?.Invoke(LogType.Warning, "Operação cancelada pelo usuário.");
+                OnLog?.Invoke(LogType.Warning, "Extraction canceled.");
                 return false;
             }
             catch (Exception ex)
             {
-                OnLog?.Invoke(LogType.Error, $"Erro durante a extração: {ex.Message}");
+                OnLog?.Invoke(LogType.Error, $"Extraction failed. {ex.Message}");
                 return false;
             }
         });

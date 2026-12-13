@@ -54,7 +54,7 @@ public partial class MainForm : Form
     private void BuildUI()
     {
         this.Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
-        this.Text = "PokeLA-Victor · Extrator";
+        this.Text = "PokeLA-Victor · Extractor";
         this.BackColor = Color.FromArgb(248, 244, 251);
         this.AllowDrop = true;
 
@@ -80,7 +80,7 @@ public partial class MainForm : Form
         // 1. Top Configuration Group
         var grpConfig = new GroupBox
         {
-            Text = "Configurações de Origem, Chaves e Destino",
+            Text = "Source, keys and destination",
             Dock = DockStyle.Fill,
             Font = new Font("Segoe UI", 9F, FontStyle.Bold)
         };
@@ -98,10 +98,10 @@ public partial class MainForm : Form
         configTable.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160F));
 
         // Row 0: Input Directory
-        var lblInput = new Label { Text = "Pasta de Origem:", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
+        var lblInput = new Label { Text = "Source folder", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
         txtInput = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        btnBrowseInput = new Button { Text = "Procurar...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        chkRecursive = new CheckBox { Text = "Incluir Subpastas", Checked = true, Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
+        btnBrowseInput = new Button { Text = "Browse...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
+        chkRecursive = new CheckBox { Text = "Include subfolders", Checked = true, Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
 
         configTable.Controls.Add(lblInput, 0, 0);
         configTable.Controls.Add(txtInput, 1, 0);
@@ -109,10 +109,10 @@ public partial class MainForm : Form
         configTable.Controls.Add(chkRecursive, 3, 0);
 
         // Row 1: Keys
-        var lblKeys = new Label { Text = "Chaves Switch:", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
+        var lblKeys = new Label { Text = "Switch keys", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
         txtKeys = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        btnBrowseKeys = new Button { Text = "Procurar...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        lblKeysStatus = new Label { Text = "Chaves: Não carregadas", Anchor = AnchorStyles.Left, AutoSize = true, ForeColor = Color.DarkOrange, Font = new Font("Segoe UI", 8.5F, FontStyle.Italic) };
+        btnBrowseKeys = new Button { Text = "Browse...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
+        lblKeysStatus = new Label { Text = "Keys not loaded", Anchor = AnchorStyles.Left, AutoSize = true, ForeColor = Color.DarkOrange, Font = new Font("Segoe UI", 8.5F, FontStyle.Italic) };
 
         configTable.Controls.Add(lblKeys, 0, 1);
         configTable.Controls.Add(txtKeys, 1, 1);
@@ -120,10 +120,10 @@ public partial class MainForm : Form
         configTable.Controls.Add(lblKeysStatus, 3, 1);
 
         // Row 2: Output Directory
-        var lblOutput = new Label { Text = "Pasta de Destino:", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
+        var lblOutput = new Label { Text = "Destination", Anchor = AnchorStyles.Left, AutoSize = true, Font = new Font("Segoe UI", 9F) };
         txtOutput = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        btnBrowseOutput = new Button { Text = "Procurar...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
-        btnUseRecompOutput = new Button { Text = "Usar Pasta Recomp", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 8.5F) };
+        btnBrowseOutput = new Button { Text = "Browse...", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F) };
+        btnUseRecompOutput = new Button { Text = "Use app folder", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 8.5F) };
 
         configTable.Controls.Add(lblOutput, 0, 2);
         configTable.Controls.Add(txtOutput, 1, 2);
@@ -135,8 +135,8 @@ public partial class MainForm : Form
 
         // 2. Scan Header Bar
         var scanBar = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
-        btnScan = new Button { Text = "🔍 Escanear Pasta Agora", Width = 180, Height = 28, Font = new Font("Segoe UI", 9F, FontStyle.Bold) };
-        var lblScanHelp = new Label { Text = "Você pode arrastar e soltar pastas ou arquivos .nsp/.xci diretamente nesta janela.", AutoSize = true, Padding = new Padding(10, 6, 0, 0), ForeColor = Color.Gray };
+        btnScan = new Button { Text = "Scan folder", Width = 180, Height = 28, Font = new Font("Segoe UI", 9F, FontStyle.Bold) };
+        var lblScanHelp = new Label { Text = "Drop folders or .nsp and .xci files here.", AutoSize = true, Padding = new Padding(10, 6, 0, 0), ForeColor = Color.Gray };
         scanBar.Controls.Add(btnScan);
         scanBar.Controls.Add(lblScanHelp);
         mainPanel.Controls.Add(scanBar, 0, 1);
@@ -154,12 +154,12 @@ public partial class MainForm : Form
             SmallImageList = iconList,
             Font = new Font("Segoe UI", 9F)
         };
-        listPackages.Columns.Add("Jogo / Arquivo", 320);
-        listPackages.Columns.Add("Classificação", 160);
+        listPackages.Columns.Add("Game / File", 320);
+        listPackages.Columns.Add("Type", 160);
         listPackages.Columns.Add("Title ID", 150);
-        listPackages.Columns.Add("Versão", 80);
-        listPackages.Columns.Add("Tamanho", 90);
-        listPackages.Columns.Add("Caminho Completo", 300);
+        listPackages.Columns.Add("Version", 80);
+        listPackages.Columns.Add("Size", 90);
+        listPackages.Columns.Add("Full path", 300);
 
         mainPanel.Controls.Add(listPackages, 0, 2);
 
@@ -176,11 +176,11 @@ public partial class MainForm : Form
         progressPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150F));
 
         progressBar = new ProgressBar { Dock = DockStyle.Fill, Height = 24 };
-        lblProgress = new Label { Text = "Pronto para iniciar.", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(50, 50, 50) };
+        lblProgress = new Label { Text = "Ready", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(50, 50, 50) };
 
         btnExtract = new Button
         {
-            Text = "▶ Iniciar Extração",
+            Text = "Start extraction",
             Dock = DockStyle.Fill,
             Height = 45,
             Font = new Font("Segoe UI", 10F, FontStyle.Bold),
@@ -192,7 +192,7 @@ public partial class MainForm : Form
 
         btnCancel = new Button
         {
-            Text = "⏹ Cancelar",
+            Text = "Cancel",
             Dock = DockStyle.Fill,
             Height = 45,
             Enabled = false,
@@ -201,7 +201,7 @@ public partial class MainForm : Form
 
         btnOpenOutput = new Button
         {
-            Text = "📂 Abrir Destino",
+            Text = "Open destination",
             Dock = DockStyle.Fill,
             Height = 45,
             Font = new Font("Segoe UI", 9F)
@@ -221,7 +221,7 @@ public partial class MainForm : Form
         // 5. RichTextBox Log Console
         var grpLog = new GroupBox
         {
-            Text = "Console de Log em Tempo Real",
+            Text = "Activity log",
             Dock = DockStyle.Fill,
             Font = new Font("Segoe UI", 8.5F, FontStyle.Bold)
         };
@@ -244,7 +244,7 @@ public partial class MainForm : Form
     {
         btnBrowseInput.Click += (s, e) =>
         {
-            using var fbd = new FolderBrowserDialog { Description = "Selecione a pasta onde estão seus arquivos .nsp / .xci" };
+            using var fbd = new FolderBrowserDialog { Description = "Choose your .nsp or .xci folder" };
             if (fbd.ShowDialog() == DialogResult.OK)
             {
                 txtInput.Text = fbd.SelectedPath;
@@ -257,8 +257,8 @@ public partial class MainForm : Form
         {
             using var ofd = new OpenFileDialog
             {
-                Title = "Selecione seu prod.keys",
-                Filter = "Chaves Switch (*.keys;*.key;*.txt)|*.keys;*.key;*.txt|Todos os Arquivos (*.*)|*.*"
+                Title = "Choose prod.keys",
+                Filter = "Switch keys (*.keys;*.key;*.txt)|*.keys;*.key;*.txt|All files (*.*)|*.*"
             };
             if (ofd.ShowDialog() == DialogResult.OK)
             {
@@ -270,7 +270,7 @@ public partial class MainForm : Form
 
         btnBrowseOutput.Click += (s, e) =>
         {
-            using var fbd = new FolderBrowserDialog { Description = "Selecione a pasta onde o jogo extraído será salvo" };
+            using var fbd = new FolderBrowserDialog { Description = "Choose where to save the extracted game" };
             if (fbd.ShowDialog() == DialogResult.OK) txtOutput.Text = fbd.SelectedPath;
         };
 
@@ -278,7 +278,7 @@ public partial class MainForm : Form
         {
             string recDir = Path.Combine(AppContext.BaseDirectory, "extracted");
             txtOutput.Text = recDir;
-            AppendLog(LogType.Info, $"Destino definido para a pasta do PokeLA-Victor: {recDir}");
+            AppendLog(LogType.Info, $"Using the PokeLA-Victor folder at {recDir}");
         };
 
         btnScan.Click += async (s, e) => await ScanPackagesAsync();
@@ -290,7 +290,7 @@ public partial class MainForm : Form
             if (Directory.Exists(txtOutput.Text))
                 Process.Start(new ProcessStartInfo { FileName = txtOutput.Text, UseShellExecute = true });
             else
-                MessageBox.Show("A pasta de destino ainda não existe.", "Aviso", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("The destination folder does not exist yet.", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Information);
         };
 
         this.DragEnter += (s, e) =>
@@ -346,7 +346,7 @@ public partial class MainForm : Form
         progressBar.Value = (int)Math.Clamp(info.Percentage, 0, 100);
         string doneStr = SwitchPackageInfo.FormatBytes(info.BytesDone);
         string totalStr = SwitchPackageInfo.FormatBytes(info.TotalBytes);
-        string etaStr = info.Eta > TimeSpan.Zero ? $"Restante: {info.Eta:mm\\:ss}" : "";
+        string etaStr = info.Eta > TimeSpan.Zero ? $"Time left {info.Eta:mm\\:ss}" : "";
 
         lblProgress.Text = $"{info.Operation} — {doneStr} / {totalStr} ({info.Percentage:F1}%)  [{info.SpeedMBs:F1} MB/s]  {etaStr}";
     }
@@ -354,11 +354,6 @@ public partial class MainForm : Form
     private void AutoDetectKeys(string searchDir)
     {
         var (prod, title) = PackageScanner.FindKeysFiles(searchDir, chkRecursive.Checked);
-        if (prod == null && Directory.Exists(@"D:\Rons\Pokemon Legends Arceus\jogo\ProdKeys"))
-        {
-            prod = @"D:\Rons\Pokemon Legends Arceus\jogo\ProdKeys\prod.keys";
-        }
-
         if (prod != null)
         {
             txtKeys.Text = prod;
@@ -366,7 +361,7 @@ public partial class MainForm : Form
         }
         else
         {
-            lblKeysStatus.Text = "Chaves: Não encontradas";
+            lblKeysStatus.Text = "Keys not found";
             lblKeysStatus.ForeColor = Color.Red;
         }
     }
@@ -378,22 +373,22 @@ public partial class MainForm : Form
             currentKeySet = PackageScanner.LoadKeySet(prodPath, titlePath);
             if (!currentKeySet.HeaderKey.IsZeros())
             {
-                lblKeysStatus.Text = "Chaves: OK (header_key válida)";
+                lblKeysStatus.Text = "Keys loaded (valid header_key)";
                 lblKeysStatus.ForeColor = Color.Green;
-                AppendLog(LogType.Success, $"Chaves carregadas com sucesso de: {prodPath}");
+                AppendLog(LogType.Success, $"Loaded keys from {prodPath}");
             }
             else
             {
-                lblKeysStatus.Text = "Chaves: Sem header_key!";
+                lblKeysStatus.Text = "Missing header_key";
                 lblKeysStatus.ForeColor = Color.Red;
-                AppendLog(LogType.Error, "O prod.keys selecionado não possui header_key.");
+                AppendLog(LogType.Error, "The selected prod.keys file has no header_key.");
             }
         }
         catch (Exception ex)
         {
-            lblKeysStatus.Text = "Erro ao carregar chaves";
+            lblKeysStatus.Text = "Could not load keys";
             lblKeysStatus.ForeColor = Color.Red;
-            AppendLog(LogType.Error, $"Falha ao ler chaves: {ex.Message}");
+            AppendLog(LogType.Error, $"Could not read the keys. {ex.Message}");
         }
     }
 
@@ -402,7 +397,7 @@ public partial class MainForm : Form
         string dir = txtInput.Text.Trim();
         if (!Directory.Exists(dir))
         {
-            AppendLog(LogType.Warning, "A pasta de origem especificada não existe.");
+            AppendLog(LogType.Warning, "The selected source folder does not exist.");
             return;
         }
 
@@ -411,17 +406,17 @@ public partial class MainForm : Form
         detectedPackages.Clear();
         iconList.Images.Clear();
 
-        AppendLog(LogType.Info, $"Escaneando pasta: {dir} (Subpastas: {(chkRecursive.Checked ? "Sim" : "Não")})...");
+        AppendLog(LogType.Info, $"Scanning folder: {dir} (Subfolders: {(chkRecursive.Checked ? "Yes" : "No")})...");
 
         if (currentKeySet == null && !string.IsNullOrEmpty(txtKeys.Text))
             LoadKeySet(txtKeys.Text);
 
         var files = await Task.Run(() => PackageScanner.FindPackageFiles(dir, chkRecursive.Checked));
-        AppendLog(LogType.Info, $"Arquivos encontrados: {files.Count} (.nsp / .xci)");
+        AppendLog(LogType.Info, $"Found {files.Count} files (.nsp or .xci)");
 
         if (currentKeySet == null)
         {
-            AppendLog(LogType.Warning, "Nenhum prod.keys carregado. A identificação detalhada requer prod.keys.");
+            AppendLog(LogType.Warning, "Load prod.keys to identify packages in detail.");
         }
 
         int index = 0;
@@ -459,21 +454,21 @@ public partial class MainForm : Form
         }
 
         btnScan.Enabled = true;
-        lblProgress.Text = $"{detectedPackages.Count} pacotes prontos para extração.";
+        lblProgress.Text = $"{detectedPackages.Count} packages ready for extraction.";
     }
 
     private async Task StartExtractionAsync()
     {
         if (currentKeySet == null || currentKeySet.HeaderKey.IsZeros())
         {
-            MessageBox.Show("Você precisa fornecer um prod.keys válido com header_key para descriptografar os arquivos.", "Chaves Ausentes", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("A valid prod.keys file containing header_key is required.", "Missing keys", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
         string outDir = txtOutput.Text.Trim();
         if (string.IsNullOrEmpty(outDir))
         {
-            MessageBox.Show("Selecione uma pasta de destino.", "Destino Inválido", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("Select a destination folder.", "Invalid destination", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -487,7 +482,7 @@ public partial class MainForm : Form
         var toExtract = detectedPackages.Where(p => p.IsSelected).ToList();
         if (toExtract.Count == 0)
         {
-            MessageBox.Show("Marque pelo menos um pacote para extrair.", "Nenhum Item Selecionado", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Select at least one package to extract.", "No selection", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -501,12 +496,12 @@ public partial class MainForm : Form
             bool ok = await engine.ExtractAsync(currentKeySet, outDir, toExtract, extractionCts.Token);
             if (ok)
             {
-                MessageBox.Show("Extração e fusão concluídas com sucesso!\n\nOs arquivos estão prontos para o PokeLA-Victor.", "Sucesso", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Extraction completed.\n\nThe files are ready for PokeLA-Victor.", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
         catch (Exception ex)
         {
-            AppendLog(LogType.Error, $"Erro fatal: {ex.Message}");
+            AppendLog(LogType.Error, $"Extraction failed. {ex.Message}");
         }
         finally
         {

@@ -85,62 +85,8 @@ Settings g_settings = {
 #endif
 };
 
-// The game's own text languages: its RomFS carries these per region (regionUS/USen|USes|USfr, regionEU/EUen|EUes|...,
-// regionJP/JPja, regionKR/KRkr, regionTW/TWch, regionCN/CNch), and the game picks one from the system language it
-// reads back (runtime/services/am.c), exactly as it does on the console. Codes as the Switch reports them, except for
-// the Chinese ones: the game only recognizes zh-Hans / zh-Hant and falls back to Japanese when told zh-CN / zh-TW.
-const char *const g_language_codes[N_LANGUAGES] = {"auto", "ja", "en-US", "es", "fr", "de", "it", "nl", "ru", "ko",
-                                                   "zh-Hans", "zh-Hant"};
-const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "Spanish", "French", "German",
-                                                   "Italian", "Dutch", "Russian", "Korean", "Chinese (Simplified)",
-                                                   "Chinese (Traditional)"};
-
-// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es), en-US when it is none of the game's. Linux only:
-// macOS / Windows apps get no locale variables from the system, so Auto is English there (pick one in settings).
-static const char *host_language(void) {
-#ifndef __linux__
-    return "en-US";
-#endif
-    const char *e = getenv("LC_ALL");
-    if (!e || !*e) e = getenv("LC_MESSAGES");
-    if (!e || !*e) e = getenv("LANG");
-    if (!e || !*e || !strcmp(e, "C") || !strcmp(e, "POSIX")) return "en-US";
-    if (!strncmp(e, "zh", 2) && (!e[2] || strchr("_-.@", e[2]))) {
-        char locale[64];
-        snprintf(locale, sizeof locale, "%s", e);
-        locale[strcspn(locale, ".@")] = 0;
-        for (char *p = locale; *p; ++p) *p = (char)tolower((unsigned char)*p);
-        bool traditional = false;
-        char *next;
-        for (char *part = strtok_r(locale, "_-", &next); part; part = strtok_r(NULL, "_-", &next)) {
-            // An explicit script takes precedence over the region, e.g. zh-Hans-HK.
-            if (!strcmp(part, "hant")) return "zh-Hant";
-            if (!strcmp(part, "hans")) return "zh-Hans";
-            if (!strcmp(part, "tw") || !strcmp(part, "hk") || !strcmp(part, "mo")) traditional = true;
-        }
-        return traditional ? "zh-Hant" : "zh-Hans";
-    }
-    char l[8] = {0};
-    size_t n = 0;
-    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && n < sizeof l - 1; p++) l[n++] = *p;
-    static const struct { const char *loc, *code; } map[] = {{"ja", "ja"}, {"ko", "ko"}, {"ru", "ru"}, {"nl", "nl"},
-                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}, {"es", "es"}};
-    for (size_t i = 0; i < sizeof map / sizeof *map; i++)
-        if (!strcmp(l, map[i].loc)) return map[i].code;
-    return "en-US";
-}
-
-const char *settings_language(void) {
-    int i = g_settings.language;
-    return i > LANG_AUTO && i < N_LANGUAGES ? g_language_codes[i] : host_language();
-}
-
-const char *settings_language_name(void) {
-    const char *c = settings_language();
-    for (int i = 0; i < N_LANGUAGES; i++)
-        if (!strcmp(c, g_language_codes[i])) return g_language_names[i];
-    return "English";
-}
+// The port always requests English, including with a legacy settings file.
+const char *settings_language(void) { return "en-US"; }
 
 int g_default_upscaler = UPSCALE_SHARP;
 static const char *const sharpen_names[SHARPEN_N] = {"auto", "off", "low", "medium", "high"};  // (the ini)
@@ -179,9 +125,9 @@ void settings_resolve_defaults(bool integrated) {
 // LARECOMP_VIDEO_PROFILE=light/medium/high/ultra: that profile (tests).
 VideoRec g_video_rec;
 
-const char *video_profile_name(int profile, bool pt) {
-    static const char *const en[VPROF_N] = {"Light", "Medium", "High", "Ultra"}, *const ptn[VPROF_N] = {"Leve", "Médio", "Alto", "Ultra"};
-    return profile >= 0 && profile < VPROF_N ? (pt ? ptn : en)[profile] : "?";
+const char *video_profile_name(int profile) {
+    static const char *const en[VPROF_N] = {"Light", "Medium", "High", "Ultra"};
+    return profile >= 0 && profile < VPROF_N ? en[profile] : "?";
 }
 
 // The model number after a family name in the GPU's name ("GeForce RTX 3060 Ti" + "RTX " -> 3060), 0 if none
@@ -230,7 +176,7 @@ void settings_video_recommend(unsigned vendor, bool integrated, uint64_t vram, c
     const char *e = getenv("LARECOMP_VIDEO_PROFILE");
     if (e && *e)
         for (int i = 0; i < VPROF_N; i++)
-            if (!strcasecmp(e, video_profile_name(i, false))) p = i;
+            if (!strcasecmp(e, video_profile_name(i))) p = i;
     VideoRec *r = &g_video_rec;
     r->profile = p;
     // (Light: 720p, the Switch's handheld image - a fixed size, where 75% of the display was 810 lines on a 1080p screen
@@ -243,7 +189,7 @@ void settings_video_recommend(unsigned vendor, bool integrated, uint64_t vram, c
     snprintf(r->gpu, sizeof r->gpu, "%s", gpu_name ? gpu_name : "");
     r->known = true;
     LOG("[settings] recommended video: %s (%s, %llu GB video memory, %d threads, %d GB RAM): resolution %s, %s fps%s\n",
-        video_profile_name(p, false), r->gpu, (unsigned long long)((vram + (512ull << 20)) >> 30), threads, ram_gb,
+        video_profile_name(p), r->gpu, (unsigned long long)((vram + (512ull << 20)) >> 30), threads, ram_gb,
         res_name(r->res_mode), r->fps60 ? "60" : "30", g_settings.video_rec == VREC_AUTO ? " - applied (first start)" :
         g_settings.video_rec == VREC_ASK ? " - offered on the start screen" : "");
     if (g_settings.video_rec == VREC_AUTO) {  // (the release's settings file: this PC's profile from the first start)
@@ -288,10 +234,6 @@ void settings_load(void) {
         // (the start screen's keys: an empty value is valid - no mods off, no order)
         if (!strcmp(key, "mods_order")) { strlcpy(g_settings.mods_order, val, sizeof g_settings.mods_order); continue; }
         if (!strcmp(key, "mods_off")) { strlcpy(g_settings.mods_off, val, sizeof g_settings.mods_off); continue; }
-        if (!strcmp(key, "launcher_language")) {
-            g_settings.ui_lang = !strcmp(val, "pt") ? UI_LANG_PT : !strcmp(val, "en") ? UI_LANG_EN : UI_LANG_AUTO;
-            continue;
-        }
         if (fields != 2) continue;
         if (!strcmp(key, "volume_v2")) { vol_v2_key = true; continue; }
         if (!strcmp(key, "volume_v3")) { vol_v3_key = true; continue; }
@@ -376,13 +318,6 @@ void settings_load(void) {
                                                               PROMPTS_XBOX : !strcmp(val, "playstation") ? PROMPTS_PLAYSTATION : !strcmp(val, "keyboard") ? PROMPTS_KEYBOARD : !strcmp(val, "steamdeck") ? PROMPTS_STEAMDECK : PROMPTS_AUTO;
         else if (!strcmp(key, "menu_confirm")) g_settings.menu_confirm = !strcmp(val, "game") ? MENU_CONFIRM_GAME
                                                                                                   : MENU_CONFIRM_CONTROLLER;
-        else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
-            // (zh-CN / zh-TW: what a settings file from before this wrote; the game reads zh-Hans / zh-Hant)
-            const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;
-            g_settings.language = LANG_AUTO;
-            for (int i = 1; i < N_LANGUAGES; i++)
-                if (!strcmp(v, g_language_codes[i])) g_settings.language = i;
-        }
         else if (!strcmp(key, "tracker")) g_settings.tracker = atoi(val) != 0;
         else if (!strcmp(key, "tracker_filters")) g_settings.tracker_filters = atoi(val);
         else if (!strcmp(key, "screen_mode_set")) g_settings.screen_mode_set = atoi(val) != 0;
@@ -515,8 +450,6 @@ void settings_save(void) {
     fprintf(f, "prompts = %s\n", prompts[g_settings.prompts <= 5 ? g_settings.prompts : 0]);
     fprintf(f, "menu_confirm = %s\n", g_settings.menu_confirm == MENU_CONFIRM_CONTROLLER ? "controller" : "game");
     fprintf(f, "mirror_mode = %d\n", g_settings.mirror_mode);
-    fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
-                                                     ? g_settings.language : LANG_AUTO]);
     fprintf(f, "tracker = %d\n", g_settings.tracker);
     if (g_settings.tracker_filters >= 0) fprintf(f, "tracker_filters = %d\n", g_settings.tracker_filters);
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
@@ -556,45 +489,8 @@ void settings_save(void) {
     bind_settings_save(f);
     fprintf(f, "rando_seed = %s\n", g_settings.rando_seed);
     if (g_settings.rando_options[0]) fprintf(f, "rando_options = %s\n", g_settings.rando_options);
-    static const char *const ui_lang[] = {"auto", "en", "pt"};
-    fprintf(f, "launcher_language = %s\n", ui_lang[g_settings.ui_lang <= UI_LANG_PT ? g_settings.ui_lang : 0]);
     fprintf(f, "mods_order = %s\nmods_off = %s\n", g_settings.mods_order, g_settings.mods_off);
     fclose(f);
-}
-
-#ifdef _WIN32
-__declspec(dllimport) unsigned short __stdcall GetUserDefaultUILanguage(void);
-#elif defined(__APPLE__)
-#include <CoreFoundation/CoreFoundation.h>
-#endif
-// the system's display language is Portuguese (asked once)
-static bool system_is_portuguese(void) {
-    static int pt = -1;
-    if (pt >= 0) return pt;
-#ifdef _WIN32
-    pt = (GetUserDefaultUILanguage() & 0x3ff) == 0x16;  // (LANG_PORTUGUESE, any region)
-#elif defined(__APPLE__)
-    pt = 0;
-    CFArrayRef langs = CFLocaleCopyPreferredLanguages();
-    if (langs && CFArrayGetCount(langs) > 0) {
-        char b[16] = "";
-        CFStringGetCString((CFStringRef)CFArrayGetValueAtIndex(langs, 0), b, sizeof b, kCFStringEncodingUTF8);
-        pt = !strncmp(b, "pt", 2);
-    }
-    if (langs) CFRelease(langs);
-#else
-    pt = 0;
-    const char *const vars[] = {"LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"};
-    for (int i = 0; i < 4; i++) {
-        const char *e = getenv(vars[i]);
-        if (e && *e) { pt = !strncmp(e, "pt", 2); break; }
-    }
-#endif
-    return pt;
-}
-
-bool settings_ui_portuguese(void) {
-    return g_settings.ui_lang == UI_LANG_PT || (g_settings.ui_lang == UI_LANG_AUTO && system_is_portuguese());
 }
 
 bool settings_list_has(const char *list, const char *name) {

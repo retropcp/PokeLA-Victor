@@ -57,7 +57,7 @@ bool vk_frame_begin(const float clear[4]);
 void vk_frame_end(const char *shot_path);
 void *vk_frame_cmd(void);
 bool vk_imgui_backend_init(void);
-extern "C" const char *vk_driver_advice(bool pt);  // (runtime/nvn/vulkan/device.c: an old graphics driver)
+extern "C" const char *vk_driver_advice(void);  // (runtime/nvn/vulkan/device.c: an old graphics driver)
 void vk_imgui_backend_shutdown(void);
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 #endif
@@ -110,13 +110,6 @@ static bool build_is_za(const uint8_t id[8]) { return build_version(id) && memcm
 extern "C" const char *rt_version(void) { return LARECOMP_VERSION; }  // (runtime/main.c: the log's first line)
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }  // (the shader caches' tag)
 
-// ------------------------------------------------------------------ language
-// The start screen speaks English or Portuguese: settings ui_lang (the PT | EN switch in its top bar), auto = the
-// system's language (Portuguese when it is, else English). TR("English", "Português") picks the line. Logs stay English.
-// The F1 menu follows the same setting (UI_TR, runtime/settings.h).
-static bool g_pt;
-#define TR(en, pt) (g_pt ? (pt) : (en))
-static void lang_update(void) { g_pt = settings_ui_portuguese(); }  // (runtime/settings.c: the F1 menu speaks it too)
 
 // ------------------------------------------------------------------ update check
 // Fetch the latest published release once per launch. Offline failures stay silent.
@@ -407,22 +400,18 @@ static void set_job(const std::string &s, bool failed = false, const std::string
 }
 
 // Setup failures: a short headline and what to do next (also LARECOMP_LAUNCHER_SHOT=<f>:fail<1-8>, screenshots). The
-// job line keeps the English (the log, tests); the start screen shows fail_head / fail_hint in its language.
+// job line and launcher use the same error message.
 enum { FAIL_NOT_FOUND = 1, FAIL_UNUSABLE, FAIL_COPY, FAIL_VERSION, FAIL_MISSING, FAIL_BUILD, FAIL_KEYS, FAIL_IMPORT };
 static int g_fail;                 // the last failure's kind (0: none)
 static std::string g_fail_detail;  // (from zaimport or the check: technical, as it came)
-static const char *fail_head(int k, bool pt) {
+static const char *fail_head(int k) {
     static const char *const en[] = {"", "No game files found in that folder", "Those files can't be used",
                                      "Setup didn't finish", "Wrong version of the game", "Game files incomplete",
                                      "The game code didn't build", "prod.keys not found",
                                      "The game couldn't be read from your files"};
-    static const char *const ptb[] = {"", "Nenhum arquivo do jogo nessa pasta", "Esses arquivos não servem",
-                                      "A preparação não terminou", "Versão errada do jogo", "Arquivos do jogo incompletos",
-                                      "O código do jogo não compilou", "prod.keys não encontrado",
-                                      "Não deu para ler o jogo dos seus arquivos"};
-    return k >= 1 && k <= 8 ? (pt ? ptb : en)[k] : "";
+    return k >= 1 && k <= 8 ? en[k] : "";
 }
-static const char *fail_hint(int k, bool pt) {
+static const char *fail_hint(int k) {
     static const char *const en[] = {
         "",
         "Choose the folder with your Pok\xc3\xa9mon Legends: Arceus game extracted (exefs and romfs folders), or with your "
@@ -435,24 +424,12 @@ static const char *fail_hint(int k, bool pt) {
         "Put the prod.keys (and title.keys) dumped from your own Switch in the folder with the game files. Any file "
         "name works (prod.keys.txt, keys.txt...): it is recognized by what is inside it.",
         "The full reason is in logs/PokeLA-Victor.log, in the program's folder."};
-    static const char *const ptb[] = {
-        "",
-        "Escolha a pasta com o seu Pokémon Legends: Arceus extraído (pastas exefs e romfs), ou com o seu dump (.xci / .nsp) "
-        "e o seu prod.keys.",
-        "O jogo base de Pokémon Legends: Arceus não está entre esses arquivos. Escolha a pasta com o seu próprio dump.",
-        "Veja se há uns 12 GB livres e tente de novo.",
-        "O PokeLA-Victor roda a versão 1.1.1 do jogo (jogo base + atualização v262144).",
-        "Faltam arquivos. Escolha a pasta de novo; se acontecer outra vez, faça o dump do jogo de novo.",
-        "Veja se há uns 4 GB livres e tente de novo. Se continuar, avise no GitHub.",
-        "Coloque o prod.keys (e o title.keys) do seu próprio Switch na pasta dos arquivos do jogo. Qualquer nome serve "
-        "(prod.keys.txt, keys.txt...): ele é reconhecido pelo conteúdo.",
-        "O motivo completo está em logs/PokeLA-Victor.log, na pasta do programa."};
-    return k >= 1 && k <= 8 ? (pt ? ptb : en)[k] : "";
+    return k >= 1 && k <= 8 ? en[k] : "";
 }
 static void set_failure(int k, const std::string &detail = "") {
     if (k < 1 || k > 8) return;
     g_fail = k, g_fail_detail = detail;
-    set_job(fail_head(k, false), true, detail.empty() ? fail_hint(k, false) : detail + "\n" + fail_hint(k, false));
+    set_job(fail_head(k), true, detail.empty() ? fail_hint(k) : detail + "\n" + fail_hint(k));
 }
 
 static bool is_dir(const std::string &p) {
@@ -863,15 +840,13 @@ static void *extract_thread(void *) {
         int compressed = 0;
         find_packages(src, 0, pkgs, compressed);
         if (pkgs.empty() && compressed) {
-            set_failure(FAIL_UNUSABLE, TR("Your dump is compressed (.nsz / .xcz): decompress it to .nsp / .xci with "
-                                          "NSZ first.", "O seu dump está comprimido (.nsz / .xcz): descomprima para .nsp / "
-                                          ".xci com o NSZ antes."));
+            set_failure(FAIL_UNUSABLE, "Your dump is compressed (.nsz / .xcz): decompress it to .nsp / .xci with "
+                                          "NSZ first.");
             goto done;
         }
         std::string bad, keys = find_keys(src, &bad), err;
         if (keys.empty()) {
-            set_failure(FAIL_KEYS, bad.empty() ? "" : "\"" + bad + TR("\" isn't a prod.keys: it has no header_key line.",
-                                                                       "\" não é um prod.keys: não tem a linha header_key."));
+            set_failure(FAIL_KEYS, bad.empty() ? "" : "\"" + bad + "\" isn't a prod.keys: it has no header_key line.");
             goto done;
         }
         std::string title_keys = find_title_keys(src, keys);
@@ -1020,8 +995,7 @@ static void import_save() {
         std::string tar = system_tar(), log = std::string(rt_data_root()) + "/save/.import.log";
         if (!run_tool({tar.c_str(), "-x", "-f", pick.c_str(), "-C", tmp.c_str()}, log.c_str())) {
             plat_remove_tree(tmp.c_str());
-            g_save_msg = TR("That file couldn't be opened: choose the save's folder, or a .zip of it.",
-                            "Não deu para abrir esse arquivo: escolha a pasta do save, ou um .zip dela.");
+            g_save_msg = "That file couldn't be opened: choose the save's folder, or a .zip of it.";
             return;
         }
         remove(log.c_str());
@@ -1031,8 +1005,7 @@ static void import_save() {
     find_save(tmp.empty() ? pick : tmp, 0, from, t);
     if (from.empty()) {
         if (!tmp.empty()) plat_remove_tree(tmp.c_str());
-        g_save_msg = TR("No save found there (a folder with the file \"main\").",
-                        "Nenhum save aí (uma pasta com o arquivo \"main\").");
+        g_save_msg = "No save found there (a folder with the file \"main\").";
         return;
     }
     std::string backup;
@@ -1043,22 +1016,21 @@ static void import_save() {
         backup = name;
         if (rename("save/save_0", backup.c_str()) != 0) {
             if (!tmp.empty()) plat_remove_tree(tmp.c_str());
-            g_save_msg = TR("The current save couldn't be moved aside: nothing changed.",
-                            "Não deu para guardar o save atual: nada mudou.");
+            g_save_msg = "The current save couldn't be moved aside: nothing changed.";
             return;
         }
     }
     bool ok = copy_save_tree(from, "save/save_0");
     if (!tmp.empty()) plat_remove_tree(tmp.c_str());
     if (!ok) {
-        g_save_msg = std::string(TR("The save couldn't be copied.", "Não deu para copiar o save.")) +
-                     (backup.empty() ? "" : std::string(TR(" Your previous save is in ", " O seu save anterior está em ")) + backup + ".");
+        g_save_msg = std::string("The save couldn't be copied.") +
+                     (backup.empty() ? "" : std::string(" Your previous save is in ") + backup + ".");
         return;
     }
     fprintf(stderr, "[launcher] save imported from %s%s%s\n", pick.c_str(), backup.empty() ? "" : ", previous one in ", backup.c_str());
     g_save_failed = false;
-    g_save_msg = std::string(TR("Save imported.", "Save importado.")) +
-                 (backup.empty() ? "" : std::string(TR(" Your previous save was kept as a backup.", " O seu save anterior virou um backup.")));
+    g_save_msg = std::string("Save imported.") +
+                 (backup.empty() ? "" : std::string(" Your previous save was kept as a backup."));
 }
 
 // ------------------------------------------------------------------ the user's own Nintendo fonts (not shipped)
@@ -1193,7 +1165,7 @@ static void tree_stat(const std::string &dir, time_t &newest, unsigned long long
 }
 static std::string fmt_time(time_t t) {
     char b[64];
-    strftime(b, sizeof b, g_pt ? "%d/%m/%Y, %H:%M" : "%Y-%m-%d, %H:%M", localtime(&t));
+    strftime(b, sizeof b, "%Y-%m-%d, %H:%M", localtime(&t));
     return b;
 }
 static std::string fmt_size(unsigned long long n) {
@@ -1202,7 +1174,6 @@ static std::string fmt_size(unsigned long long n) {
     else if (n >= (1ull << 20)) snprintf(b, sizeof b, "%.1f MB", n / 1048576.0);
     else snprintf(b, sizeof b, "%llu KB", (n + 1023) / 1024);
     std::string s = b;
-    if (g_pt) for (auto &c : s) if (c == '.') c = ',';
     return s;
 }
 
@@ -1295,8 +1266,7 @@ static void *mod_install_thread(void *) {
         mkdir(tmp.c_str(), 0755);
         std::string tar = system_tar(), log = std::string(rt_data_root()) + "/mods/.install.log";
         if (!run_tool({tar.c_str(), "-x", "-f", pick.c_str(), "-C", tmp.c_str()}, log.c_str())) {
-            msg = TR("That file couldn't be opened (a .zip, .rar or .7z is expected).",
-                     "Não deu para abrir esse arquivo (precisa ser .zip, .rar ou .7z).");
+            msg = "That file couldn't be opened (a .zip, .rar or .7z is expected).";
             goto done;
         }
         remove(log.c_str());
@@ -1306,10 +1276,8 @@ static void *mod_install_thread(void *) {
         bool exefs = false;
         std::string romfs = find_mod_romfs(base, 0, exefs);
         if (romfs.empty()) {
-            msg = exefs ? TR("This mod changes the game's code (exefs/pchtxt). Performance mods like 60 FPS are already built into PokeLA-Victor! For visual mods, use RomFS.",
-                             "Esse mod altera o código binário (exefs/pchtxt). Ajustes como 60 FPS já são nativos do PokeLA-Victor! Para texturas e modelos, use mods com RomFS.")
-                        : TR("No romfs folder in it: this doesn't look like a mod of the game's files.",
-                             "Não tem pasta romfs: não parece um mod dos arquivos do jogo.");
+            msg = exefs ? "This mod changes the game's code (exefs/pchtxt). Performance mods like 60 FPS are already built into PokeLA-Victor! For visual mods, use RomFS."
+                        : "No romfs folder in it: this doesn't look like a mod of the game's files.";
             goto done;
         }
         // the mod's name: the folder around its romfs (as mods come: "<Name>/romfs"), else the file / folder name
@@ -1322,11 +1290,10 @@ static void *mod_install_thread(void *) {
         ok = archive ? plat_rename(romfs.c_str(), (dst + "/romfs").c_str()) == 0 : copy_save_tree(romfs, dst + "/romfs");
         if (!ok) {
             plat_remove_tree(dst.c_str());
-            msg = TR("The mod couldn't be copied into the mods folder (disk full?).",
-                     "Não deu para copiar o mod para a pasta de mods (disco cheio?).");
+            msg = "The mod couldn't be copied into the mods folder (disk full?).";
             goto done;
         }
-        msg = std::string(TR("Installed: ", "Instalado: ")) + name;
+        msg = std::string("Installed: ") + name;
         fprintf(stderr, "[launcher] mod installed: %s -> %s\n", pick.c_str(), dst.c_str());
     }
 done:
@@ -1343,7 +1310,7 @@ done:
 static void mod_install(const std::string &path) {
     if (path.empty() || g_mod_busy.exchange(true)) return;
     pthread_mutex_lock(&g_mod_lock);
-    g_mod_pick = path, g_mod_msg = TR("Installing...", "Instalando...");
+    g_mod_pick = path, g_mod_msg = "Installing...";
     g_mod_failed = false;
     pthread_mutex_unlock(&g_mod_lock);
     pthread_t t;
@@ -1397,17 +1364,15 @@ static bool save_set_aside(std::string &backup) {
 static void save_restore(const std::string &dir) {
     std::string backup;
     g_save_failed = true;
-    if (!save_set_aside(backup)) { g_save_msg = TR("The current save couldn't be moved aside: nothing changed.",
-                                                   "Não deu para guardar o save atual: nada mudou."); return; }
+    if (!save_set_aside(backup)) { g_save_msg = "The current save couldn't be moved aside: nothing changed."; return; }
     if (!copy_save_tree(dir, "save/save_0")) {
-        g_save_msg = TR("The backup couldn't be copied.", "Não deu para copiar o backup.");
+        g_save_msg = "The backup couldn't be copied.";
         return;
     }
     fprintf(stderr, "[launcher] save restored from %s%s%s\n", dir.c_str(), backup.empty() ? "" : ", previous one in ",
             backup.c_str());
     g_save_failed = false;
-    g_save_msg = TR("Backup restored. The save it replaced is now a backup too.",
-                    "Backup restaurado. O save que estava antes também virou backup.");
+    g_save_msg = "Backup restored. The save it replaced is now a backup too.";
 }
 static void SDLCALL picked_export(void *, const char *const *files, int) {
     if (!files || !files[0]) return;
@@ -1428,9 +1393,8 @@ static void save_export(void) {
     bool ok = run_tool({tar.c_str(), "-a", "-c", "-f", out.c_str(), "-C", "save", "save_0"}, log.c_str());
     if (ok) remove(log.c_str());
     g_save_failed = !ok;
-    g_save_msg = ok ? std::string(TR("Save exported to ", "Save exportado para ")) + out
-                    : TR("The save couldn't be exported (save/.export.log says why).",
-                         "Não deu para exportar o save (o motivo está em save/.export.log).");
+    g_save_msg = ok ? std::string("Save exported to ") + out
+                    : "The save couldn't be exported (save/.export.log says why).";
     fprintf(stderr, "[launcher] save export to %s: %s\n", out.c_str(), ok ? "ok" : "failed");
 }
 
@@ -1716,23 +1680,22 @@ static void release_notice(const std::string &tag, float s, bool available) {
     ImGui::Dummy(ImVec2(62*s, 48*s));
     ImGui::SameLine();
     ImGui::PushFont(F_H1);
-    ImGui::TextColored(ImVec4(1, .73f, .56f, 1), "%s", TR("New update available", "Atualização disponível"));
+    ImGui::TextColored(ImVec4(1, .73f, .56f, 1), "%s", "New update available");
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, 12*s));
-    ImGui::Text(TR("Installed   %s       Available   %s", "Instalada   %s       Disponível   %s"), LARECOMP_VERSION, tag.c_str());
+    ImGui::Text("Installed   %s       Available   %s", LARECOMP_VERSION, tag.c_str());
     ImGui::Spacing();
-    ImGui::TextWrapped("%s", TR("See what changed and download the new version from GitHub. You can also use the link at the bottom of the launcher later.",
-                                "Veja as novidades e baixe a nova versão no GitHub. O link também fica disponível no rodapé."));
+    ImGui::TextWrapped("%s", "See what changed and download the new version from GitHub. You can also use the link at the bottom of the launcher later.");
     ImGui::Dummy(ImVec2(0, 20*s));
     float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f;
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.62f,.22f,.28f,1));
-    if (ImGui::Button(TR("View release", "Ver versão"), ImVec2(w, 54*s))) {
+    if (ImGui::Button("View release", ImVec2(w, 54*s))) {
         SDL_OpenURL((RELEASE_PAGE + tag).c_str());
         ImGui::CloseCurrentPopup();
     }
     ImGui::PopStyleColor();
     ImGui::SameLine();
-    if (ImGui::Button(TR("Later", "Depois"), ImVec2(w, 54*s)) ||
+    if (ImGui::Button("Later", ImVec2(w, 54*s)) ||
         ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
         ImGui::CloseCurrentPopup();
     ImGui::SetItemDefaultFocus();
@@ -1743,18 +1706,18 @@ static bool aspect_prompt(float s) {
     bool done = false;
     if (begin_question("##aspect", s)) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(TR("How would you like to play?", "Como você quer jogar?"));
+        ImGui::TextUnformatted("How would you like to play?");
         ImGui::Spacing();
-        ImGui::TextDisabled("%s", TR("You can change this any time in Settings.", "Dá para mudar isso quando quiser em Configurações."));
+        ImGui::TextDisabled("%s", "You can change this any time in Settings.");
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, 14 * s));
         float bw = 300 * s, gap = 20 * s;
         ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * bw - gap) * 0.5f);
         int pick = -1;
         ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Authentic 16:9", "16:9 original"), ImVec2(bw, 44 * s))) pick = ASPECT_ORIGINAL;
+        if (ImGui::Button("Authentic 16:9", ImVec2(bw, 44 * s))) pick = ASPECT_ORIGINAL;
         ImGui::SameLine(0, gap);
-        if (ImGui::Button(TR("Unlocked (ultrawide)", "Livre (ultrawide)"), ImVec2(bw, 44 * s))) pick = ASPECT_UNLOCKED;
+        if (ImGui::Button("Unlocked (ultrawide)", ImVec2(bw, 44 * s))) pick = ASPECT_UNLOCKED;
         if (pick >= 0) {
             g_settings.aspect = pick;
             g_settings.aspect_asked = true;
@@ -1773,7 +1736,7 @@ static const char *res_label(int m) {
     static int k;
     char *o = b[k ^= 1];
     const char *n = settings_res_name(m);
-    if (!strcmp(n, "match")) snprintf(o, 24, "%s", TR("the window's", "a da janela"));
+    if (!strcmp(n, "match")) snprintf(o, 24, "%s", "the window's");
     else snprintf(o, 24, "%s", n);
     return o;
 }
@@ -1782,29 +1745,29 @@ static bool video_prompt(float s) {
     if (begin_question("##videorec", s)) {
         const VideoRec *r = &g_video_rec;
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(TR("Recommended video settings for your PC", "Configurações de vídeo recomendadas para o seu PC"));
+        ImGui::TextUnformatted("Recommended video settings for your PC");
         ImGui::Spacing();
-        ImGui::TextDisabled("%s (%s %s)", r->gpu, TR("profile", "perfil"), video_profile_name(r->profile, g_pt));
+        ImGui::TextDisabled("%s (%s %s)", r->gpu, "profile", video_profile_name(r->profile));
         ImGui::Spacing();
         auto fps_text = [](bool fps60, bool lock) {
-            return !fps60 ? "30 fps" : lock ? TR("60 fps (stays at 60)", "60 fps (sem cair para 30)")
-                                            : TR("60 fps (drops to 30 when needed)", "60 fps (cai para 30 quando preciso)");
+            return !fps60 ? "30 fps" : lock ? "60 fps (stays at 60)"
+                                            : "60 fps (drops to 30 when needed)";
         };
-        ImGui::Text("%s  %s %s, %s", TR("Recommended:", "Recomendado:"), TR("resolution", "resolução"), res_label(r->res_mode),
+        ImGui::Text("%s  %s %s, %s", "Recommended:", "resolution", res_label(r->res_mode),
                     fps_text(r->fps60, r->fps60));
-        ImGui::TextDisabled("%s  %s %s, %s", TR("Now:", "Agora:"), TR("resolution", "resolução"), res_label(g_settings.res_mode),
+        ImGui::TextDisabled("%s  %s %s, %s", "Now:", "resolution", res_label(g_settings.res_mode),
                             fps_text(g_settings.fps60, g_settings.fps60_lock));
         ImGui::Spacing();
-        ImGui::TextDisabled("%s", TR("You can change this any time in Settings.", "Dá para mudar quando quiser em Configurações."));
+        ImGui::TextDisabled("%s", "You can change this any time in Settings.");
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, 14 * s));
         float bw = 300 * s, gap = 20 * s;
         ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * bw - gap) * 0.5f);
         int pick = -1;
         ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Use the recommended", "Usar as recomendadas"), ImVec2(bw, 44 * s))) pick = 1;
+        if (ImGui::Button("Use the recommended", ImVec2(bw, 44 * s))) pick = 1;
         ImGui::SameLine(0, gap);
-        if (ImGui::Button(TR("Keep mine", "Manter as minhas"), ImVec2(bw, 44 * s))) pick = 0;
+        if (ImGui::Button("Keep mine", ImVec2(bw, 44 * s))) pick = 0;
         if (pick >= 0) {
             if (pick) settings_video_apply_recommended();
             fprintf(stderr, "[launcher] recommended video settings %s\n", pick ? "applied" : "declined");
@@ -1822,15 +1785,12 @@ static bool menu_tip(float s) {
     if (begin_question("##menutip", s)) {
         // the controller's home button first (what players reach for: the PS button on a DualSense), the combo second
         static const char *const home_en[] = {"Home button", "Xbox button", "PlayStation button"};  // (bind_label_family)
-        static const char *const home_pt[] = {"botão Home", "botão Xbox", "botão PlayStation"};
         static const char *const pad[] = {"Minus + Plus", "View + Menu", "Create + Options"};
         int fam = bind_label_family() % 3;
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(TR("PokeLA-Victor has its own menu for settings: F1 (or Minus+Plus on a controller).",
-                                  "O PokeLA-Victor tem um menu próprio de configurações: F1 (ou Menos+Mais no controle)."));
+        ImGui::TextUnformatted("PokeLA-Victor has its own menu for settings: F1 (or Minus+Plus on a controller).");
         ImGui::Spacing();
-        if (g_pt) ImGui::Text("Abra no jogo com F1 ou Esc, ou no controle com o %s (ou %s juntos).", home_pt[fam], pad[fam]);
-        else ImGui::Text("Open it in game with F1 or Esc, or on a controller with the %s (or %s together).", home_en[fam], pad[fam]);
+        ImGui::Text("Open it in game with F1 or Esc, or on a controller with the %s (or %s together).", home_en[fam], pad[fam]);
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, 14 * s));
         ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 180 * s) * 0.5f);
@@ -1856,19 +1816,19 @@ static bool screen_prompt(float s) {
     if (begin_question("##screenmode", s)) {
         static bool dont_ask;
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(TR("How do you want to play?", "Como você quer jogar?"));
+        ImGui::TextUnformatted("How do you want to play?");
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, 10 * s));
         float bw = 200 * s, gap = 16 * s;
         ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * bw - gap) * 0.5f);
         int pick = -1;
         if (g_settings.fullscreen) ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Full screen", "Tela cheia"), ImVec2(bw, 48 * s))) pick = 1;
+        if (ImGui::Button("Full screen", ImVec2(bw, 48 * s))) pick = 1;
         ImGui::SameLine(0, gap);
         if (!g_settings.fullscreen) ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Window", "Janela"), ImVec2(bw, 48 * s))) pick = 0;
+        if (ImGui::Button("Window", ImVec2(bw, 48 * s))) pick = 0;
         ImGui::Dummy(ImVec2(0, 8 * s));
-        ImGui::Checkbox(TR("Don't ask again (F1 > Video changes it)", "Não perguntar de novo (F1 > Vídeo muda isso)"), &dont_ask);
+        ImGui::Checkbox("Don't ask again (F1 > Video changes it)", &dont_ask);
         if (pick >= 0) {
             g_settings.fullscreen = pick;
             g_settings.screen_mode_set = dont_ask;
@@ -1996,8 +1956,8 @@ static void SDLCALL picked_logs_dir(void *, const char *const *list, int) {
             SDL_free(rn);
         }
     }
-    g_logs_saved = copied ? std::string(TR("Logs saved to ", "Logs salvos em ")) + dst
-                          : std::string(TR("Couldn't save the logs to ", "Não foi possível salvar os logs em ")) + list[0];
+    g_logs_saved = copied ? std::string("Logs saved to ") + dst
+                          : std::string("Couldn't save the logs to ") + list[0];
     if (copied) reveal_folder(dst);
 }
 
@@ -2014,29 +1974,27 @@ static void prelaunch_tab(float sc) {
         ImGui::Separator();
         ImGui::Spacing();
     };
-    heading(TR("Game files", "Arquivos do jogo"));
+    heading("Game files");
     static double gb = -1;
     if (gb < 0) gb = rt_game_files_size(g_root.c_str()) / 1e9;
-    if (ImGui::Button(TR("Open the folder", "Abrir a pasta"))) reveal_folder(g_root);
+    if (ImGui::Button("Open the folder")) reveal_folder(g_root);
     ImGui::SameLine();
     static bool shot_del = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":askdelete");
-    if (ImGui::Button(TR("Delete game files", "Apagar arquivos do jogo")) || shot_del)
+    if (ImGui::Button("Delete game files") || shot_del)
         ImGui::OpenPopup("##delfiles"), shot_del = false;  // (test: :askdelete)
     if (ImGui::BeginPopupModal("##delfiles", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
         ImGui::PushFont(g_font_menu);
-        ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", TR("Are you sure?", "Tem certeza?"));
+        ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", "Are you sure?");
         ImGui::PopFont();
-        ImGui::Text(TR("This deletes PokeLA-Victor's copy of the game files (%.1f GB).",
-                       "Isso apaga a cópia dos arquivos do jogo do PokeLA-Victor (%.1f GB)."), gb);
-        ImGui::TextDisabled("%s", TR("Saves, mods and settings are kept. Your own game files aren't touched.",
-                                     "Saves, mods e configurações ficam. Os seus próprios arquivos do jogo não são tocados."));
+        ImGui::Text("This deletes PokeLA-Victor's copy of the game files (%.1f GB).", gb);
+        ImGui::TextDisabled("%s", "Saves, mods and settings are kept. Your own game files aren't touched.");
         if (rt_dev_mode()) {  // (a source checkout: the files are the project's own extracted/)
             bool abs = !g_root.empty() && (g_root[0] == '/' || (g_root.size() > 1 && g_root[1] == ':'));
             std::string where = abs ? g_root : std::string(rt_data_root()) + "/" + g_root;
             ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Dev checkout: this is %s", where.c_str());
         }
         ImGui::Spacing();
-        if (ImGui::Button(TR("Delete", "Apagar"), ImVec2(220 * sc, 0))) {
+        if (ImGui::Button("Delete", ImVec2(220 * sc, 0))) {
             bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
             set_job(ok ? "Game files deleted." : "Could not delete the game files (not in PokeLA-Victor's data folder?).", !ok);
             g_files_deleted = true, gb = -1;
@@ -2044,33 +2002,30 @@ static void prelaunch_tab(float sc) {
         }
         ImGui::SameLine();
         ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * sc, 0)) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+        if (ImGui::Button("Cancel", ImVec2(220 * sc, 0)) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
             ImGui::IsKeyPressed(ImGuiKey_Escape, false))
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::Spacing();
     ImGui::Spacing();
-    heading(TR("Game font", "Fonte do jogo"));
+    heading("Game font");
     import_fonts();
     bool fs = have_font(FONT_STD, 4), fe = have_font(FONT_EXT, 2);
-    ImGui::Text(TR("Text: %s    Button icons: %s", "Texto: %s    Ícones dos botões: %s"),
-                fs ? TR("Nintendo font (imported)", "fonte da Nintendo (importada)") : TR("substitute", "substituta"),
-                fe ? TR("imported", "importados") : TR("substitute", "substitutos"));
+    ImGui::Text("Text: %s    Button icons: %s",
+                fs ? "Nintendo font (imported)" : "substitute",
+                fe ? "imported" : "substitute");
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", TR("Fonts aren't included. For the original look, import your own copies of: "
+    ImGui::TextDisabled("%s", "Fonts aren't included. For the original look, import your own copies of: "
                                  "nintendo_udsg-r_std_003.bfttf (text) and nintendo_ext_003.bfttf (button icons). "
-                                 ".ttf versions with the same names work too.",
-                                 "As fontes não vêm junto. Para o visual original, importe as suas próprias cópias de: "
-                                 "nintendo_udsg-r_std_003.bfttf (texto) e nintendo_ext_003.bfttf (ícones dos botões). "
-                                 "Versões .ttf com os mesmos nomes também servem."));
+                                 ".ttf versions with the same names work too.");
     ImGui::PopTextWrapPos();
     if (!g_font_msg.empty()) ImGui::Text("%s", g_font_msg.c_str());
     static const SDL_DialogFileFilter font_f[] = {{"Switch fonts", "bfttf;ttf"}};
-    if (ImGui::Button(TR("Import fonts", "Importar fontes"))) SDL_ShowOpenFileDialog(picked_fonts, NULL, g_launcher_win, font_f, 1, NULL, true);
+    if (ImGui::Button("Import fonts")) SDL_ShowOpenFileDialog(picked_fonts, NULL, g_launcher_win, font_f, 1, NULL, true);
     if (fs || fe) {
         ImGui::SameLine();
-        if (ImGui::Button(TR("Use substitute font", "Usar fonte substituta"))) remove_fonts();
+        if (ImGui::Button("Use substitute font")) remove_fonts();
     }
 }
 
@@ -2110,28 +2065,12 @@ static int mods_on_count(void) {
 
 extern "C" int input_family_of_type(int type);
 
-static bool is_ptbr_mod_name(const std::string &name) {
-    std::string low = name;
-    for (char &c : low) c = (char)tolower((unsigned char)c);
-    return low.find("tradu") != std::string::npos ||
-           low.find("pt-br") != std::string::npos ||
-           low.find("ptbr") != std::string::npos ||
-           low.find("portugu") != std::string::npos;
-}
-
-static int find_ptbr_mod_index(void) {
-    for (int i = 0; i < (int)g_mods.size(); i++) {
-        if (is_ptbr_mod_name(g_mods[i].name)) return i;
-    }
-    return -1;
-}
-
 static std::string active_controller_label(void) {
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     if (!ids || n <= 0) {
         if (ids) SDL_free(ids);
-        return TR("Keyboard & Mouse", "Teclado & Mouse");
+        return "Keyboard & Mouse";
     }
     const char *name = SDL_GetGamepadNameForID(ids[0]);
     int type = SDL_GetGamepadTypeForID(ids[0]);
@@ -2381,7 +2320,7 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
     if (g_party.empty()) return 0;
     if (g_party_icons_proc && plat_proc_wait(g_party_icons_proc, false) >= 0)
         g_party_icons_proc = 0, g_party_icons.clear();  // (made: looked for again)
-    text(dl, F_LABEL, 13, x, y, C_CORAL_HI, TR("YOUR TEAM", "SEU TIME"));
+    text(dl, F_LABEL, 13, x, y, C_CORAL_HI, "YOUR TEAM");
     y += 26;
     float gap = 10, cw = (w - gap * 5) / 6, ch = cw + 44;
     for (size_t i = 0; i < g_party.size(); i++) {
@@ -2406,14 +2345,14 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
             }
             dl->AddConcavePolyFilled(pts, 10, C_CORAL_HI);
         }
-        const char *nm = m.egg ? TR("Egg", "Ovo") : m.name.c_str();
+        const char *nm = m.egg ? "Egg" : m.name.c_str();
         float nw = fminf(text_size(F_BODY, 13, nm).x, cw - 8);
         dl->PushClipRect(P(cx + 4, y), P(cx + cw - 4, y + ch), true);
         text(dl, F_BODY, 13, cx + (cw - nw) / 2, y + cw - 8, C_TEXT, nm);
         dl->PopClipRect();
         if (!m.egg) {
             char lv[24];
-            snprintf(lv, sizeof lv, TR("Lv. %d", "Nv. %d"), m.level);
+            snprintf(lv, sizeof lv, "Lv. %d", m.level);
             text(dl, F_LABEL, 13, cx + (cw - text_size(F_LABEL, 13, lv).x) / 2, y + cw + 12, C_LILAC, lv);
         }
     }
@@ -2424,7 +2363,6 @@ extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
     settings_load();
-    lang_update();
     static bool update_checked;  // (once per launch, not again after a "Title screen" reboot)
     if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
         update_checked = true;
@@ -2461,7 +2399,7 @@ extern "C" void launcher_run(const char *root) {
     const char *fonts[] = {getenv("LARECOMP_LAUNCHER_FONT") ? getenv("LARECOMP_LAUNCHER_FONT") : "",  // (test)
                            own.c_str(), "fonts/nintendo_udsgr_std_003.ttf", "/System/Library/Fonts/Avenir Next.ttc",
                            "/System/Library/Fonts/Helvetica.ttc", "C:/Windows/Fonts/segoeui.ttf"};
-    // Latin-1 (Portuguese's accents) + ‹ › → ✓ ▸ — …
+    // Latin-1 (names and accents) + ‹ › → ✓ ▸ — …
     static const ImWchar ranges[] = {0x20, 0xFF, 0x2014, 0x2014, 0x2026, 0x2026, 0x2039, 0x203A, 0x2192, 0x2192,
                                      0x2713, 0x2713, 0x25B8, 0x25B8, 0};
     for (const char *p : fonts) {
@@ -2507,8 +2445,7 @@ extern "C" void launcher_run(const char *root) {
     g_mods_changed = true, g_save_scanned = false;
     bool play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: mods /
-    // saves / about / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect; :pt or :en after it
-    // picks the language
+    // saves / about / settings[:<tab>] / askdelete / setup / extracting / fail<1-8> / tip / aspect
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     bool test_busy = false;
     if (shot_at) {
@@ -2516,8 +2453,6 @@ extern "C" void launcher_run(const char *root) {
         layer.framebufferOnly = NO;
 #endif
         const char *spec = getenv("LARECOMP_LAUNCHER_SHOT"), *pg = strchr(spec, ':');
-        if (strstr(spec, ":pt")) g_settings.ui_lang = UI_LANG_PT, lang_update();
-        if (strstr(spec, ":en")) g_settings.ui_lang = UI_LANG_EN, lang_update();
         if (pg && !strncmp(pg + 1, "mods", 4)) g_tab = TAB_MODS;
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
@@ -2686,15 +2621,15 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetScrollX(0), ImGui::SetScrollY(0);
             ImDrawList *dl = ImGui::GetWindowDrawList();
 
-            // ---- top bar: logo, version, the pages, PT | EN
+            // ---- top bar: logo, version, the pages
             dl->AddRectFilled(P(0, 0), P(W_, 64), IM_COL32(22, 19, 37, 247));
             dl->AddLine(P(0, 64), P(W_, 64), IM_COL32(255, 255, 255, 18), 1.2f * g_s);
             logo(dl, 26, 17, 30);
             float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "PokeLA-Victor").y / 2, C_TEXT, "PokeLA-Victor").x;
             text(dl, F_SMALL, 13, lx + 8, 32 - text_size(F_SMALL, 13, "v").y / 2 + 1, C_MUTED, LARECOMP_VERSION);
-            const char *tab_names[N_TABS] = {TR("Home", "Início"), TR("Mods", "Mods"), TR("Saves", "Saves"),
-                                             TR("Settings", "Configurações"), TR("About", "Sobre")};
-            float tx = fmaxf(lx + 108, W_ * .5f - 190);
+            const char *tab_names[N_TABS] = {"Home", "Mods", "Saves",
+                                             "Settings", "About"};
+            float tx = fmaxf(lx + 108, W_ - 480);
             int prev_tab = g_tab;
             for (int i = 0; i < N_TABS; i++) {
                 float tw = text_size(F_LABEL, 15, tab_names[i]).x + 32;
@@ -2715,28 +2650,6 @@ extern "C" void launcher_run(const char *root) {
                 text(dl, F_LABEL, 15, tx + 16, 32 - th / 2, cur ? C_CORAL_HI : !en ? IM_COL32(185, 174, 204, 110) : C_SOFT,
                      tab_names[i]);
                 tx += tw + 4;
-            }
-            {  // PT | EN
-                float sw = 92, sx = W_ - 24 - sw, sy = 17, sh = 30;
-                dl->AddRectFilled(P(sx, sy), P(sx + sw, sy + sh), IM_COL32(255, 255, 255, 18), sh / 2 * g_s);
-                for (int i = 0; i < 2; i++) {
-                    bool on = (i == 0) == g_pt;
-                    float bx = sx + 3 + i * (sw - 6) / 2, bw = (sw - 6) / 2;
-                    ImGui::SetCursorScreenPos(P(bx, sy + 3));
-                    ImGui::PushID(100 + i);
-                    if (ui_invisible_button("##lang", S(bw, sh - 6), ImGuiButtonFlags_EnableNav)) {
-                        g_settings.ui_lang = i == 0 ? UI_LANG_PT : UI_LANG_EN;
-                        settings_save();
-                        lang_update();
-                    }
-                    bool hot = item_hot();
-                    ImGui::PopID();
-                    if (on) dl->AddRectFilled(P(bx, sy + 3), P(bx + bw, sy + sh - 3), C_TEXT, (sh - 6) / 2 * g_s);
-                    else if (hot) dl->AddRectFilled(P(bx, sy + 3), P(bx + bw, sy + sh - 3), IM_COL32(255, 255, 255, 30), (sh - 6) / 2 * g_s);
-                    const char *l = i == 0 ? "PT" : "EN";
-                    ImVec2 ts = text_size(F_LABEL, 13, l);
-                    text(dl, F_LABEL, 13, bx + (bw - ts.x) / 2, sy + (sh - ts.y) / 2, on ? IM_COL32(37, 32, 57, 255) : C_SOFT, l);
-                }
             }
             // L / R (Q / E) change pages (not while typing, in a question, or setting a binding)
             int cap_dev;
@@ -2764,8 +2677,7 @@ extern "C" void launcher_run(const char *root) {
             bool failed = g_job_failed;
             pthread_mutex_unlock(&g_lock);
             bool ready = status.empty();
-            Status bar = {C_GREEN, TR("All set · game files checked · game code built",
-                                      "Tudo pronto · arquivos verificados · código do jogo compilado")};
+            Status bar = {C_GREEN, "All set · game files checked · game code built"};
 
             // ================= Play
             if (g_tab == TAB_PLAY) {
@@ -2780,29 +2692,27 @@ extern "C" void launcher_run(const char *root) {
                     float f = test_busy ? 0.62f : extract_progress();
                     bool building = g_build_frac >= 0, icons = job.find("button icons") != std::string::npos;
                     int step = icons ? 2 : building ? 1 : 0;
-                    page_title(dl, x, 104, TR("FIRST TIME · ONLY ONCE", "PRIMEIRA VEZ · SÓ ACONTECE UMA VEZ"),
-                               TR("Getting the game ready", "Preparando o jogo"));
-                    text(dl, F_BODY, 16, x, 196, C_SOFT, TR("Your game files are read and the game's code is compiled for "
+                    page_title(dl, x, 104, "FIRST TIME · ONLY ONCE",
+                               "Getting the game ready");
+                    text(dl, F_BODY, 16, x, 196, C_SOFT, "Your game files are read and the game's code is compiled for "
                                                             "your processor. You can leave this window open and do "
-                                                            "something else.", "Os seus arquivos do jogo são lidos e o "
-                                                            "código do jogo é compilado para o seu processador. Pode "
-                                                            "deixar esta janela aberta e fazer outra coisa."), w);
+                                                            "something else.", w);
                     float cy = 262, ch = 230;
                     panel(dl, x, cy, w, ch);
                     char pct[16];
                     snprintf(pct, sizeof pct, "%d%%", (int)(f * 100));
                     ImVec2 ps = text(dl, F_H2, 30, x + 24, cy + 16, C_CORAL_HI, pct);
-                    const char *now_t = step == 0 ? TR("Reading your game files", "Lendo os seus arquivos do jogo")
-                                      : step == 1 ? TR("Compiling the game's code", "Compilando o código do jogo")
-                                                  : TR("Drawing the button icons", "Desenhando os ícones dos botões");
+                    const char *now_t = step == 0 ? "Reading your game files"
+                                      : step == 1 ? "Compiling the game's code"
+                                                  : "Drawing the button icons";
                     text(dl, F_BODY, 15, x + 34 + ps.x, cy + 16 + ps.y - text_size(F_BODY, 15, now_t).y - 4, C_SOFT, now_t);
                     float by = cy + 24 + ps.y;
                     dl->AddRectFilled(P(x + 24, by), P(x + w - 24, by + 12), IM_COL32(255, 255, 255, 22), 6 * g_s);
                     if (f > 0) dl->AddRectFilledMultiColor(P(x + 24, by), P(x + 24 + (w - 48) * f, by + 12), C_LILAC, C_CORAL,
                                                            C_CORAL, C_LILAC);
-                    const char *steps[3] = {TR("Read your game files", "Ler os seus arquivos do jogo"),
-                                            TR("Compile the game's code (the longest part)", "Compilar o código do jogo (a parte mais demorada)"),
-                                            TR("Draw the button icons", "Desenhar os ícones dos botões")};
+                    const char *steps[3] = {"Read your game files",
+                                            "Compile the game's code (the longest part)",
+                                            "Draw the button icons"};
                     for (int i = 0; i < 3; i++) {
                         float ly = by + 30 + i * 34;
                         ImU32 c = i < step ? C_TEXT : i == step ? C_CORAL_HI : C_MUTED;
@@ -2818,23 +2728,22 @@ extern "C" void launcher_run(const char *root) {
                     {   // the time since the click, and the button that opens the live log below
                         int el = (int)(ImGui::GetTime() - build_t0);
                         char tm[96];
-                        int n = snprintf(tm, sizeof tm, "%s %02d:%02d:%02d", TR("Time", "Tempo"), el / 3600, el / 60 % 60, el % 60);
+                        int n = snprintf(tm, sizeof tm, "%s %02d:%02d:%02d", "Time", el / 3600, el / 60 % 60, el % 60);
                         // (the time left, from the bar's pace once it has moved a little: a rough guide, never shown below 1 min)
                         if (f > 0.05f && f < 0.99f && el > 30) {
                             int left = (int)(el * (1 - f) / f / 60) + 1;
-                            snprintf(tm + n, sizeof tm - n, TR("  ·  ~%d min left", "  ·  faltam ~%d min"), left);
+                            snprintf(tm + n, sizeof tm - n, "  ·  ~%d min left", left);
                         }
                         ImVec2 ts = text_size(F_LABEL, 17, tm);
                         text(dl, F_LABEL, 17, x + w - 24 - ts.x, cy + 22, C_TEXT, tm);
-                        const char *lbl = show_build_log ? TR("Hide log", "Esconder log") : TR("Show log", "Ver log");
+                        const char *lbl = show_build_log ? "Hide log" : "Show log";
                         if (button("##build_log", lbl, x + w - 24 - 170, cy + ch - 54, 170, 40, BTN_SECONDARY))
                             show_build_log = !show_build_log;
                     }
                     if (!show_build_log) {  // (PLAY waits, greyed out: the live log takes its row while open)
-                        button("##play_wait", TR("PLAY", "JOGAR"), x, cy + ch + 26, 200, 60, BTN_PRIMARY, false, IC_PLAY, F_BTN, 24);
+                        button("##play_wait", "PLAY", x, cy + ch + 26, 200, 60, BTN_PRIMARY, false, IC_PLAY, F_BTN, 24);
                         text(dl, F_BODY, 14, x + 220, cy + ch + 46, C_MUTED,
-                             TR("After an update only what changed is compiled again.",
-                                "Depois de atualizações, só o que mudou é compilado de novo."));
+                             "After an update only what changed is compiled again.");
                     } else {
                         {  // the live log (runtime/gamebuild.c gamebuild_log_text), along the bottom
                             static char logbuf[400 * 200];
@@ -2843,9 +2752,9 @@ extern "C" void launcher_run(const char *root) {
                             panel(dl, lx, ly, lw, lh, IM_COL32(6, 12, 22, 250));
                             {   // copy it all (to paste into an issue) / the logs folder (the build's files to attach)
                                 float bw = 150, by = ly + 8, bx = lx + lw - 12 - bw;
-                                if (button("##log_folder", TR("Logs folder", "Pasta de logs"), bx, by, bw, 34, BTN_GHOST, true, IC_FOLDER))
+                                if (button("##log_folder", "Logs folder", bx, by, bw, 34, BTN_GHOST, true, IC_FOLDER))
                                     reveal_folder("logs");
-                                if (button("##log_copy", TR("Copy log", "Copiar log"), bx - 8 - bw, by, bw, 34, BTN_GHOST))
+                                if (button("##log_copy", "Copy log", bx - 8 - bw, by, bw, 34, BTN_GHOST))
                                     SDL_SetClipboardText(logbuf);
                                 lw -= 2 * bw + 20;  // (the text beside them)
                             }
@@ -2854,52 +2763,43 @@ extern "C" void launcher_run(const char *root) {
                             ImGui::BeginChild("##build_log_view", ImVec2((lw - 20) * g_s, (lh - 16) * g_s), false,
                                               ImGuiWindowFlags_HorizontalScrollbar);
                             bool at_end = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4;
-                            ImGui::TextUnformatted(logbuf[0] ? logbuf : TR("(waiting for the build to start...)",
-                                                                           "(esperando a compilação começar...)"));
+                            ImGui::TextUnformatted(logbuf[0] ? logbuf : "(waiting for the build to start...)");
                             if (at_end) ImGui::SetScrollHereY(1.0f);  // (follows the end unless scrolled up to read)
                             ImGui::EndChild();
                             ImGui::PopStyleColor();
                         }
                     }
-                    bar = {C_CORAL, TR("Setting up the game...", "Preparando o jogo...")};
+                    bar = {C_CORAL, "Setting up the game..."};
                 } else if (!ready || g_changing_folder) {
                     // ---- not set up (or choosing another dump): the folder with the dump + keys, then set up
                     bool rebuild = !ready && src.empty() && check_copied_files(g_root).empty();  // (an update: new code)
-                    page_title(dl, x, 104, rebuild ? TR("AFTER AN UPDATE", "DEPOIS DE UMA ATUALIZAÇÃO") : TR("SET UP", "CONFIGURAÇÃO"),
-                               rebuild ? TR("The game code needs a rebuild", "O código do jogo precisa ser recompilado")
-                                       : TR("Let's set the game up", "Vamos preparar o jogo"));
+                    page_title(dl, x, 104, rebuild ? "AFTER AN UPDATE" : "SET UP",
+                               rebuild ? "The game code needs a rebuild"
+                                       : "Let's set the game up");
                     const char *what = rebuild
-                        ? TR("This version of PokeLA-Victor builds the game's code a little differently. Your game files "
-                             "are already here: only the code is compiled again (a few minutes).",
-                             "Esta versão do PokeLA-Victor compila o código do jogo de um jeito um pouco diferente. Os seus "
-                             "arquivos do jogo já estão aqui: só o código é compilado de novo (alguns minutos).")
-                        : TR("Choose the folder with your own copy of Pokémon Legends: Arceus, either way:\n"
+                        ? "This version of PokeLA-Victor builds the game's code a little differently. Your game files "
+                             "are already here: only the code is compiled again (a few minutes)."
+                        : "Choose the folder with your own copy of Pokémon Legends: Arceus, either way:\n"
                              "· the game extracted (exefs and romfs folders, as an emulator or your Switch extracts them): "
                              "no keys needed;\n"
                              "· or your dump: the base game (.xci or .nsp), optionally the update and the DLC (.nsp), and "
                              "the prod.keys from your Switch.\n"
-                             "You can also drop the folder on this window. The game isn't included with PokeLA-Victor.",
-                             "Escolha a pasta com a sua própria cópia de Pokémon Legends: Arceus, de um destes jeitos:\n"
-                             "· o jogo extraído (pastas exefs e romfs, como um emulador ou o seu Switch extraem): sem "
-                             "precisar de keys;\n"
-                             "· ou o seu dump: o jogo base (.xci ou .nsp), se quiser a atualização e a DLC (.nsp), e o "
-                             "prod.keys do seu Switch.\n"
-                             "Também dá para arrastar a pasta para esta janela. O jogo não vem com o PokeLA-Victor.");
+                             "You can also drop the folder on this window. The game isn't included with PokeLA-Victor.";
                     float ty = 196 + text(dl, F_BODY, 16, x, 196, C_SOFT, what, w).y + 22;
                     if (!rebuild) {
                         panel(dl, x, ty, w, 64, C_PANEL);
                         icon(dl, IC_FOLDER, x + 30, ty + 32, 22, src.empty() ? C_MUTED : C_LILAC);
-                        std::string shown = src.empty() ? TR("No folder chosen yet", "Nenhuma pasta escolhida ainda") : src;
+                        std::string shown = src.empty() ? "No folder chosen yet" : src;
                         dl->PushClipRect(P(x + 50, ty), P(x + w - 150, ty + 64), true);
                         text(dl, F_BODY, 15, x + 52, ty + 32 - text_size(F_BODY, 15, "A").y / 2, src.empty() ? C_MUTED : C_TEXT,
                              shown.c_str());
                         dl->PopClipRect();
-                        if (button("##pick", TR("Choose...", "Escolher..."), x + w - 138, ty + 12, 124, 40, BTN_SECONDARY))
+                        if (button("##pick", "Choose...", x + w - 138, ty + 12, 124, 40, BTN_SECONDARY))
                             SDL_ShowOpenFolderDialog(picked, NULL, win, NULL, false);
                         ty += 84;
                     }
                     bool can = rebuild || !src.empty();
-                    const char *setup_txt = rebuild ? TR("Compile now", "Compilar agora") : TR("Set up the game", "Preparar o jogo");
+                    const char *setup_txt = rebuild ? "Compile now" : "Set up the game";
                     float setup_w = text_size(F_LABEL, 17, setup_txt).x + 2 * (54 * 0.42f) + (17 * 1.15f + 17 * 1.15f * 0.55f);
                     if (button("##setup", setup_txt, x, ty, setup_w, 54, BTN_PRIMARY, can, IC_PLAY, F_LABEL, 17, true)) {
                         pthread_mutex_lock(&g_lock);
@@ -2914,7 +2814,7 @@ extern "C" void launcher_run(const char *root) {
                     // button (2026-11-19). The start screen's own setup (extract_thread) reads .nsp / .xci directly.
                     // LARECOMP_SHOW_EXTRACTOR=1: the button again (for a copy of PokeL-Extractor.exe next to the app).
                     if (!rebuild && getenv("LARECOMP_SHOW_EXTRACTOR")) {
-                        const char *ext_txt = TR("Extract ROM (PokeL-Extractor)", "Extrair ROM (PokeL-Extractor)");
+                        const char *ext_txt = "Extract ROM (PokeL-Extractor)";
                         float ext_w = text_size(F_LABEL, 16, ext_txt).x + 2 * (54 * 0.42f) + (16 * 1.15f + 16 * 1.15f * 0.55f);
                         if (button("##extractor", ext_txt, cur_x, ty, ext_w, 54, BTN_SECONDARY, true, IC_FOLDER, F_LABEL, 16)) {
                             std::string ext = std::string(rt_data_root()) + "/PokeL-Extractor.exe";
@@ -2925,55 +2825,54 @@ extern "C" void launcher_run(const char *root) {
                         cur_x += ext_w + 16;
                     }
                     if (g_changing_folder && ready) {
-                        if (button("##cancel_folder", TR("Cancel", "Cancelar"), cur_x, ty + 7, 0, 40, BTN_GHOST) || back_key)
+                        if (button("##cancel_folder", "Cancel", cur_x, ty + 7, 0, 40, BTN_GHOST) || back_key)
                             g_changing_folder = false, g_focus_play = true;
                     }
                     ty += 74;
                     if (failed && g_fail) {  // what went wrong, and what to do
-                        std::string hint = g_fail_detail.empty() ? fail_hint(g_fail, g_pt) : g_fail_detail + "\n" + fail_hint(g_fail, g_pt);
+                        std::string hint = g_fail_detail.empty() ? fail_hint(g_fail) : g_fail_detail + "\n" + fail_hint(g_fail);
                         float hh = text_size(F_BODY, 14, hint.c_str(), w - 48).y;
                         panel(dl, x, ty, w, hh + 64, IM_COL32(40, 12, 10, 220), IM_COL32(255, 138, 112, 90));
-                        text(dl, F_LABEL, 16, x + 24, ty + 14, C_RED, fail_head(g_fail, g_pt));
+                        text(dl, F_LABEL, 16, x + 24, ty + 14, C_RED, fail_head(g_fail));
                         text(dl, F_BODY, 14, x + 24, ty + 42, C_SOFT, hint.c_str(), w - 48);
                     }
-                    bar = failed && g_fail ? Status{C_RED, fail_head(g_fail, g_pt)}
-                        : Status{C_CORAL, rebuild ? TR("The game code needs a rebuild", "O código do jogo precisa ser recompilado")
-                                                 : TR("Set up the game files to play", "Prepare os arquivos do jogo para jogar")};
+                    bar = failed && g_fail ? Status{C_RED, fail_head(g_fail)}
+                        : Status{C_CORAL, rebuild ? "The game code needs a rebuild"
+                                                 : "Set up the game files to play"};
                 } else {
                     // ---- ready
-                    text(dl, F_LABEL, 15, x, 102, C_LILAC, TR("HISUI   /   EXPEDITION", "HISUI   /   EXPEDIÇÃO"));
+                    text(dl, F_LABEL, 15, x, 102, C_LILAC, "HISUI   /   EXPEDITION");
                     text(dl, F_H1, 48, x, 132, C_TEXT, "Pokémon Legends: Arceus");
                     float ty = 218;
                     if (!g_save_scanned) saves_scan();
                     float cx = x;
-                    cx += chip(dl, cx, ty, IC_CHECK, std::string(TR("Version ", "Versão ")) + game_version(g_root) +
+                    cx += chip(dl, cx, ty, IC_CHECK, std::string("Version ") + game_version(g_root) +
                                                       (is_dir(g_root + "/aoc") ? " + DLC" : "")) + 8;
                     int on = mods_on_count();
                     char mods_t[64];
-                    snprintf(mods_t, sizeof mods_t, on == 1 ? TR("1 mod on", "1 mod ativo") : TR("%d mods on", "%d mods ativos"), on);
+                    snprintf(mods_t, sizeof mods_t, on == 1 ? "1 mod on" : "%d mods on", on);
                     cx += chip(dl, cx, ty, IC_LAYERS, mods_t) + 8;
                     ty += 42;
                     cx = x + chip(dl, x, ty, IC_GAMEPAD, active_controller_label()) + 8;
-                    if (g_save_time) chip(dl, cx, ty, IC_SAVE, std::string(TR("Save from ", "Save de ")) + fmt_time(g_save_time));
+                    if (g_save_time) chip(dl, cx, ty, IC_SAVE, std::string("Save from ") + fmt_time(g_save_time));
                     ty += 34;
                     {   // this PC's likely trouble, before PLAY: an old graphics driver (#43), little RAM (#24)
                         std::string warn;
-                        if (const char *d = vk_driver_advice(g_pt)) warn = d;
+                        if (const char *d = vk_driver_advice()) warn = d;
                         int ram_mb = SDL_GetSystemRAM();
                         if (ram_mb > 0 && ram_mb <= 8 * 1024 + 512) {
                             if (!warn.empty()) warn += "\n";
-                            warn += TR("This PC has 8 GB of RAM or less: close the browser and other programs before playing.",
-                                       "Este PC tem 8 GB de RAM ou menos: feche o navegador e outros programas antes de jogar.");
+                            warn += "This PC has 8 GB of RAM or less: close the browser and other programs before playing.";
                         }
                         if (!warn.empty()) {
                             dl->AddCircleFilled(P(x + 9, ty + 10), 4 * g_s, C_CORAL_HI);  // (a dot: the launcher has no info icon)
                             ty += text(dl, F_BODY, 14, x + 26, ty, C_CORAL_HI, warn.c_str(), w - 26).y + 12;
                         } else ty += 34;
                     }
-                    bool pressed = button("##play", TR("Play game", "Jogar"), x, ty, 190, 68, BTN_PRIMARY, true, IC_PLAY, F_BTN, 22);
+                    bool pressed = button("##play", "Play game", x, ty, 190, 68, BTN_PRIMARY, true, IC_PLAY, F_BTN, 22);
                     if (g_focus_play) ImGui::SetKeyboardFocusHere(-1), g_focus_play = false;
                     float pw = ImGui::GetItemRectSize().x / g_s;
-                    if (button("##chg", TR("Game folder", "Pasta do jogo"), x + pw + 14, ty + 8, 0, 52, BTN_SECONDARY,
+                    if (button("##chg", "Game folder", x + pw + 14, ty + 8, 0, 52, BTN_SECONDARY,
                                true, IC_FOLDER)) {
                         g_changing_folder = true;
                         pthread_mutex_lock(&g_lock);
@@ -2981,7 +2880,7 @@ extern "C" void launcher_run(const char *root) {
                         pthread_mutex_unlock(&g_lock);
                     }
                     float chg_w = ImGui::GetItemRectSize().x / g_s;
-                    if (button("##rebuild", TR("Recompile game", "Recompilar jogo"), x + pw + 14 + chg_w + 14, ty + 8, 0, 52, BTN_SECONDARY,
+                    if (button("##rebuild", "Recompile game", x + pw + 14 + chg_w + 14, ty + 8, 0, 52, BTN_SECONDARY,
                                true)) {
                         std::string lib = g_root + "/" + GAMELIB_NAME;
                         std::string lib_id = lib + ".id";
@@ -3026,102 +2925,34 @@ extern "C" void launcher_run(const char *root) {
             // ================= Mods
             if (g_tab == TAB_MODS) {
                 float x = 56, w = W_ - 112, y = 88;
-                ImVec2 ts = text(dl, F_H1, 36, x, y, C_TEXT, TR("Mods", "Mods"));
+                ImVec2 ts = text(dl, F_H1, 36, x, y, C_TEXT, "Mods");
                 char cnt[64];
-                snprintf(cnt, sizeof cnt, TR("%d of %d on", "%d de %d ativos"), mods_on_count(), (int)g_mods.size());
+                snprintf(cnt, sizeof cnt, "%d of %d on", mods_on_count(), (int)g_mods.size());
                 float cw = text_size(F_LABEL, 13, cnt).x + 24;
                 dl->AddRectFilled(P(x + ts.x + 14, y + ts.y / 2 - 13), P(x + ts.x + 14 + cw, y + ts.y / 2 + 13),
                                   IM_COL32(189, 174, 255, 40), 13 * g_s);
                 text(dl, F_LABEL, 13, x + ts.x + 26, y + ts.y / 2 - text_size(F_LABEL, 13, cnt).y / 2, IM_COL32(127, 230, 224, 255), cnt);
                 float open_w = 200, en_w = 120, dis_w = 135, gap = 8;
                 float rx = x + w - open_w;
-                if (button("##openmods", TR("Open mods folder", "Abrir pasta de mods"), rx, y + 6, open_w, 44, BTN_SECONDARY,
+                if (button("##openmods", "Open mods folder", rx, y + 6, open_w, 44, BTN_SECONDARY,
                            true, IC_FOLDER)) {
                     mkdir("mods", 0755);
                     reveal_folder("mods");
                 }
                 rx -= (en_w + gap);
-                if (button("##enall", TR("Enable all", "Ativar todos"), rx, y + 6, en_w, 44, BTN_SECONDARY, !g_mods.empty())) {
+                if (button("##enall", "Enable all", rx, y + 6, en_w, 44, BTN_SECONDARY, !g_mods.empty())) {
                     for (auto &m : g_mods) m.on = true;
                     mods_store();
                 }
                 rx -= (dis_w + gap);
-                if (button("##disall", TR("Disable all", "Desativar todos"), rx, y + 6, dis_w, 44, BTN_GHOST, !g_mods.empty())) {
+                if (button("##disall", "Disable all", rx, y + 6, dis_w, 44, BTN_GHOST, !g_mods.empty())) {
                     for (auto &m : g_mods) m.on = false;
                     mods_store();
                 }
                 y += ts.y + 10;
-                y += text(dl, F_BODY, 15, x, y, C_SOFT, TR("Mods replace the game's files (a romfs folder): translations, "
-                                                          "textures, models. Mods of the game's code (exefs, IPS, cheats) "
-                                                          "don't work here. Where two mods replace the same file, the one "
-                                                          "higher up wins.", "Mods trocam arquivos do jogo (uma pasta romfs): "
-                                                          "tradução, texturas, modelos. Mods que mexem no código do jogo "
-                                                          "(exefs, IPS, cheats) não funcionam aqui. Se dois mods trocam o "
-                                                          "mesmo arquivo, vale o que está mais acima."), w).y + 16;
-                // ---- Destaque Tradução PT-BR (1-Clique)
-                int pt_idx = find_ptbr_mod_index();
-                if (pt_idx >= 0) {
-                    float card_h = 70;
-                    bool pt_on = g_mods[pt_idx].on;
-                    bool pt_first = (pt_idx == 0);
-                    ImU32 card_bg = pt_on ? IM_COL32(10, 36, 44, 235) : IM_COL32(24, 28, 36, 220);
-                    ImU32 card_border = pt_on ? C_LILAC : IM_COL32(245, 158, 11, 140);
-                    panel(dl, x, y, w, card_h, card_bg, card_border);
-
-                    // Badge / Flag box
-                    dl->AddRectFilled(P(x + 14, y + 12), P(x + 58, y + 58), pt_on ? IM_COL32(189, 174, 255, 45) : IM_COL32(255, 255, 255, 14), 10 * g_s);
-                    ImVec2 bs = text_size(F_H2, 17, "BR");
-                    text(dl, F_H2, 17, x + 36 - bs.x / 2, y + 35 - bs.y / 2, pt_on ? C_LILAC : C_MUTED, "BR");
-
-                    // Title
-                    ImVec2 tit_sz = text(dl, F_LABEL, 17, x + 70, y + 12, C_TEXT, TR("Portuguese Translation (PT-BR)", "Tradução para Português (PT-BR)"));
-
-                    // Status Pill
-                    const char *badge_t = (pt_on && pt_first) ? TR("ACTIVE · TOP PRIORITY", "ATIVA · PRIORIDADE #1")
-                                        : pt_on ? TR("ACTIVE", "ATIVA") : TR("DISABLED", "DESATIVADA");
-                    ImU32 badge_c = (pt_on && pt_first) ? C_GREEN : pt_on ? C_LILAC : C_CORAL_HI;
-                    float bw = text_size(F_LABEL, 11, badge_t).x + 18;
-                    dl->AddRectFilled(P(x + 70 + tit_sz.x + 12, y + 13), P(x + 70 + tit_sz.x + 12 + bw, y + 33),
-                                      pt_on ? IM_COL32(34, 197, 94, 38) : IM_COL32(245, 158, 11, 38), 6 * g_s);
-                    text(dl, F_LABEL, 11, x + 70 + tit_sz.x + 21, y + 16, badge_c, badge_t);
-
-                    // Subtitle
-                    char sub[128];
-                    snprintf(sub, sizeof sub, TR("%d translated files · Highest priority over base game texts",
-                                                 "%d arquivos traduzidos · Prioridade máxima sobre textos do jogo base"),
-                             g_mods[pt_idx].files);
-                    text(dl, F_BODY, 13, x + 70, y + 38, C_MUTED, sub);
-
-                    // 1-Click Action Button on the right
-                    float btn_w = (!pt_on || !pt_first) ? 260 : 190, btn_h = 44;
-                    if (!pt_on || !pt_first) {
-                        if (button("##act_ptbr", TR("Activate PT-BR (1-Click)", "Ativar Tradução PT-BR (1-Clique)"),
-                                   x + w - btn_w - 14, y + 13, btn_w, btn_h, BTN_PRIMARY, true, IC_CHECK)) {
-                            g_mods[pt_idx].on = true;
-                            if (pt_idx > 0) {
-                                ModEntry target = g_mods[pt_idx];
-                                g_mods.erase(g_mods.begin() + pt_idx);
-                                g_mods.insert(g_mods.begin(), target);
-                            }
-                            mods_store();
-                        }
-                    } else {
-                        if (button("##dis_ptbr", TR("Disable Translation", "Desativar Tradução"),
-                                   x + w - btn_w - 14, y + 13, btn_w, btn_h, BTN_GHOST)) {
-                            g_mods[pt_idx].on = false;
-                            mods_store();
-                        }
-                    }
-                    y += card_h + 14;
-                } else {
-                    float card_h = 52;
-                    panel(dl, x, y, w, card_h, IM_COL32(18, 26, 36, 200), IM_COL32(189, 174, 255, 80));
-                    icon(dl, IC_GLOBE, x + 24, y + 26, 18, C_LILAC);
-                    text(dl, F_BODY, 13, x + 44, y + 17, C_SOFT,
-                         TR("PT-BR Translation: Place the 'Tradução PT-BR' folder into mods/ or drop its .zip here to activate in 1 click.",
-                            "Tradução PT-BR: Coloque a pasta 'Tradução PT-BR' em mods/ ou arraste o arquivo .zip aqui para ativar com 1 clique."));
-                    y += card_h + 12;
-                }
+                y += text(dl, F_BODY, 15, x, y, C_SOFT, "Mods can replace textures, models and other RomFS files. "
+                          "If two mods replace the same file, the higher one takes priority. This page does not support "
+                          "code changes, IPS patches or cheats.", w).y + 16;
                 float list_h = H_ - 48 - 24 - 112 - 16 - y;
                 ImGui::SetCursorScreenPos(P(x, y));
                 ImGui::BeginChild("##modlist", S(w, list_h), 0, ImGuiWindowFlags_NavFlattened);
@@ -3131,8 +2962,7 @@ extern "C" void launcher_run(const char *root) {
                 if (g_mods.empty()) {
                     ImVec2 o = ImGui::GetCursorScreenPos();
                     cl->AddText(F_BODY, 15 * g_fb * g_s, ImVec2(o.x, o.y + 10 * g_s), C_MUTED,
-                                TR("No mods yet. Install one below, or drop a .zip / folder on this window.",
-                                   "Nenhum mod ainda. Instale um aqui embaixo, ou arraste um .zip / pasta para esta janela."));
+                                "No mods yet. Install one below, or drop a .zip / folder on this window.");
                 }
                 for (int i = 0; i < (int)g_mods.size(); i++) {
                     ModEntry &m = g_mods[i];
@@ -3140,24 +2970,19 @@ extern "C" void launcher_run(const char *root) {
                     float rw = w - 16, rh = 64;
                     ImVec2 save_o = g_o;
                     g_o = ImVec2(o.x - 0, o.y);  // (row-local coordinates for the helpers)
-                    bool is_pt = is_ptbr_mod_name(m.name);
-                    ImU32 row_bg = is_pt && m.on ? IM_COL32(12, 38, 46, 220) : m.on ? C_PANEL : IM_COL32(37, 32, 57, 170);
-                    ImU32 row_border = is_pt && m.on ? C_LILAC : C_LINE;
+                    ImU32 row_bg = m.on ? C_PANEL : IM_COL32(37, 32, 57, 170);
+                    ImU32 row_border = C_LINE;
                     cl->AddRectFilled(P(0, 0), P(rw, rh), row_bg, 14 * g_s);
-                    cl->AddRect(P(0, 0), P(rw, rh), row_border, 14 * g_s, 0, (is_pt && m.on ? 1.6f : 1.2f) * g_s);
+                    cl->AddRect(P(0, 0), P(rw, rh), row_border, 14 * g_s, 0, 1.2f * g_s);
                     cl->AddRectFilled(P(12, 10), P(56, 54), m.on ? IM_COL32(189, 174, 255, 36) : IM_COL32(255, 255, 255, 16), 10 * g_s);
-                    std::string ini = is_pt ? "BR" : m.name.substr(0, 2);
+                    std::string ini = m.name.substr(0, 2);
                     for (auto &c : ini) c = (char)toupper((unsigned char)c);
                     ImVec2 is = text_size(F_H2, 16, ini.c_str());
                     text(cl, F_H2, 16, 34 - is.x / 2, 32 - is.y / 2, m.on ? IM_COL32(127, 230, 224, 255) : C_MUTED, ini.c_str());
                     text(cl, F_LABEL, 17, 70, 10, m.on ? C_TEXT : C_SOFT, m.name.c_str());
-                    if (is_pt) {
-                        float nw = text_size(F_LABEL, 17, m.name.c_str()).x;
-                        text(cl, F_LABEL, 11, 70 + nw + 10, 14, C_GREEN, TR("[PT-BR TRANSLATION]", "[TRADUÇÃO PT-BR]"));
-                    }
                     char sub[96];
-                    snprintf(sub, sizeof sub, TR("%d files · mods/%s%s", "%d arquivos · mods/%s%s"), m.files, m.name.c_str(),
-                             m.on ? "" : TR(" · off", " · desligado"));
+                    snprintf(sub, sizeof sub, "%d files · mods/%s%s", m.files, m.name.c_str(),
+                             m.on ? "" : " · off");
                     text(cl, F_BODY, 13, 70, 36, C_MUTED, sub);
                     ImGui::PushID(i);
                     float bx = rw - 16 - 54 - 3 * 44;
@@ -3177,12 +3002,11 @@ extern "C" void launcher_run(const char *root) {
                 if (remove_at >= 0) confirm_name = g_mods[remove_at].name, ImGui::OpenPopup("##rmmod");
                 if (begin_question("##rmmod", s)) {
                     ImGui::PushTextWrapPos(0);
-                    ImGui::Text(TR("Delete the mod \"%s\"?", "Apagar o mod \"%s\"?"), confirm_name.c_str());
-                    ImGui::TextDisabled("%s", TR("Its folder in mods/ is deleted. To keep it, just switch it off.",
-                                                 "A pasta dele em mods/ é apagada. Para guardar, é só desligar."));
+                    ImGui::Text("Delete the mod \"%s\"?", confirm_name.c_str());
+                    ImGui::TextDisabled("%s", "Its folder in mods/ is deleted. To keep it, just switch it off.");
                     ImGui::PopTextWrapPos();
                     ImGui::Dummy(ImVec2(0, 10 * s));
-                    if (ImGui::Button(TR("Delete", "Apagar"), ImVec2(220 * s, 44 * s))) {
+                    if (ImGui::Button("Delete", ImVec2(220 * s, 44 * s))) {
                         plat_remove_tree(("mods/" + confirm_name).c_str());
                         fprintf(stderr, "[launcher] mod deleted: %s\n", confirm_name.c_str());
                         g_mods_changed = true;
@@ -3190,7 +3014,7 @@ extern "C" void launcher_run(const char *root) {
                     }
                     ImGui::SameLine();
                     ImGui::SetItemDefaultFocus();
-                    if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * s, 44 * s)) ||
+                    if (ImGui::Button("Cancel", ImVec2(220 * s, 44 * s)) ||
                         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
                         ImGui::CloseCurrentPopup();
                     ImGui::EndPopup();
@@ -3215,20 +3039,19 @@ extern "C" void launcher_run(const char *root) {
                     }
                 }
                 icon(dl, IC_UP_ARROW, x + 46, zy + 56, 30, C_CORAL);
-                text(dl, F_LABEL, 18, x + 78, zy + 26, C_TEXT, mbusy ? TR("Installing...", "Instalando...") : TR("Install a mod", "Instalar um mod"));
-                text(dl, F_BODY, 14, x + 78, zy + 56, C_SOFT, TR("Drop a .zip, .rar, .7z or a folder here, or click to choose a file",
-                                                                 "Arraste um .zip, .rar, .7z ou uma pasta para cá, ou clique para escolher"),
+                text(dl, F_LABEL, 18, x + 78, zy + 26, C_TEXT, mbusy ? "Installing..." : "Install a mod");
+                text(dl, F_BODY, 14, x + 78, zy + 56, C_SOFT, "Drop a .zip, .rar, .7z or a folder here, or click to choose a file",
                      w - 236 - 100);
-                if (button("##installdir", TR("Install a folder...", "Instalar pasta..."), x + w - 220, zy + 34, 220, 44,
+                if (button("##installdir", "Install a folder...", x + w - 220, zy + 34, 220, 44,
                            BTN_SECONDARY, !mbusy, IC_FOLDER))
                     SDL_ShowOpenFolderDialog(picked_mod, NULL, win, NULL, false);
                 pthread_mutex_lock(&g_mod_lock);
                 std::string mm = g_mod_msg;
                 bool mf = g_mod_failed;
                 pthread_mutex_unlock(&g_mod_lock);
-                bar = mbusy ? Status{C_CORAL, TR("Installing a mod...", "Instalando um mod...")}
+                bar = mbusy ? Status{C_CORAL, "Installing a mod..."}
                     : !mm.empty() ? Status{mf ? C_RED : C_GREEN, mm}
-                    : Status{C_LILAC, TR("Changes apply from the next game start", "As mudanças valem a partir do próximo início do jogo")};
+                    : Status{C_LILAC, "Changes apply from the next game start"};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
@@ -3242,37 +3065,33 @@ extern "C" void launcher_run(const char *root) {
                 float x = 56, gap = 20, cw = (W_ - 112 - gap) / 2, y = 88, h = H_ - 48 - 24 - y;
                 panel(dl, x, y, cw, h);
                 float ly = y + 22;
-                ly += text(dl, F_H1, 32, x + 26, ly, C_TEXT, TR("Saves", "Saves")).y + 10;
+                ly += text(dl, F_H1, 32, x + 26, ly, C_TEXT, "Saves").y + 10;
                 panel(dl, x + 26, ly, cw - 52, 96, IM_COL32(189, 174, 255, 26), IM_COL32(189, 174, 255, 90), 14);
-                text(dl, F_SMALL, 12, x + 44, ly + 14, C_LILAC, TR("CURRENT SAVE", "SAVE ATUAL"));
-                std::string cur = g_save_time ? std::string(TR("Saved ", "Salvo em ")) + fmt_time(g_save_time)
-                                              : TR("No save yet", "Nenhum save ainda");
+                text(dl, F_SMALL, 12, x + 44, ly + 14, C_LILAC, "CURRENT SAVE");
+                std::string cur = g_save_time ? std::string("Saved ") + fmt_time(g_save_time)
+                                              : "No save yet";
                 text(dl, F_H2, 20, x + 44, ly + 32, C_TEXT, cur.c_str());
                 if (g_save_time) text(dl, F_BODY, 13, x + 44, ly + 66, C_SOFT, (fmt_size(g_save_bytes) + " · save/save_0").c_str());
                 ly += 112;
                 float bx = x + 26;
-                if (button("##import", TR("Import save...", "Importar save..."), bx, ly, 0, 46, BTN_PRIMARY, true, IC_UP_ARROW,
+                if (button("##import", "Import save...", bx, ly, 0, 46, BTN_PRIMARY, true, IC_UP_ARROW,
                            F_LABEL, 15, false))
                     SDL_ShowOpenFolderDialog(picked_save, NULL, win, NULL, false);
                 bx += ImGui::GetItemRectSize().x / g_s + 10;
                 static const SDL_DialogFileFilter zip_f[] = {{"Zip", "zip"}};
-                if (button("##export", TR("Export (.zip)", "Exportar (.zip)"), bx, ly, 0, 46, BTN_SECONDARY, g_save_time != 0,
+                if (button("##export", "Export (.zip)", bx, ly, 0, 46, BTN_SECONDARY, g_save_time != 0,
                            IC_DOWN_ARROW))
                     SDL_ShowSaveFileDialog(picked_export, NULL, win, zip_f, 1, "PokeLA-Victor save.zip");
                 bx += ImGui::GetItemRectSize().x / g_s + 10;
-                if (button("##opensave", TR("Open folder", "Abrir pasta"), bx, ly, 0, 46, BTN_SECONDARY, true, IC_FOLDER)) {
+                if (button("##opensave", "Open folder", bx, ly, 0, 46, BTN_SECONDARY, true, IC_FOLDER)) {
                     mkdir("save", 0755);
                     reveal_folder("save");
                 }
                 ly += 64;
-                const char *from = TR("Where from: a JKSV backup (modded Switch: JKSV/Pokémon Legends Arceus/...), a save from "
+                const char *from = "Where from: a JKSV backup (modded Switch: JKSV/Pokémon Legends Arceus/...), a save from "
                                       "an emulator or from another copy of PokeLA-Victor. Choose the folder holding the file "
                                       "\"main\", or drop it (or a .zip) on this window. Your current save becomes a backup "
-                                      "first, so nothing is lost. The save must be from the same game version or older.",
-                                      "De onde: um backup do JKSV (Switch desbloqueado: JKSV/Pokémon Legends Arceus/...), um "
-                                      "save de emulador ou de outra cópia do PokeLA-Victor. Escolha a pasta com o arquivo "
-                                      "\"main\", ou arraste ela (ou um .zip) para esta janela. O save atual vira um backup "
-                                      "antes, então nada se perde. O save precisa ser da mesma versão do jogo ou mais antiga.");
+                                      "first, so nothing is lost. The save must be from the same game version or older.";
                 float fh = text_size(F_BODY, 14, from, cw - 92).y;
                 panel(dl, x + 26, ly, cw - 52, fh + 32, IM_COL32(255, 255, 255, 10), IM_COL32(255, 255, 255, 40), 14);
                 text(dl, F_BODY, 14, x + 46, ly + 16, C_SOFT, from, cw - 92);
@@ -3282,9 +3101,9 @@ extern "C" void launcher_run(const char *root) {
 
                 float rx = x + cw + gap;
                 panel(dl, rx, y, cw, h);
-                ImVec2 bt = text(dl, F_H2, 24, rx + 26, y + 22, C_TEXT, TR("Backups", "Backups"));
+                ImVec2 bt = text(dl, F_H2, 24, rx + 26, y + 22, C_TEXT, "Backups");
                 text(dl, F_BODY, 13, rx + 36 + bt.x, y + 22 + bt.y - text_size(F_BODY, 13, "A").y - 4, C_MUTED,
-                     TR("made on their own before an import or a restore", "feitos sozinhos antes de importar ou restaurar"));
+                     "made on their own before an import or a restore");
                 ImGui::SetCursorScreenPos(P(rx + 20, y + 30 + bt.y));
                 ImGui::BeginChild("##backups", S(cw - 40, h - 46 - bt.y - 34), 0, ImGuiWindowFlags_NavFlattened);
                 ImDrawList *cl = ImGui::GetWindowDrawList();
@@ -3292,7 +3111,7 @@ extern "C" void launcher_run(const char *root) {
                 if (g_backups.empty()) {
                     ImVec2 o = ImGui::GetCursorScreenPos();
                     cl->AddText(F_BODY, 14 * g_fb * g_s, ImVec2(o.x + 6 * g_s, o.y + 8 * g_s), C_MUTED,
-                                TR("No backups yet.", "Nenhum backup ainda."));
+                                "No backups yet.");
                 }
                 for (size_t i = 0; i < g_backups.size(); i++) {
                     ImVec2 o = ImGui::GetCursorScreenPos();
@@ -3304,22 +3123,21 @@ extern "C" void launcher_run(const char *root) {
                     text(cl, F_LABEL, 15, 50, 9, C_TEXT, fmt_time(g_backups[i].when).c_str());
                     text(cl, F_BODY, 12, 50, 32, C_MUTED, g_backups[i].dir.c_str());
                     ImGui::PushID((int)i);
-                    if (button("##restore", TR("Restore", "Restaurar"), rw - 128, 11, 116, 36, BTN_SECONDARY))
+                    if (button("##restore", "Restore", rw - 128, 11, 116, 36, BTN_SECONDARY))
                         confirm_dir = g_backups[i].dir, ImGui::OpenPopup("##restore_q");
                     if (begin_question("##restore_q", s)) {
                         ImGui::PushTextWrapPos(0);
-                        ImGui::TextUnformatted(TR("Restore this backup?", "Restaurar este backup?"));
-                        ImGui::TextDisabled("%s", TR("The save you have now becomes a backup too.",
-                                                     "O save que você tem agora também vira um backup."));
+                        ImGui::TextUnformatted("Restore this backup?");
+                        ImGui::TextDisabled("%s", "The save you have now becomes a backup too.");
                         ImGui::PopTextWrapPos();
                         ImGui::Dummy(ImVec2(0, 10 * s));
-                        if (ImGui::Button(TR("Restore", "Restaurar"), ImVec2(220 * s, 44 * s))) {
+                        if (ImGui::Button("Restore", ImVec2(220 * s, 44 * s))) {
                             save_restore(confirm_dir);
                             ImGui::CloseCurrentPopup();
                         }
                         ImGui::SameLine();
                         ImGui::SetItemDefaultFocus();
-                        if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * s, 44 * s)) ||
+                        if (ImGui::Button("Cancel", ImVec2(220 * s, 44 * s)) ||
                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
                             ImGui::CloseCurrentPopup();
                         ImGui::EndPopup();
@@ -3330,7 +3148,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::Dummy(ImVec2(1, 0));
                 }
                 ImGui::EndChild();
-                bar = {C_LILAC, TR("Saves live in the save folder next to PokeLA-Victor", "Os saves ficam na pasta save, ao lado do PokeLA-Victor")};
+                bar = {C_LILAC, "Saves live in the save folder next to PokeLA-Victor"};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
@@ -3349,7 +3167,7 @@ extern "C" void launcher_run(const char *root) {
                 menu_tabs_draw(sc, g_font_small, g_font_menu, false, prelaunch_tab);
                 ImGui::PopFont();
                 ImGui::EndChild();
-                bar = {C_LILAC, TR("Settings are saved as you change them · in game: F1", "As configurações são salvas na hora · no jogo: F1")};
+                bar = {C_LILAC, "Settings are saved as you change them · in game: F1"};
                 if (back_key && !controls_ui_took_back() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     bind_capture_cancel();
                     settings_save();
@@ -3362,35 +3180,28 @@ extern "C" void launcher_run(const char *root) {
                 float x = 72, w = fminf(760, W_ - 144), y = 100;
                 y += text(dl, F_H1, 40, x, y, C_TEXT, "PokeLA-Victor").y + 4;
                 y += text(dl, F_LABEL, 16, x, y, C_CORAL_HI,
-                          (std::string(TR("Version ", "Versão ")) + tag_label(LARECOMP_VERSION, false)).c_str()).y + 18;
-                const char *about = TR("A PC port of Pokémon Legends: Arceus made by static recompilation: the game's code is "
+                          (std::string("Version ") + tag_label(LARECOMP_VERSION, false)).c_str()).y + 18;
+                const char *about = "A PC port of Pokémon Legends: Arceus made by static recompilation: the game's code is "
                                        "turned into native code for your PC, and the Switch's system and graphics are "
                                        "rebuilt around it. Adapted from fabioschmidt01’s port (0.27.2), built on LAS Recomp by "
                                        "Peiikai and its contributors, with Ryujinx as a reference.\n\nNo part of the game "
                                        "is included: you bring your own dump and keys. Pokémon and Nintendo Switch are "
-                                       "trademarks of their owners; this project isn't affiliated with them.",
-                                       "Um port para PC de Pokémon Legends: Arceus feito por recompilação estática: o código "
-                                       "do jogo vira código nativo para o seu PC, e o sistema e os gráficos do Switch são "
-                                       "refeitos em volta dele. Baseado no port de fabioschmidt01 (0.27.2), feito sobre o LAS Recomp "
-                                       "do Peiikai e colaboradores, com o Ryujinx como referência.\n\nNenhuma parte do jogo "
-                                       "vem junto: você usa o seu próprio dump e as suas chaves. Pokémon e Nintendo Switch "
-                                       "são marcas dos seus donos; este projeto não tem ligação com eles.");
+                                       "trademarks of their owners; this project isn't affiliated with them.";
                 y += text(dl, F_BODY, 16, x, y, C_SOFT, about, w).y + 26;
-                if (button("##gh", TR("Project page (GitHub)", "Página do projeto (GitHub)"), x, y, 0, 48, BTN_SECONDARY))
+                if (button("##gh", "Project page (GitHub)", x, y, 0, 48, BTN_SECONDARY))
                     SDL_OpenURL(VICTOR_URL);
                 float bx2 = x + ImGui::GetItemRectSize().x / g_s + 12;
-                if (button("##issues", TR("Report a problem", "Relatar um problema"), bx2, y, 0, 48, BTN_SECONDARY))
+                if (button("##issues", "Report a problem", bx2, y, 0, 48, BTN_SECONDARY))
                     SDL_OpenURL(VICTOR_URL "/issues");
                 bx2 += ImGui::GetItemRectSize().x / g_s + 12;
-                if (button("##logs", TR("Open the logs folder", "Abrir a pasta de logs"), bx2, y, 0, 48, BTN_SECONDARY, true, IC_FOLDER))
+                if (button("##logs", "Open the logs folder", bx2, y, 0, 48, BTN_SECONDARY, true, IC_FOLDER))
                     reveal_folder("logs");
                 y += 48 + 12;
-                if (button("##savelogs", TR("Save logs to...", "Salvar logs em..."), x, y, 0, 48, BTN_SECONDARY, true, IC_SAVE))
+                if (button("##savelogs", "Save logs to...", x, y, 0, 48, BTN_SECONDARY, true, IC_SAVE))
                     SDL_ShowOpenFolderDialog(picked_logs_dir, NULL, g_launcher_win, NULL, false);
                 text(dl, F_BODY, 14, x + ImGui::GetItemRectSize().x / g_s + 14, y + 15, C_MUTED,
-                     TR("Copies the logs and settings to a folder you pick, to attach to a bug report.",
-                        "Copia os logs e as configurações para uma pasta que você escolher, para anexar num relatório de bug."));
-                bar = g_logs_saved.empty() ? Status{C_LILAC, TR("Thank you for playing!", "Obrigado por jogar!")}
+                     "Copies the logs and settings to a folder you pick, to attach to a bug report.");
+                bar = g_logs_saved.empty() ? Status{C_LILAC, "Thank you for playing!"}
                                            : Status{C_GREEN, g_logs_saved.c_str()};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
@@ -3435,12 +3246,12 @@ extern "C" void launcher_run(const char *root) {
                         if (FILE *f = fopen(g_upd_zip.c_str(), "rb")) { fseek(f, 0, SEEK_END); got = ftell(f); fclose(f); }
                         int pc = upd_size > 0 ? (int)(got * 100 / upd_size) : -1;
                         if (pc >= 0) frac = (pc > 100 ? 100 : pc) / 100.0f;
-                        msg = std::string(TR("Downloading ", "Baixando a versão ")) + tag_label(upd, false) +
+                        msg = std::string("Downloading ") + tag_label(upd, false) +
                               (pc >= 0 ? " — " + std::to_string(pc > 100 ? 100 : pc) + "%" : std::string("…"));
-                    } else if (ust == UPD_UNPACK) msg = TR("Unpacking the update…", "Descompactando a atualização…");
-                    else if (ust == UPD_INSTALL) msg = TR("Installing the update…", "Instalando a atualização…");
-                    else msg = std::string(TR("Update failed (", "A atualização falhou (")) + upd_err +
-                               TR(") — download it from the releases page", ") — baixe pela página de versões");
+                    } else if (ust == UPD_UNPACK) msg = "Unpacking the update…";
+                    else if (ust == UPD_INSTALL) msg = "Installing the update…";
+                    else msg = std::string("Update failed (") + upd_err +
+                               ") — download it from the releases page";
                     ImVec2 ms = text_size(F_LABEL, 14, msg.c_str());
                     float mx = W_ - 28 - ms.x, my = H_ - 24 - ms.y / 2;
                     if (ust != UPD_FAILED) {
@@ -3465,15 +3276,15 @@ extern "C" void launcher_run(const char *root) {
                 std::string updated = g_updated_tag;
                 pthread_mutex_unlock(&g_update_lock);
                 if (!updated.empty() && upd.empty() && ust == UPD_IDLE) {  // (just updated: said for this run)
-                    std::string m = std::string(TR("Updated to version ", "Atualizado para a versão ")) + tag_label(updated, false);
+                    std::string m = std::string("Updated to version ") + tag_label(updated, false);
                     ImVec2 ms = text_size(F_LABEL, 14, m.c_str());
                     float mx = W_ - 28 - ms.x, my = H_ - 24 - ms.y / 2;
                     dl->AddCircleFilled(P(mx - 12, H_ - 24), 4.5f * g_s, C_LILAC);
                     text(dl, F_LABEL, 14, mx, my, C_LILAC, m.c_str());
                 }
                 if (!upd.empty()) {
-                    std::string link = std::string(TR("New version ", "Nova versão ")) + tag_label(upd, false) +
-                                       TR(" available — see what's new", " disponível — ver novidades");
+                    std::string link = std::string("New version ") + tag_label(upd, false) +
+                                       " available — see what's new";
                     ImVec2 ls = text_size(F_LABEL, 14, link.c_str());
                     float lx2 = W_ - 28 - ls.x, ly2 = H_ - 24 - ls.y / 2;
                     ImGui::SetCursorScreenPos(P(lx2, ly2));
@@ -3487,7 +3298,7 @@ extern "C" void launcher_run(const char *root) {
                     if (click) SDL_OpenURL((RELEASE_PAGE + upd).c_str());
 #ifdef _WIN32
                     if (!upd_url.empty() && !busy && updater_on()) {  // "Update now" before it (not while the game code builds)
-                        const char *bl = TR("Update now", "Atualizar agora");
+                        const char *bl = "Update now";
                         ImVec2 bs = text_size(F_LABEL, 14, bl);
                         float bx = lx2 - 24 - bs.x - 20, by = H_ - 24 - (bs.y + 10) / 2;
                         ImGui::SetCursorScreenPos(P(bx, by));
@@ -3502,23 +3313,20 @@ extern "C" void launcher_run(const char *root) {
                         ImGui::SetNextWindowPos(P(W_ / 2, H_ / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
                         if (ImGui::BeginPopupModal("##updask", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
                             ImGui::PushFont(g_font_menu);
-                            ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", (std::string(TR("Update to version ", "Atualizar para a versão ")) +
+                            ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", (std::string("Update to version ") +
                                                                                  tag_label(upd, false) + "?").c_str());
                             ImGui::PopFont();
                             if (upd_size > 0)
-                                ImGui::Text(TR("PokeLA-Victor downloads it (%.0f MB) from GitHub, replaces its program files and opens again.",
-                                               "O PokeLA-Victor baixa a versão nova (%.0f MB) do GitHub, troca os arquivos do programa e abre de novo."),
+                                ImGui::Text("PokeLA-Victor downloads it (%.0f MB) from GitHub, replaces its program files and opens again.",
                                             upd_size / 1e6);
                             else
-                                ImGui::Text("%s", TR("PokeLA-Victor downloads it from GitHub, replaces its program files and opens again.",
-                                                     "O PokeLA-Victor baixa a versão nova do GitHub, troca os arquivos do programa e abre de novo."));
-                            ImGui::TextDisabled("%s", TR("Saves, mods, settings and the compiled game are kept as they are.",
-                                                         "Saves, mods, configurações e o jogo já compilado ficam como estão."));
+                                ImGui::Text("%s", "PokeLA-Victor downloads it from GitHub, replaces its program files and opens again.");
+                            ImGui::TextDisabled("%s", "Saves, mods, settings and the compiled game are kept as they are.");
                             ImGui::Spacing();
-                            if (ImGui::Button(TR("Update", "Atualizar"), ImVec2(220 * g_s, 0))) g_update_go = true, ImGui::CloseCurrentPopup();
+                            if (ImGui::Button("Update", ImVec2(220 * g_s, 0))) g_update_go = true, ImGui::CloseCurrentPopup();
                             ImGui::SameLine();
                             ImGui::SetItemDefaultFocus();
-                            if (ImGui::Button(TR("Cancel", "Cancelar"), ImVec2(220 * g_s, 0)) ||
+                            if (ImGui::Button("Cancel", ImVec2(220 * g_s, 0)) ||
                                 ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
                                 ImGui::CloseCurrentPopup();
                             ImGui::EndPopup();

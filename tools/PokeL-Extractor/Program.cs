@@ -35,7 +35,7 @@ public static class Program
     private static void RunCli(string[] args)
     {
         Console.WriteLine("==================================================================");
-        Console.WriteLine("PokeL-Extractor CLI — Extrator e Mesclador Standalone LibHac");
+        Console.WriteLine("PokeLA-Victor Extractor CLI");
         Console.WriteLine("==================================================================");
 
         string? inputDir = null;
@@ -55,7 +55,7 @@ public static class Program
 
         if (string.IsNullOrEmpty(inputDir) || string.IsNullOrEmpty(outDir))
         {
-            Console.WriteLine("Uso: PokeL-Extractor.exe --input <pasta_dumps> --output <pasta_extraida> [--keys <prod.keys>] [--no-recursive]");
+            Console.WriteLine("Usage: PokeL-Extractor.exe --input <game_folder> --output <destination> [--keys <prod.keys>] [--no-recursive]");
             return;
         }
 
@@ -68,19 +68,19 @@ public static class Program
 
         if (string.IsNullOrEmpty(keysPath) || !File.Exists(keysPath))
         {
-            Console.WriteLine("Erro: prod.keys não encontrado. Especifique com --keys <caminho>.");
+            Console.WriteLine("Could not find prod.keys. Supply the path with --keys <path>.");
             return;
         }
 
-        Console.WriteLine($"[1/4] Carregando chaves de: {keysPath}");
+        Console.WriteLine($"[1/4] Loading keys from {keysPath}");
         var keySet = PackageScanner.LoadKeySet(keysPath, titleKeysPath);
         if (keySet.HeaderKey.IsZeros())
         {
-            Console.WriteLine("Erro: O prod.keys não possui header_key válida.");
+            Console.WriteLine("Missing or invalid header_key in prod.keys.");
             return;
         }
 
-        Console.WriteLine($"[2/4] Escaneando arquivos em {inputDir} (Recursivo: {recursive})...");
+        Console.WriteLine($"[2/4] Scanning {inputDir} (recursive = {recursive})...");
         var files = PackageScanner.FindPackageFiles(inputDir, recursive);
         Console.WriteLine($"      Encontrados {files.Count} pacotes.");
 
@@ -97,11 +97,11 @@ public static class Program
 
         if (packages.Count == 0)
         {
-            Console.WriteLine("Erro: Nenhum jogo ou atualização do Switch foi identificado.");
+            Console.WriteLine("No Switch game or update identified.");
             return;
         }
 
-        Console.WriteLine($"[3/4] Extraindo e mesclando RomFS BKTR para: {outDir}...");
+        Console.WriteLine($"[3/4] Extracting and merging RomFS into {outDir}...");
         var engine = new ExtractorEngine();
         engine.OnLog += (level, msg) => Console.WriteLine($"[{level}] {msg}");
         engine.OnProgress += (prog) =>
@@ -113,11 +113,11 @@ public static class Program
         Console.WriteLine();
         if (ok)
         {
-            Console.WriteLine("[4/4] Concluído com sucesso! Pasta de destino pronta para o PokeLA-Victor.");
+            Console.WriteLine("[4/4] Files ready for PokeLA-Victor.");
         }
         else
         {
-            Console.WriteLine("Erro durante a extração.");
+            Console.WriteLine("Extraction failed.");
         }
     }
 }

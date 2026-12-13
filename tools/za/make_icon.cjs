@@ -27,7 +27,9 @@ const frames = sizes.map((size, i) => {
     offset += bytes.length;
     return bytes;
 });
-save("icon.ico", Buffer.concat([table, ...frames]));
+const ico = Buffer.concat([table, ...frames]);
+save("icon.ico", ico);
+fs.writeFileSync(path.resolve(__dirname, "../PokeL-Extractor/icon.ico"), ico);
 function chunk(id, payload) {
     const header = Buffer.alloc(8);
     header.write(id);

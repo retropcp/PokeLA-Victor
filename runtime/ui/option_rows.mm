@@ -16,7 +16,7 @@ extern "C" {
 #include "option_rows.h"
 #include "osk.h"
 extern "C" {
-#include "../settings.h"  // (UI_TR: On / Off in the menu's language)
+#include "../settings.h"
 }
 
 static float g_scale = 1;
@@ -25,7 +25,7 @@ static std::string g_desc_first;  // the page's first row (shown until a row is 
 
 static const ImU32 kGold = IM_COL32(255, 137, 111, 255);  // (ZA Recomp's gold, as its start screen)
 
-// Upper case, Portuguese's accented letters too (UTF-8 Latin-1: C3 A0..BE -> C3 80..9E, but not ÷)
+// Upper case, accented letters too (UTF-8 Latin-1: C3 A0..BE -> C3 80..9E, but not ÷)
 static void upper_utf8(std::string &t) {
     for (size_t i = 0; i < t.size(); i++) {
         unsigned char c = (unsigned char)t[i];
@@ -212,7 +212,7 @@ static int row(const char *label, const std::string &value, bool changed, const 
 }
 
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc) {
-    if (!row(label, *v ? UI_TR("On", "Ligado") : UI_TR("Off", "Desligado"), *v != def, desc)) return false;  // (any step flips it)
+    if (!row(label, *v ? "On" : "Off", *v != def, desc)) return false;  // (any step flips it)
     *v = !*v;
     return true;
 }

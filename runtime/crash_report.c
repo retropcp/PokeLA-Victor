@@ -184,21 +184,17 @@ bool rt_crash_report(const char *head, const char *log_path) {
 
 // The crash dialog itself (both platforms' plat_fatal_notice): the explanation (crash_explain.c) with three buttons -
 // report it (above), show the logs folder, or close. In the start screen's language.
-extern bool settings_ui_portuguese(void);
 void rt_crash_dialog(const char *text, const char *log_path) {
-    bool pt = settings_ui_portuguese();
     char head[200] = "";
     const char *nl = strchr(text, '\n');
     snprintf(head, sizeof head, "%.*s", nl ? (int)(nl - text) : (int)strlen(text), text);
     const SDL_MessageBoxButtonData b[] = {
-        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, pt ? "Reportar no GitHub" : "Report on GitHub"},
-        {0, 2, pt ? "Abrir a pasta de logs" : "Open the logs folder"},
-        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, pt ? "Fechar" : "Close"}};
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Report on GitHub"},
+        {0, 2, "Open the logs folder"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Close"}};
     char msg[2200];
     snprintf(msg, sizeof msg, "%s\n\n%s", text,
-             pt ? "\"Reportar no GitHub\" junta o seu larecomp.ini, os logs e os dados do PC numa pasta e abre uma issue "
-                  "já preenchida: é só arrastar os arquivos da pasta para ela."
-                : "\"Report on GitHub\" puts your larecomp.ini, the logs and your PC's details in one folder and opens an "
+             "\"Report on GitHub\" puts your larecomp.ini, the logs and your PC's details in one folder and opens an "
                   "issue already filled in: just drag the folder's files into it.");
     const SDL_MessageBoxData box = {SDL_MESSAGEBOX_ERROR, NULL, "PokeLA-Victor", msg, 3, b, NULL};
     int k = 0;

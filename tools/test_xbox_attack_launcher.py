@@ -100,9 +100,9 @@ with tempfile.TemporaryDirectory(prefix='xbox-launcher-') as td:
 assert 'make_prompts(true);' in source[source.index('check:\n'):source.index('done:\n',source.index('check:\n'))]
 assert 'xbox_layout_before_play();' in source[source.index('// play: hand the window to the game'):]
 ui=(ROOT/'runtime/ui/controls_ui.mm').read_text(encoding='utf-8')
-assert 'TR("Xbox attack layout", "Layout de golpes Xbox")' in ui
+assert '"Xbox attack layout"' in ui
 spec=(ROOT/'tools/zaprompts.spec').read_text(encoding='utf-8')
 dist=(ROOT/'tools/za/dist.sh').read_text(encoding='utf-8')
 assert "hiddenimports=['xbox_attack_layout']" in spec and '--xbox-attack-layout-version' in dist
 assert 'cp -R build/helper/zaprompts' in dist
-print('PASS: setup integration, PT/EN option and release helper inclusion/gate')
+print('PASS: setup integration, English option and release helper inclusion/gate')

@@ -962,8 +962,7 @@ static void boot_progress(int done, int total) {
     last = now, boot_shown = true;
     char s[200];
     int pct = total > 0 ? (int)(100.0 * (done < 0 ? 0 : done) / total) : 0;
-    snprintf(s, sizeof s, UI_TR("Preparing shaders & move effects: %d%% (one-time setup, please wait)",
-                                "Preparando shaders e efeitos de golpes: %d%% (configuração única, aguarde)"),
+    snprintf(s, sizeof s, "Preparing shaders & move effects: %d%% (one-time setup, please wait)",
              pct > 100 ? 100 : pct);
     menu_notice(s, 2);
     backend_notice_frame();
@@ -982,6 +981,6 @@ void shader_prep_boot(const char *romfs) {
 #endif
     if (boot_shown) {
         extern void menu_notice(const char *text, int seconds);
-        menu_notice(UI_TR("Shaders ready.", "Shaders prontos."), 2);
+        menu_notice("Shaders ready.", 2);
     }
 }

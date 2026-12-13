@@ -4,6 +4,10 @@
 #include <string.h>
 #include "settings.h"
 
+// No GPU or SDL runtime is needed for settings round trips.
+int SDL_GetNumLogicalCPUCores(void) { return 8; }
+int SDL_GetSystemRAM(void) { return 16384; }
+
 bool bind_settings_load(const char *key, const char *val) { (void)key; (void)val; return false; }
 void bind_settings_save(FILE *file) { (void)file; }
 

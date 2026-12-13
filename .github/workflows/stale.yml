@@ -28,12 +28,8 @@ jobs:
             We're still waiting for the information asked above (`larecomp.ini`, the newest log from the `logs` folder,
             what you were doing). If there's no reply within **3 days**, this issue will be closed automatically. You can
             always reopen it, or open a new one, with the files.
-            🇧🇷 Ainda estamos esperando as informações pedidas acima. Se não houver resposta em **3 dias**, esta issue
-            será fechada automaticamente. Você pode reabrir quando quiser, com os arquivos.
           close-issue-message: >
             Closing for lack of information. Please try the
-            [latest version](https://github.com/${{ github.repository }}/releases/latest) first; if it still happens,
+            [latest version](https://github.com/retropcp/PokeLA-Victor/releases/latest) first; if it still happens,
             reply here (we'll reopen it) or open a new issue with `larecomp.ini` and the newest log from the `logs` folder.
             Thanks for reporting!
-            🇧🇷 Fechada por falta de informações. Teste a versão mais recente; se ainda acontecer, responda aqui ou abra uma
-            issue nova com o `larecomp.ini` e o log mais recente da pasta `logs`. Obrigado!

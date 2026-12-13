@@ -274,7 +274,7 @@ def attachments(text):
     seen, out = set(), []
     for u in ATTACH_RE.findall(text or ""):
         name = urllib.parse.unquote(u.rsplit("/", 1)[1]).lower()
-        if name.lower().startswith(("lasrecomp", "pokel-arecomp")) and name.endswith((".log", ".txt")) and u not in seen:
+        if name.lower().startswith(("pokela-victor", "lasrecomp", "pokel-arecomp")) and name.endswith((".log", ".txt")) and u not in seen:
             seen.add(u)
             out.append(u)
     return out

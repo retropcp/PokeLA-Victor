@@ -33,13 +33,6 @@ bool gpu_feature_on(int feature, const char *env);
 enum { GPU_AUTO = 0, GPU_ON = 1, GPU_OFF = 2 };
 enum { TIMER_POS_LEFT = 0, TIMER_POS_RIGHT = 1 };  // the run timer's corner (bottom left / right)
 enum { CHAOS_LETTERS_OFF = 0, CHAOS_LETTERS_EXPLORED = 1, CHAOS_LETTERS_MAP = 2 /* explored, all with the Map */ };
-// System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
-// the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
-// host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
-enum { LANG_AUTO = 0, N_LANGUAGES = 12 };
-extern const char *const g_language_codes[N_LANGUAGES];  // what the game is told: "ja", "en-US", "es", ...
-extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
-
 typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool fullscreen;
@@ -90,7 +83,6 @@ typedef struct {
     bool blur_removal;   // no tilt-shift blur at the top / bottom of the screen
     bool hide_hero_icon; // no Hero Mode icon on the HUD
     bool mirror_mode;    // the world mirrored left to right (Gameplay tab): renderers + runtime/hle/input.c
-    int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int prompts;         // PROMPTS_*: button glyphs (auto = follow the controller SDL reports): runtime/nvn/texpatch.c
     int menu_confirm;    // MENU_CONFIRM_*: game layout (right confirms, bottom goes back) or the controller's convention
     bool inv_keys;       // randomizer: show every dungeon's keys on the pause menu's Items page
@@ -131,7 +123,6 @@ typedef struct {
     char rando_seed[128];  // active randomizer seed (rando/<name>/), empty = vanilla
     char rando_options[48];  // the Randomizer tab's New seed options: a seed ID without its random part (empty = defaults)
     bool fps60_lock;  // with fps60: stays at 60 even when this PC can't hold it (slow motion below; runtime/hle/framepace.c)
-    int ui_lang;      // UI_LANG_*: the start screen's language (runtime/ui/launcher.mm); auto = the system's
     // mods/ folders (runtime/services/fs.c layers them): '|' between names. order: first wins where two replace the
     // same file (folders not listed come after, by name); off: not loaded. Edited on the start screen's Mods page.
     int draw_distance;        // DRAW_DISTANCE_*: 0 Low (-25%), 1 Standard (1x), 2 High (2.5x), 3 Ultra (4x)
@@ -157,11 +148,6 @@ void pla_draw_distance_apply_live(void);
 enum { N_ENEMY_COLOUR_MODES = 3, N_SCREEN_FILTERS = 6 };
 extern const char *const g_screen_filters[N_SCREEN_FILTERS];  // (the menu's names)
 extern const char *const g_enemy_colour_modes[N_ENEMY_COLOUR_MODES];  // (the menu's names)
-enum { UI_LANG_AUTO = 0, UI_LANG_EN = 1, UI_LANG_PT = 2 };
-// Our own screens (the start screen, the F1 menu) in Portuguese: ui_lang, or for auto the system's language.
-// UI_TR("English", "Português") picks the line.
-bool settings_ui_portuguese(void);
-#define UI_TR(en, pt) (settings_ui_portuguese() ? (pt) : (en))
 // name is one of list's '|'-separated entries
 bool settings_list_has(const char *list, const char *name);
 
@@ -190,7 +176,7 @@ typedef struct {
     char gpu[96];        // the GPU's name, for the start screen's question
 } VideoRec;
 extern VideoRec g_video_rec;
-const char *video_profile_name(int profile, bool pt);
+const char *video_profile_name(int profile);
 void settings_video_recommend(unsigned vendor, bool integrated, uint64_t vram, const char *gpu_name);
 void settings_video_apply_recommended(void);  // the recommended values into g_settings (not saved)
 bool settings_video_matches_recommended(void);
@@ -200,7 +186,5 @@ extern int g_default_res_mode;  // RES_*: likewise
 // An integrated GPU (as settings_resolve_defaults was told): the fixed 1x renders 1280x720 there, what the game itself
 // picked on such a GPU (runtime/nvn/output_scale.c)
 extern bool g_gpu_integrated;
-// The language code to serve the game ("es", "en-US", ...): the setting, or the host locale for LANG_AUTO
+// System language requested by the game.
 const char *settings_language(void);
-// That code's name for the menu ("Spanish")
-const char *settings_language_name(void);

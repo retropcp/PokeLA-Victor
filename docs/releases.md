@@ -1,28 +1,23 @@
-# Publishing PokeLA-Victor
+# PokeLA-Victor releases
 
-## First push
+[retropcp/PokeLA-Victor](https://github.com/retropcp/PokeLA-Victor) is the official source for downloads, update notices and issue reports. The launcher uses the address in `runtime/project.h` even when a test build runs in another repository.
 
-Create a public GitHub repository with `main` as its default branch. In the project root, run this once with your actual GitHub owner and repository.
+## Publishing
 
-```sh
-python tools/stamp_release.py --configure OWNER/REPO
-python tools/test_release.py
-```
+Push to `main` to start the [Windows and Linux workflow](../.github/workflows/build-all.yml). The workflow builds both packages, checks the ZIP and generates SHA-256 checksums. After both jobs succeed, it publishes a GitHub release for that commit in the repository running Actions. The release job needs permission to write repository contents. Manual runs produce test artifacts only.
 
-Commit the changed links with the project and push to the **new repository's** main branch. The command updates `runtime/project.h`, both READMEs and the issue template. It leaves Git remotes alone. The default in this checkout is `zenderman2/PokeLA-Victor`.
+The first release is **v1.0.0**. The workflow reads existing v1 tags from the commit history and increments the patch number for each new release. A retry of a tagged commit uses its existing version. Both jobs use the same tag. Running `python tools/stamp_release.py` prints the planned version without modifying files. Edit [the release notes](../.github/RELEASE_NOTES.md) to add information alongside GitHub's generated notes.
 
-## Each build
-
-[Build PokeLA-Victor](../.github/workflows/build-all.yml) stamps both packages with the repository running Actions. The built-in GitHub token needs write access to repository contents in the release job. No personal access token or external release repository is required.
-
-A push to main builds Windows and Linux. Once both builds succeed, the workflow tests the ZIP, computes SHA-256 checksums and publishes both packages together for that commit. A manual workflow run produces test artifacts only. Edit [the release notes](../.github/RELEASE_NOTES.md) for information to include alongside GitHub's generated notes.
-
-Run 1 produces `v1.0.1`. Run 4096 produces `v1.1.0`. Avoid renaming the workflow or resetting its run counter without adjusting the version series in `tools/stamp_release.py`. Rerunning a published run keeps the same release. A build for an older commit cannot normally replace the current main build as latest.
+The Linux container produces a versioned AppImage. Actions copies it into the runner's temporary directory and compares the two files before uploading the copy. The original stays in the container's build directory.
 
 ## Update check
 
-The launcher checks the public GitHub latest release on startup. Each newer version gets a large notice once per writable data folder. **View release** opens GitHub. **Later** keeps the footer link available. An offline launch still works. Direct game startup with `--play` skips the launcher. An older build pointed at a different repository needs a manual download for its first switch to Victor.
+The launcher checks the latest public release at startup. Each new version appears once per writable data folder. Choose **View release** to open GitHub or **Later** to keep the footer link. Offline startup still works. Direct startup with `--play` skips the launcher.
 
-For an offline test, set `LARECOMP_UPDATE_TAGS` to a newer version such as `v1.5.0` in a scratch data folder, open the launcher twice, then try `v1.5.1`. The notice should appear on the first and third launches. Remove the variable afterwards. The receipt file is `victor-update-seen.txt`.
+Install the first official version manually if your previous build points at a different repository. Keep your save and settings folders.
 
-To rebuild the checked-in icon assets from `docs/icon/icon.svg`, install `@resvg/resvg-js` for Node.js and run `node tools/za/make_icon.cjs`.
+For an offline test with a scratch data folder, set `LARECOMP_UPDATE_TAGS` to `v1.5.0` and open the launcher twice. Then try `v1.5.1`. The notice should appear on the first and third launches. Remove the variable afterwards. The receipt is stored in `victor-update-seen.txt`.
+
+## App icon
+
+Install `@resvg/resvg-js` for Node.js and run `node tools/za/make_icon.cjs` to build the desktop icon files from `docs/icon/icon.svg`.

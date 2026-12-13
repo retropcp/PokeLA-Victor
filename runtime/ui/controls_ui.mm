@@ -22,16 +22,15 @@ SDL_JoystickID input_active_pad(void);   // runtime/hle/input.c: the controller 
 void input_apply_background(void);
 bool menu_la_rows(void);  // runtime/ui/menu.mm: Link's Awakening's rows shown (the game loaded is it)
 }
-#define TR(en, pt) UI_TR(en, pt)  // (runtime/settings.h: the start screen's PT | EN)
 
 // ------------------------------------------------------------------ Configure inputs: what's on it
 enum { CAT_BUTTONS, CAT_TRIGGERS, CAT_STICKS, CAT_DPAD, N_CAT };
 static const char *cat_name(int c) {
     switch (c) {
-    case CAT_BUTTONS: return TR("Buttons", "Botões");
-    case CAT_TRIGGERS: return TR("Triggers", "Gatilhos");
-    case CAT_STICKS: return TR("Sticks", "Analógicos");
-    default: return TR("D-pad", "Direcional");
+    case CAT_BUTTONS: return "Buttons";
+    case CAT_TRIGGERS: return "Triggers";
+    case CAT_STICKS: return "Sticks";
+    default: return "D-pad";
     }
 }
 static const char *const k_cat_hook[N_CAT] = {"buttons", "triggers", "sticks", "dpad"};  // (LARECOMP_CONTROLS_SUB)
@@ -40,18 +39,18 @@ struct Bind { int slot; const char *label; const char *section; };  // section: 
 static int cat_rows(int cat, bool pad, Bind *out) {
     int n = 0;
     auto add = [&](int slot, const char *label, const char *section = NULL) { out[n++] = {slot, label, section}; };
-    const char *up = TR("Up", "Cima"), *down = TR("Down", "Baixo"), *left = TR("Left", "Esquerda"),
-               *right = TR("Right", "Direita");
+    const char *up = "Up", *down = "Down", *left = "Left",
+               *right = "Right";
     switch (cat) {
     case CAT_BUTTONS:
-        add(BIND_A, "A"), add(BIND_B, "B"), add(BIND_X, "X"), add(BIND_Y, "Y"), add(BIND_PLUS, TR("Plus", "Mais")),
-            add(BIND_MINUS, TR("Minus", "Menos"));
+        add(BIND_A, "A"), add(BIND_B, "B"), add(BIND_X, "X"), add(BIND_Y, "Y"), add(BIND_PLUS, "Plus"),
+            add(BIND_MINUS, "Minus");
         break;
     case CAT_TRIGGERS: add(BIND_L, "L"), add(BIND_R, "R"), add(BIND_ZL, "ZL"), add(BIND_ZR, "ZR"); break;
     case CAT_STICKS:  // (a controller's sticks stay its sticks: only their presses are buttons)
-        add(BIND_LSTICK, TR("Press", "Apertar"), TR("Left stick", "Analógico esquerdo"));
+        add(BIND_LSTICK, "Press", "Left stick");
         if (!pad) add(BIND_LS_UP, up), add(BIND_LS_DOWN, down), add(BIND_LS_LEFT, left), add(BIND_LS_RIGHT, right);
-        add(BIND_RSTICK, TR("Press", "Apertar"), TR("Right stick", "Analógico direito"));
+        add(BIND_RSTICK, "Press", "Right stick");
         if (!pad) add(BIND_RS_UP, up), add(BIND_RS_DOWN, down), add(BIND_RS_LEFT, left), add(BIND_RS_RIGHT, right);
         break;
     case CAT_DPAD: add(BIND_UP, up), add(BIND_DOWN, down), add(BIND_LEFT, left), add(BIND_RIGHT, right); break;
@@ -70,62 +69,55 @@ static int slot_cat(int slot) {
 // the list with plain ImGui widgets, and the list takes the page's whole height: nobody could reach them - #44.)
 static void stick_mouse_rows() {
     bool changed = false;
-    opt_section(TR("Right stick", "Analógico direito"));
+    opt_section("Right stick");
     {
         static const int deg[] = {0, 10, 15, 20, 25};
-        const char *const names[] = {TR("Off", "Desligado"), TR("10 degrees", "10 graus"), TR("15 degrees", "15 graus"),
-                                     TR("20 degrees", "20 graus"), TR("25 degrees", "25 graus")};
+        const char *const names[] = {"Off", "10 degrees", "15 degrees",
+                                     "20 degrees", "25 degrees"};
         int cur = 0;
         for (int i = 0; i < 5; i++) if (g_settings.rstick_snap == deg[i]) cur = i;
-        if (opt_choice(TR("Snap to axis", "Encaixar no eixo"), &cur, names, 5, 0,
-                       TR("Turning the camera sideways with the stick tilts it a little up or down when the stick isn't "
+        if (opt_choice("Snap to axis", &cur, names, 5, 0,
+                       "Turning the camera sideways with the stick tilts it a little up or down when the stick isn't "
                           "pushed exactly sideways. Within this angle of an axis the stick counts as on it (15-20 degrees "
-                          "for most controllers).",
-                          "Girar a câmera para o lado com o analógico inclina ela um pouco para cima ou para baixo quando "
-                          "o analógico não está exatamente de lado. Dentro deste ângulo de um eixo, o analógico conta "
-                          "como estando nele (15-20 graus para a maioria dos controles)."), false)) {
+                          "for most controllers).", false)) {
             g_settings.rstick_snap = deg[cur];
             changed = true;
         }
     }
-    opt_section(TR("Mouse", "Mouse"));
+    opt_section("Mouse");
     {
-        const char *const modes[] = {TR("Off", "Desligado"), TR("Hold the right button", "Segurando o botão direito"),
-                                     TR("Always", "Sempre")};
-        changed |= opt_choice(TR("Camera", "Câmera"), &g_settings.mouse_camera, modes, 3, MOUSE_CAM_CAPTURED,
-                              TR("Always: while you play, the cursor is hidden and moving the mouse turns the camera; F1 or "
+        const char *const modes[] = {"Off", "Hold the right button",
+                                     "Always"};
+        changed |= opt_choice("Camera", &g_settings.mouse_camera, modes, 3, MOUSE_CAM_CAPTURED,
+                              "Always: while you play, the cursor is hidden and moving the mouse turns the camera; F1 or "
                                  "Esc (the menu) or switching windows gives the cursor back. The mouse buttons below work "
                                  "only then.",
-                                 "Sempre: enquanto você joga, o cursor some e mexer o mouse gira a câmera; F1 ou Esc (o "
-                                 "menu) ou trocar de janela devolve o cursor. Os botões do mouse abaixo só valem nesse modo."),
                               false);
-        changed |= opt_slider(TR("Camera speed", "Velocidade da câmera"), &g_settings.mouse_sens, 0.1f, 5.0f, 0.05f, 1.0f,
-                              "%.2f", TR("How fast the mouse turns the camera.", "O quanto o mouse gira a câmera."));
+        changed |= opt_slider("Camera speed", &g_settings.mouse_sens, 0.1f, 5.0f, 0.05f, 1.0f,
+                              "%.2f", "How fast the mouse turns the camera.");
         // the Switch buttons a mouse button can press (as in Configure inputs)
         static const int opts[] = {-1, BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS, BIND_MINUS,
                                    BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK};
         enum { NOPT = sizeof opts / sizeof opts[0] };
         const char *names[NOPT];
-        for (int i = 0; i < NOPT; i++) names[i] = opts[i] >= 0 ? bind_input_name(opts[i]) : TR("(none)", "(nenhum)");
+        for (int i = 0; i < NOPT; i++) names[i] = opts[i] >= 0 ? bind_input_name(opts[i]) : "(none)";
         for (int m = 0; m < MOUSEB_COUNT; m++) {
             int cur = 0, def = 0;
             for (int i = 0; i < NOPT; i++) {
                 if (opts[i] == g_bind_mouse[m]) cur = i;
                 if (opts[i] == bind_mouse_default(m)) def = i;
             }
-            static const char *const mnames[MOUSEB_COUNT][2] = {{"Left button", "Botão esquerdo"}, {"Right button", "Botão direito"},
-                {"Middle button", "Botão do meio"}, {"Back button", "Botão voltar"}, {"Forward button", "Botão avançar"}};
-            if (opt_choice(TR(mnames[m][0], mnames[m][1]), &cur, names, NOPT, def,
-                           TR("The Switch button this mouse button presses (Camera: Always).",
-                              "O botão do Switch que este botão do mouse aperta (Câmera: Sempre)."))) {
+            static const char *const mnames[MOUSEB_COUNT] = {"Left button", "Right button",
+                "Middle button", "Back button", "Forward button"};
+            if (opt_choice(mnames[m], &cur, names, NOPT, def,
+                           "The Switch button this mouse button presses (Camera: Always).")) {
                 g_bind_mouse[m] = (int16_t)opts[cur];
                 changed = true;
             }
         }
         if (!bind_mouse_is_default() &&
-            opt_button(TR("Reset mouse buttons", "Voltar os botões do mouse ao padrão"),
-                       TR("The left button presses ZR, the right one ZL, the others nothing.",
-                          "O botão esquerdo aperta ZR, o direito ZL, os outros nada."))) {
+            opt_button("Reset mouse buttons",
+                       "The left button presses ZR, the right one ZL, the others nothing.")) {
             bind_mouse_reset();
             changed = true;
         }
@@ -146,13 +138,13 @@ static int list_devices(Device *d, int cap) {
     for (int i = 0; i < np && n < cap - 1; i++) {
         const char *nm = SDL_GetGamepadNameForID(ids[i]);
         d[n].id = ids[i], d[n].pad = true, d[n].fam = pad_fam(ids[i]);
-        snprintf(d[n].name, sizeof d[n].name, "%s", nm && *nm ? nm : TR("Controller", "Controle"));
+        snprintf(d[n].name, sizeof d[n].name, "%s", nm && *nm ? nm : "Controller");
         if (strlen(d[n].name) > 30) strcpy(d[n].name + 27, "...");  // (fits beside DEVICE)
         n++;
     }
     SDL_free(ids);
-    if (!n) d[n].id = 0, d[n].pad = true, d[n].fam = pad_fam(0), snprintf(d[n].name, sizeof d[n].name, "%s", TR("Controller", "Controle")), n++;
-    d[n].id = 0, d[n].pad = false, d[n].fam = 0, snprintf(d[n].name, sizeof d[n].name, "%s", TR("Keyboard", "Teclado")), n++;
+    if (!n) d[n].id = 0, d[n].pad = true, d[n].fam = pad_fam(0), snprintf(d[n].name, sizeof d[n].name, "%s", "Controller"), n++;
+    d[n].id = 0, d[n].pad = false, d[n].fam = 0, snprintf(d[n].name, sizeof d[n].name, "%s", "Keyboard"), n++;
     return n;
 }
 
@@ -239,11 +231,11 @@ static void configure_inputs(float scale) {
         g_focus = FOCUS_CAT;
 
     opt_begin("##configure", scale);
-    opt_section(TR("Configure inputs", "Configurar comandos"));
+    opt_section("Configure inputs");
     const char *names[9];
     for (int i = 0; i < nd; i++) names[i] = devs[i].name;
     int ndi = di;
-    if (opt_choice(TR("Device", "Dispositivo"), &ndi, names, nd, di, NULL)) {
+    if (opt_choice("Device", &ndi, names, nd, di, NULL)) {
         bind_capture_cancel();
         g_dev_pad = devs[ndi].pad, g_dev_id = devs[ndi].id, msg[0] = 0;
     }
@@ -256,9 +248,9 @@ static void configure_inputs(float scale) {
         if (open) { if (g_cat != c) msg[0] = 0; g_cat = c, g_focus = FOCUS_RIGHT; bind_capture_cancel(); }
     }
     if (bind_is_default(dev)) opt_disable_next();
-    if (opt_action(TR("Restore default controls", "Voltar os comandos ao padrão"), "",
-                   g_dev_pad ? TR("Puts every controller button back to its default.", "Volta cada botão do controle ao padrão.")
-                             : TR("Puts every key back to its default.", "Volta cada tecla ao padrão."))) {
+    if (opt_action("Restore default controls", "",
+                   g_dev_pad ? "Puts every controller button back to its default."
+                             : "Puts every key back to its default.")) {
         bind_capture_cancel();
         bind_reset(dev);
     }
@@ -278,8 +270,8 @@ static void configure_inputs(float scale) {
             if (b.section) opt_section(b.section);
             bool waiting = cd == dev && cs == b.slot;
             char val[64];
-            if (waiting) snprintf(val, sizeof val, "%s...  %d", g_dev_pad ? TR("Press a button", "Aperte um botão")
-                                                                          : TR("Press a key", "Aperte uma tecla"), (ms + 999) / 1000);
+            if (waiting) snprintf(val, sizeof val, "%s...  %d", g_dev_pad ? "Press a button"
+                                                                          : "Press a key", (ms + 999) / 1000);
             else snprintf(val, sizeof val, "%s", g_dev_pad ? bind_pad_label(g_bind_pad[b.slot], fam) : bind_key_label(g_bind_key[b.slot]));
             // the same button / key on two inputs (a hand-edited larecomp.ini): red
             const int16_t *t = g_dev_pad ? g_bind_pad : g_bind_key;
@@ -299,7 +291,7 @@ static void configure_inputs(float scale) {
             }
         }
         g_in_right = in_right;
-        if (cd == dev) ImGui::TextDisabled("%s", TR("Esc cancels.", "Esc cancela."));
+        if (cd == dev) ImGui::TextDisabled("%s", "Esc cancels.");
         else if (msg[0]) ImGui::TextDisabled("%s", msg);
     }
     opt_split_end();
@@ -336,20 +328,17 @@ extern "C" void controls_tab_draw(float scale) {
     }
 
     opt_begin("##controls", scale);
-    opt_section(TR("Inputs", "Comandos"));
-    if (opt_link(TR("Configure inputs", "Configurar comandos"),
-                 TR("Choose the buttons and keys for the game. The menu always opens with F1, Esc, Home or Back + Start, "
-                    "so no binding can lock you out.",
-                    "Escolha os botões e as teclas do jogo. O menu sempre abre com F1, Esc, Home ou Back + Start, então "
-                    "nenhum comando deixa você preso fora dele."))) {
+    opt_section("Inputs");
+    if (opt_link("Configure inputs",
+                 "Choose the buttons and keys for the game. The menu always opens with F1, Esc, Home or Back + Start, "
+                    "so no binding can lock you out.")) {
         pick_device(keyboard_pressed());
         g_sub = true, g_focus = FOCUS_DEVICE, g_in_right = false;
     }
     take_focus(FOCUS_CONFIGURE);
-    if (opt_toggle(TR("Allow background inputs", "Comandos em segundo plano"), &g_settings.bg_input, false,
-                   TR("Controllers keep working while another window is in front. macOS may ask for Input Monitoring "
-                      "permission.", "Os controles continuam funcionando com outra janela na frente. O macOS pode pedir a "
-                      "permissão de Monitoramento de Entrada.")))
+    if (opt_toggle("Allow background inputs", &g_settings.bg_input, false,
+                   "Controllers keep working while another window is in front. macOS may ask for Input Monitoring "
+                      "permission."))
         input_apply_background();
 
     if (menu_la_rows()) {  // (Link's Awakening's movement hooks: runtime/hle/qol.c, nothing for Pokémon Z-A)
@@ -359,15 +348,15 @@ extern "C" void controls_tab_draw(float scale) {
                    "Link walks in the exact direction of the stick instead of snapping to 8 directions.");
     }
 
-    opt_section(TR("Controller", "Controle"));
-    opt_toggle(TR("Rumble", "Vibração"), &g_settings.rumble, true, TR("Controller vibration.", "A vibração do controle."));
+    opt_section("Controller");
+    opt_toggle("Rumble", &g_settings.rumble, true, "Controller vibration.");
     if (g_settings.rumble) {
         static const char *const pct[] = {"25%", "50%", "75%", "100%"};
         int i = g_settings.rumble_strength / 25 - 1;
         if (i < 0 || i > 3) i = 3;
         opt_indent(1);
-        if (opt_choice(TR("Intensity", "Intensidade"), &i, pct, 4, 3,
-                       TR("How strong the vibration is.", "A força da vibração."), false))
+        if (opt_choice("Intensity", &i, pct, 4, 3,
+                       "How strong the vibration is.", false))
             g_settings.rumble_strength = (i + 1) * 25;
         opt_indent(-1);
     }
@@ -375,30 +364,25 @@ extern "C" void controls_tab_draw(float scale) {
         opt_toggle("Controller light", &g_settings.controller_light, true, "The light bar shows Link's health.");
     {
         char autol[64];  // (what Auto stands for now: bind_prompts_auto, the same rule as runtime/hle/pl.c)
-        const char *names[] = {autol, "Nintendo (Switch)", "Xbox", "PlayStation (DualSense / PS)", TR("Keyboard", "Teclado"), "Steam Deck"};
+        const char *names[] = {autol, "Nintendo (Switch)", "Xbox", "PlayStation (DualSense / PS)", "Keyboard", "Steam Deck"};
         int cur_auto = bind_prompts_auto();
         snprintf(autol, sizeof autol, "Auto [%s]", names[cur_auto]);
-        if (opt_choice(TR("Button icons", "Ícones dos botões"), &g_settings.prompts, names, 6, PROMPTS_AUTO,
-                   TR("The button icons the game shows. Auto dynamically matches your connected controller (PlayStation, Xbox, Switch, or Keyboard).",
-                      "Os ícones de botões mostrados pelo jogo. O modo Auto detecta dinamicamente seu controle conectado (PlayStation, Xbox, Switch ou Teclado)."))) {
+        if (opt_choice("Button icons", &g_settings.prompts, names, 6, PROMPTS_AUTO,
+                   "The button icons the game shows. Auto dynamically matches your connected controller (PlayStation, Xbox, Switch, or Keyboard).")) {
             settings_save();
             launcher_prompts_refresh();
         }
     }
-    opt_toggle(TR("Battle moves by position", "Golpes por posição"), &g_settings.battle_abxy_position, false,
-               TR("While ZL is held, the controller's A / B / X / Y go by position (the Switch's A on the right), so each "
-                  "move is on the button where the game draws it. The rest of the game keeps your bindings.",
-                  "Com ZL segurado, o A / B / X / Y do controle valem pela posição (o A do Switch fica à direita), então cada "
-                  "golpe fica no botão onde o jogo desenha ele. O resto do jogo mantém os seus comandos."));
-    opt_toggle(TR("Xbox attack layout", "Layout de golpes Xbox"), &g_settings.xbox_attack_layout, false,
-               TR("Place battle moves at their bound controller buttons without changing controls. Prepared automatically. "
-                  "Leave Battle moves by position off. Restart after changing this option or bindings.",
-                  "Posiciona os golpes nos botões configurados do controle, sem alterar os comandos. Preparado automaticamente. "
-                  "Deixe Golpes por posição desligado. Reinicie após mudar esta opção ou os comandos."));
+    opt_toggle("Battle moves by position", &g_settings.battle_abxy_position, false,
+               "While ZL is held, the controller's A / B / X / Y go by position (the Switch's A on the right), so each "
+                  "move is on the button where the game draws it. The rest of the game keeps your bindings.");
+    opt_toggle("Xbox attack layout", &g_settings.xbox_attack_layout, false,
+               "Place battle moves at their bound controller buttons without changing controls. Prepared automatically. "
+                  "Leave Battle moves by position off. Restart after changing this option or bindings.");
     {
-        const char *const names[] = {TR("Game layout", "Layout do jogo"), TR("Controller convention", "Padrão do controle")};
-        opt_choice(TR("Confirm button", "Botão de confirmar"), &g_settings.menu_confirm, names, 2, MENU_CONFIRM_CONTROLLER,
-                   TR("Which button confirms in PokeLA-Victor's menus.", "Qual botão confirma nos menus do PokeLA-Victor."));
+        const char *const names[] = {"Game layout", "Controller convention"};
+        opt_choice("Confirm button", &g_settings.menu_confirm, names, 2, MENU_CONFIRM_CONTROLLER,
+                   "Which button confirms in PokeLA-Victor's menus.");
     }
 
     stick_mouse_rows();

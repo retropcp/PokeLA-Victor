@@ -26,7 +26,7 @@ partial class MainForm
         this.MinimumSize = new System.Drawing.Size(850, 550);
         this.Name = "MainForm";
         this.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
-        this.Text = "PokeL-Extractor — Extrator & Mesclador Standalone de Jogos Nintendo Switch";
+        this.Text = "PokeLA-Victor · Extractor";
         this.ResumeLayout(false);
     }
 }

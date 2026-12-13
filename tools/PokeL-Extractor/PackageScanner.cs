@@ -251,8 +251,8 @@ public static class PackageScanner
             var buf = new byte[Math.Min(nacpSize, 0x4000)];
             nacpFile.Get.Read(out _, 0, buf).ThrowIfFailure();
 
-            // Language priorities: Portuguese (index 10 / 15), AmericanEnglish (0), BritishEnglish (1), Spanish (6), Japanese (2)
-            int[] langPriorities = { 10, 15, 0, 1, 6, 2, 3, 4, 5 };
+            // English names in the game metadata.
+            int[] langPriorities = { 0, 1 };
             foreach (int langIdx in langPriorities)
             {
                 int offset = langIdx * 0x300;
@@ -278,11 +278,7 @@ public static class PackageScanner
         // 2. Read Icon (JPEG format, 256x256)
         string[] iconCandidates = {
             "/icon_AmericanEnglish.dat",
-            "/icon_Portuguese.dat",
-            "/icon_BrazilianPortuguese.dat",
-            "/icon_BritishEnglish.dat",
-            "/icon_Spanish.dat",
-            "/icon_Japanese.dat"
+            "/icon_BritishEnglish.dat"
         };
 
         foreach (var iconPath in iconCandidates)

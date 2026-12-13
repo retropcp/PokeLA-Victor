@@ -37,38 +37,31 @@ extern "C" void pla_cheats_draw(float scale) {
     static char start_suffix[32];
     if (!started) { pla_cheats_id_suffix(start_suffix, sizeof start_suffix); started = true; }
     opt_begin("##placheats", scale);
-    opt_section(UI_TR("Experimental", "Experimental"));
-    opt_button(UI_TR("About cheats", "Sobre os cheats"),
-               UI_TR("Cheats are experimental. A cheat can break your save or crash the game: back up your "
-                     "save (save/backups keeps the last 10) and turn cheats off before reporting a bug.",
-                     "Os cheats são experimentais. Um cheat pode estragar o save ou travar o jogo: faça backup "
-                     "do save (save/backups guarda os 10 últimos) e desligue os cheats antes de reportar um bug."));
+    opt_section("Experimental");
+    opt_button("About cheats",
+               "Cheats are experimental. A cheat can break your save or crash the game: back up your "
+                     "save (save/backups keeps the last 10) and turn cheats off before reporting a bug.");
     int n = pla_cheats_count();
     if (!n) {
-        opt_section(UI_TR("No cheats found", "Nenhum cheat encontrado"));
-        opt_button(UI_TR("How to add cheats", "Como adicionar cheats"),
-                   UI_TR("Put an Atmosphere cheat file for version 1.1.1 (AEE8F150DDA1B5A8.txt), or the whole atmosphere "
+        opt_section("No cheats found");
+        opt_button("How to add cheats",
+                   "Put an Atmosphere cheat file for version 1.1.1 (AEE8F150DDA1B5A8.txt), or the whole atmosphere "
                          "folder, inside the \"cheats\" folder next to PokeLA-Victor.exe, then open this tab again after "
-                         "restarting the game.",
-                         "Coloque um arquivo de cheats do Atmosphere da versão 1.1.1 (AEE8F150DDA1B5A8.txt), ou a pasta "
-                         "atmosphere inteira, dentro da pasta \"cheats\" ao lado do PokeLA-Victor.exe, e abra esta aba de "
-                         "novo depois de reiniciar o jogo."));
+                         "restarting the game.");
         opt_end();
         return;
     }
     char now_suffix[32];
     pla_cheats_id_suffix(now_suffix, sizeof now_suffix);
     if (strcmp(now_suffix, start_suffix)) {
-        opt_section(UI_TR("Restart needed", "Reinício necessário"));
-        opt_button(UI_TR("Code cheats changed", "Cheats de código alterados"),
-                   UI_TR("Some cheats you turned on or off change the game's code. Close the game and start it again: the "
-                         "start screen recompiles the game with them (it takes a while, as the first build did).",
-                         "Alguns cheats que você ligou ou desligou mudam o código do jogo. Feche o jogo e abra de novo: a tela "
-                         "inicial recompila o jogo com eles (demora, como a primeira compilação)."));
+        opt_section("Restart needed");
+        opt_button("Code cheats changed",
+                   "Some cheats you turned on or off change the game's code. Close the game and start it again: the "
+                         "start screen recompiles the game with them (it takes a while, as the first build did).");
     }
     for (int pass = 0; pass < 2; pass++) {  // runtime cheats first (on at once), then the ones built into the code
-        opt_section(pass == 0 ? UI_TR("Cheats (work at once)", "Cheats (funcionam na hora)")
-                              : UI_TR("Code cheats (recompile the game)", "Cheats de código (recompilam o jogo)"));
+        opt_section(pass == 0 ? "Cheats (work at once)"
+                              : "Code cheats (recompile the game)");
         for (int i = 0; i < n; i++) {
             if (pla_cheats_is_code(i) != (pass == 1) || pla_cheats_is_master(i)) continue;
             {   // ("X (off)" / "X Off" / "X - OFF": Atmosphere's way to undo X, writing the original values back. Here
@@ -82,17 +75,13 @@ extern "C" void pla_cheats_draw(float scale) {
             snprintf(label, sizeof label, "%s##c%d", pla_cheats_name(i), i);
             bool on = pla_cheats_on(i), bad = pla_cheats_is_bad(i);
             if (bad) {
-                opt_button(label, UI_TR("This cheat uses instructions PokeLA-Victor's cheat engine doesn't run yet.",
-                                        "Este cheat usa instruções que o motor de cheats do PokeLA-Victor ainda não roda."));
+                opt_button(label, "This cheat uses instructions PokeLA-Victor's cheat engine doesn't run yet.");
                 continue;
             }
             const char *desc = pass == 0
-                ? UI_TR("Turns on or off at once. Its master code (if the file has one) turns on with it.",
-                        "Liga ou desliga na hora. O master code do arquivo (se houver) liga junto.")
-                : UI_TR("Changes the game's code: after turning it on or off, restart the game and the start screen "
-                        "recompiles it with this cheat.",
-                        "Muda o código do jogo: depois de ligar ou desligar, reinicie o jogo e a tela inicial recompila "
-                        "com este cheat.");
+                ? "Turns on or off at once. Its master code (if the file has one) turns on with it."
+                : "Changes the game's code: after turning it on or off, restart the game and the start screen "
+                        "recompiles it with this cheat.";
             if (opt_toggle(label, &on, false, desc)) pla_cheats_set(i, on);
         }
     }

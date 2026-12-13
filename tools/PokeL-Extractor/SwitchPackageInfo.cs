@@ -30,10 +30,10 @@ public class SwitchPackageInfo
 
     public string TypeDescription => Type switch
     {
-        PackageType.BaseGame => "🎮 Jogo Base",
-        PackageType.Update => $"🔄 Atualização ({(!string.IsNullOrEmpty(DisplayVersion) ? DisplayVersion : $"v{VersionNumber}")})",
-        PackageType.Dlc => "🎁 DLC / Conteúdo Extra",
-        _ => "❓ Desconhecido"
+        PackageType.BaseGame => "🎮 Base game",
+        PackageType.Update => $"🔄 Update ({(!string.IsNullOrEmpty(DisplayVersion) ? DisplayVersion : $"v{VersionNumber}")})",
+        PackageType.Dlc => "🎁 DLC / Extra content",
+        _ => "❓ Unknown"
     };
 
     public static string FormatBytes(long bytes)

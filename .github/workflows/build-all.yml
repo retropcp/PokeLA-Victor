@@ -8,8 +8,28 @@ on:
 permissions:
   contents: read
 
+# Serialize main builds so two pushes cannot choose the same release tag.
+concurrency:
+  group: victor-build-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release metadata
+        run: python3 tools/test_release.py
+      - id: version
+        run: echo "tag=$(python3 tools/stamp_release.py)" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: version
     name: Windows x64 Build
     runs-on: windows-2022
     steps:
@@ -70,8 +90,8 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Stamp repository and release version
-        run: python tools/stamp_release.py
+      - name: Stamp release version
+        run: python tools/stamp_release.py --tag "${{ needs.version.outputs.tag }}"
 
       - name: Build Windows Package
         shell: msys2 {0}
@@ -101,6 +121,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    needs: version
     name: Linux x86_64 AppImage
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -110,11 +131,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test release metadata
-        run: python3 tools/test_release.py
-
-      - name: Stamp repository and release version
-        run: python3 tools/stamp_release.py
+      - name: Stamp release version
+        run: python3 tools/stamp_release.py --tag "${{ needs.version.outputs.tag }}"
 
       - name: Build Docker Container
         run: docker build -t za-linux-build -f tools/linux/Containerfile tools/linux
@@ -126,26 +144,31 @@ jobs:
             apt-get install -y --no-install-recommends dotnet-sdk-8.0 python3-venv python-is-python3 || apt-get install -y --no-install-recommends dotnet-sdk-8.0 python3-venv
             [ -x /usr/bin/python ] || ln -sf /usr/bin/python3 /usr/bin/python
             git config --global --add safe.directory /src
-            PYTHON=python3.12 tools/za/dist-linux.sh'
+            PYTHON=python3.12 tools/za/dist-linux.sh
+            chmod 0755 build/dist/PokeLA-Victor-v*-linux-x86_64.AppImage'
 
-      - name: Rename Output AppImage
+      - name: Stage Linux package outside the Docker-owned build tree
         shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          shopt -s nullglob
-          images=(build/dist/PokeLA-Victor-v*-linux-x86_64.AppImage)
-          [[ ${#images[@]} == 1 ]]
-          mv "${images[0]}" build/dist/PokeLA-Victor-linux-x86_64.AppImage
+          set -euo pipefail
+          src="build/dist/PokeLA-Victor-$TAG-linux-x86_64.AppImage"
+          dst="$RUNNER_TEMP/PokeLA-Victor-linux-x86_64.AppImage"
+          test -s "$src"
+          install -m 0755 "$src" "$dst"
+          cmp "$src" "$dst"
 
       - name: Upload Linux Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PokeLA-Victor-linux-x86_64
-          path: build/dist/PokeLA-Victor-linux-x86_64.AppImage
+          path: ${{ runner.temp }}/PokeLA-Victor-linux-x86_64.AppImage
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [windows, linux]
+    needs: [version, windows, linux]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -172,7 +195,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=$(python3 tools/stamp_release.py)
+          tag="${{ needs.version.outputs.tag }}"
           cd dist-release
           test -s PokeLA-Victor-windows-x64.zip
           test -s PokeLA-Victor-linux-x86_64.AppImage

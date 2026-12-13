@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="docs/icon/icon_1024.png" alt="PokeLA-Victor Icon" width="140">
+<a href="https://github.com/retropcp/PokeLA-Victor"><img src="docs/icon/icon.svg" alt="PokeLA-Victor sunset emblem" width="144" height="144"></a>
 
-# PokeLA-Victor
+# PokeLA-Victor 1.0.0
 
 **Pokémon Legends: Arceus for Windows and Linux**
 
-Native PC gameplay · 30 and 60 FPS modes · Vulkan graphics
+English edition · 30 and 60 FPS modes · Vulkan graphics
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ·
-[![Latest release](https://img.shields.io/github/v/release/zenderman2/PokeLA-Victor?label=release)](https://github.com/zenderman2/PokeLA-Victor/releases/latest) ·
-[Download](https://github.com/zenderman2/PokeLA-Victor/releases/latest) ·
-[Report an Issue](https://github.com/zenderman2/PokeLA-Victor/issues)
+[![Latest release](https://img.shields.io/github/v/release/retropcp/PokeLA-Victor?label=release)](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
+[Download](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
+[Report an Issue](https://github.com/retropcp/PokeLA-Victor/issues)
 
 </div>
 
@@ -26,7 +26,7 @@ This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01
 
 ---
 
-## What changed since the last README
+## Improvements
 
 - **Jubilife Village.** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
 - **Rain and snow.** The weather fixes address particles that hung in the air or stopped falling.
@@ -35,20 +35,13 @@ This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01
 - **New launcher and settings.** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu.
 - **Updates.** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
 
-In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went from about 46 to 60 FPS after the animation buffer change. This compares two buffer settings in the same build. Results depend on your hardware, camera angle and location. Busy scenes can still dip below 60 FPS.
+- **Game speed.** Movement, battle timers and effects account for frame time when switching between 30 and 60 FPS.
+- **Audio.** A fix for the title screen and quiet scenes reduces background hiss.
+- **Visual effects.** Battle callouts and area banners no longer show opaque rectangles where the background should be transparent.
+- **Full screen.** Windows is less likely to reset the display during full-screen play.
+- **Draw distance.** Choose Low, Standard, High or Ultra in the video settings.
 
-## Other improvements
-
-- **Proper 60 FPS Pacing (Delta-Time & Frame-Counting Fixes)**: 60 FPS movement and camera paired with fixed 30 Hz steppers and delta-time scaling so Pokéball throws, Berries/Bait, battle timers, and VFX stay at true **1.0x speed**, with clean 30 ↔ 60 FPS switching.
-- **Audio Hiss Elimination**: Float32 audio mix normalization removes the quiet-scene and title-screen hiss while preserving normal in-game volume range.
-- **NVN Alpha-Test Emulation (`discard`)**: Fixes grey/opaque rectangular boxes (`#626262`) around Strong/Agile Style callouts, area banners, and battle/world VFX.
-- **Faster & Cleaner Shader Compilation**: Normal-priority worker pool (`cores - 4`), restored scene-wait framing (`6 ms` budget), asynchronous background SPIR-V disk writes (avoiding HDD write stalls on first-time effects), and curated `shaders.list` + `shaders.seen` precompilation without bloated guessed boot compiles.
-- **Fullscreen Stability**: Prevents false-positive GDI screen-watch swapchain resets (`screen_watch`) on Windows DirectFlip fullscreen while keeping `VK_KHR_present_wait` active.
-- **Unified `PokeLA-Victor` F1 Settings UI**: Streamlined **Controls · Video · Audio · Cheats · Quit** tabs (merging *Video*, *Advanced Video*, *Draw Distance*, *FOV*, *Language*, and *Discord Status* under **Video**) with the Victor sunset emblem.
-- **Static In-Engine Draw Distance Presets**: Safe native C presets (**Low -25%**, **Standard 1x**, **High 2.5x**, **Ultra 4x**) with key-name verification before patching `field_common_config.bin` so custom mod layouts remain untouched.
-- **Upstream `v0.27.3` Reliability Cherry-Picks**: Full-path `lasgame.dll` loading + automatic Windows Error `193` `.id` recovery, `VK_KHR_robustness2` / `VK_EXT_robustness2` support (enabled by default on Linux RADV), decoded Windows NTSTATUS crash logging + single-process generator retry in `gamebuild`.
-
----
+In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went from about 46 to 60 FPS after the animation buffer change. This compares two buffer settings in the same build. Results depend on hardware, camera angle and location. Busy scenes can still dip below 60 FPS.
 
 ## Features
 
@@ -67,7 +60,7 @@ In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went f
 - **Ultrawide `21:9` / `32:9` (Experimental)** & **HD Texture Pack** (`textures/hd/`) support.
 
 ### Cheats, Mods & Saves
-- **LayeredFS Mod Manager**: Drag and drop `.zip` or `romfs` mods directly onto the launcher, with load-order priority and one-click PT-BR translation toggle support.
+- **LayeredFS Mod Manager**: Drag and drop `.zip` or `romfs` mods directly onto the launcher, then set their load order or turn individual mods on and off.
 - **Atmosphere Cheats (Experimental)**: Place `AEE8F150DDA1B5A8.txt` (for `1.1.1`) or an `atmosphere` folder inside `cheats/` next to `PokeLA-Victor.exe`, then toggle them in **F1 > Cheats**.
 - **Save Protection**: Atomic pending-commit saves with automatic rotating backups (last 10 saves in `save/backups/`).
 
@@ -95,7 +88,7 @@ In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went f
 
 ## Quick Start
 
-1. Download the latest build from [Releases](https://github.com/zenderman2/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
+1. Download the latest build from [Releases](https://github.com/retropcp/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
 2. Extract it into a writable folder (outside protected system directories).
 3. Have your legal game dump ready: base `.nsp`/`.xci`, **1.1.1** update `.nsp`, and `prod.keys` (plus `title.keys` if needed).
 4. Launch `PokeLA-Victor.exe` (or the Linux `.AppImage`).
@@ -129,9 +122,11 @@ For maintainers, [publishing a build](docs/releases.md) covers repository links,
 
 ## Contributions & Credits
 
-PokeLA-Victor builds directly on the work of the static-recompilation and Pokémon emulation community:
+[RetroPCP](https://github.com/retropcp/PokeLA-Victor) hosts the project. Development included AI assistance with code, debugging, testing and documentation.
 
-- **[zenderman2](https://github.com/zenderman2/PokeLA-Victor)** — Maintainer of **PokeLA-Victor**: 60 FPS delta-time & frame-counter fixes, NVN alpha-test fix, audio hiss fix, Jubilife/renderer tuning, static draw distance & FOV integration, unified `PokeLA-Victor` UI overhaul, and build optimizations.
+PokeLA-Victor builds on work from the static recompilation and Pokémon emulation communities.
+
+- **[zenderman2](https://github.com/zenderman2)** — Maintainer of **PokeLA-Victor**: 60 FPS delta-time & frame-counter fixes, NVN alpha-test fix, audio hiss fix, Jubilife/renderer tuning, static draw distance & FOV integration, unified `PokeLA-Victor` UI overhaul, and build optimizations.
 - **[fabioschmidt01](https://github.com/fabioschmidt01/PokeL-ARecomp)** — Creator of **PokeL-ARecomp** (`v0.27.2` / `v0.27.3`), Intel XeSS / Arc / Xeon optimizations, HUD decoupling, Hisui visual filters, and ongoing upstream fixes.
 - **[Peiikai](https://github.com/peiikai/LASRecomp)** — Creator of **LAS Recomp**, the foundational ARM64-to-C static recompiler, Horizon HLE kernel, memory architecture, and Maxwell-to-Vulkan backend.
 - **[Hexveil404](https://github.com/Hexveil404/PokeZ-ARecomp)** — Creator of **PokeZ-ARecomp**, extending LAS Recomp to modern Pokémon titles and Switch services.

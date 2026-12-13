@@ -1,67 +1,65 @@
-name: Bug report / Relatar um bug
-description: Something doesn't work as it should. / Algo não funciona como deveria.
+name: Bug report
+description: Something doesn't work as it should.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! Please check the [Quick Start](https://github.com/zenderman2/PokeLA-Victor#quick-start) and the known issues in the [latest release](https://github.com/zenderman2/PokeLA-Victor/releases/latest) first.
+        Thanks for reporting! Please check the [Quick Start](https://github.com/retropcp/PokeLA-Victor#quick-start) and the known issues in the [latest release](https://github.com/retropcp/PokeLA-Victor/releases/latest) first.
         If the game **crashed**, the crash window's **Report on GitHub** button fills most of this in for you.
-        🇧🇷 Obrigado por reportar! Veja antes as [perguntas frequentes](https://github.com/zenderman2/PokeLA-Victor/blob/main/README.pt-BR.md) e os problemas conhecidos da última versão.
   - type: input
     id: version
     attributes:
-      label: PokeLA-Victor version / Versão
-      description: Shown at the top of the start screen (e.g. v1.0.1).
-      placeholder: v1.0.1
+      label: PokeLA-Victor version
+      description: Shown at the top of the start screen (e.g. v1.0.0).
+      placeholder: v1.0.0
     validations:
       required: true
   - type: dropdown
     id: os
     attributes:
-      label: System / Sistema
+      label: System
       options:
         - Windows 10 / 11
         - Linux (AppImage)
         - Steam Deck / SteamOS
-        - Linux (other / outro)
+        - Linux (other)
     validations:
       required: true
   - type: input
     id: gpu
     attributes:
-      label: Graphics card and driver / Placa de vídeo e driver
+      label: Graphics card and driver
       placeholder: e.g. NVIDIA RTX 3060, driver 581.57
     validations:
       required: true
   - type: input
     id: cpu
     attributes:
-      label: CPU and RAM / Processador e memória
+      label: CPU and RAM
       placeholder: e.g. Ryzen 5 5600, 16 GB
     validations:
       required: true
   - type: textarea
     id: what
     attributes:
-      label: What happened, and what were you doing? / O que aconteceu e o que você estava fazendo?
+      label: What happened, and what were you doing?
       description: Area, battle, menu, cutscene... Does it happen every time?
     validations:
       required: true
   - type: textarea
     id: mods
     attributes:
-      label: Mods and cheats / Mods e cheats
+      label: Mods and cheats
       description: Which mods are on (start screen > Mods) and which cheats (F1 > Cheats)? Write "none" if none.
-      placeholder: none / nenhum
+      placeholder: none
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs / Logs
+      label: Logs
       description: |
         Drag in `larecomp.ini` and the newest **`PokeLA-Victor.log`** from the **`logs`** folder next to `PokeLA-Victor.exe` (Linux AppImage: `~/.local/share/plarecomp/logs`). If `PokeLA-Victor.log` is only a few lines, attach the newest `PokeLA-Victor-<date>.log` instead. A screenshot (F12) helps a lot.
-        🇧🇷 Arraste o `larecomp.ini` e o **`PokeLA-Victor.log`** mais recente da pasta **`logs`**. Se o `PokeLA-Victor.log` tiver poucas linhas, anexe o `PokeLA-Victor-<date>.log` mais recente. Um print (F12) ajuda muito.
     validations:
       required: true

@@ -76,6 +76,9 @@ if [ "$ZAIMPORT" = 1 ]; then mkdir "$D/zaimport" && cp "$L/zaimport/zaimport" "$
 cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
    "$D/gamelib-src/"
 cp docs/icon/icon_1024.png "$D/icon.png"
+mkdir -p "$D/docs/icon"
+cp docs/icon/icon.svg "$D/docs/icon/"
+cp docs/releases.md "$D/docs/"
 cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf "$D/"  # (start screen font, OFL)
 cp third_party/fonts/Baloo2/OFL.txt "$D/Baloo2-OFL.txt"
 cp third_party/fonts/BIZUDPGothic/BIZUDPGothic-Regular.ttf "$D/"  # (game text font without the player's own, OFL)
@@ -83,7 +86,6 @@ cp third_party/fonts/BIZUDPGothic/OFL.txt "$D/BIZUDPGothic-OFL.txt"
 cp third_party/fonts/DejaVu/DejaVuSans.ttf third_party/fonts/DejaVu/DejaVuSans-Bold.ttf "$D/"  # (last-resort fonts)
 cp third_party/fonts/DejaVu/LICENSE "$D/DejaVu-LICENSE.txt"
 cp README.md LICENSE "$D/"  # (licenses and source links of the bundled components: README "License")
-[ -f README.pt-BR.md ] && cp README.pt-BR.md "$D/"
 mkdir -p "$D/docs" && cp docs/XBOX-ATTACK-LAYOUT.md "$D/docs/"
 # the Xbox / PlayStation button icons (as tools/za/dist.sh): copied into the data folder at start (runtime/paths.c
 # sync_bundled_prompts), where the game reads them; missing before, so Linux showed the Switch's letters

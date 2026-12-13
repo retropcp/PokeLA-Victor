@@ -1,7 +1,7 @@
 #!/bin/bash
-# Pokémon Z-A com o teclado: setas = d-pad, Enter = A, Backspace = B, P = Plus, M = Minus (WASD = analógico, K/J/L/I = A/B/X/Y)
-# log em za-tools/play.log, screenshot a cada 120 quadros em LASRecomp/build/frame_*.png
-# roda sob o gdb (hang.gdb): num travamento, `kill -INT $(pgrep -x lasrecomp)` põe os stacks de todas as threads no log
+# Keyboard controls include the arrow keys, Enter for A, Backspace for B, P for Plus and M for Minus.
+# WASD moves the stick. K/J/L/I map to A/B/X/Y.
+# The debugger logs to za-tools/play.log and the game captures a frame every 120 frames.
 S=$HOME/recomp/za-tools
 cd $HOME/recomp/LASRecomp
 rm -f build/frame_*.png

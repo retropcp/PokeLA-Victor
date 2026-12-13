@@ -1,10 +1,9 @@
 <div align="center">
 
-# Pokémon Legends: Arceus on ZA Recomp
+# Pokémon Legends: Arceus porting notes
 
 **Experimental.** The same static recompiler and runtime, now running a second Game Freak game.
 
-**English** · [Português (Brasil)](ARCEUS.pt-BR.md)
 
 </div>
 
@@ -51,11 +50,9 @@ Other versions are not recognized: the generator and the start screen check the 
    `subsdk1`), then compiles them (10 to 60 minutes, once).
 4. Play.
 
-### Translations and mods
+### Mods
 
-Mods that replace game files go in `mods/<name>/romfs/` (or through the **Mods** page). For example, a fan translation
-whose archive contains `01001F5010DFA000/romfs` goes in `mods/<any name>/romfs`. Mods are never bundled: get them from
-their authors.
+Install file replacements from the **Mods** page or place them in `mods/<name>/romfs/`. The port does not include mods.
 
 ## What changed to make it run
 

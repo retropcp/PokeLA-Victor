@@ -1,42 +1,39 @@
-"""Exercise the release stamper without changing the checkout or contacting GitHub."""
+"""Test release numbering and package metadata without modifying the checkout."""
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 
-from stamp_release import configure, stamp, version
+from stamp_release import parse, release_tag, stamp
 
 
 def test_release():
+    assert release_tag([], []) == "v1.0.0"
+    assert release_tag(["v0.27.3", "v1.0.0-beta"], []) == "v1.0.0"
+    assert release_tag(["v1.0.0"], []) == "v1.0.1"
+    assert release_tag(["v1.0.9", "v1.0.10"], []) == "v1.0.11"
+    assert release_tag(["v1.0.4095"], []) == "v1.1.0"
+    assert release_tag(["v1.0.1"], ["v1.0.1"]) == "v1.0.1"
+    for bad in ("v1.0.4096", "v1.0.00", "v1.0.1-rc", "v1...1", "../other"):
+        assert parse(bad) is None
     root = Path(__file__).resolve().parents[1]
     with TemporaryDirectory() as tmp:
         out = Path(tmp)
-        for name in ("README.md", "README.pt-BR.md", ".github/ISSUE_TEMPLATE/bug_report.yml",
-                     "runtime/project.h", "runtime/platform/windows.rc", "runtime/ui/launcher.mm"):
+        for name in ("README.md", "runtime/ui/launcher.mm", "runtime/platform/windows.rc"):
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             copyfile(root / name, out / name)
-
-        def read(path):
-            return (out / path).read_text(encoding="utf-8")
-
-        configure(out, "local/Victor")
-        assert "github.com/local/Victor/issues" in read("README.md")
-        assert "github.com/local/Victor/releases/latest" in read(".github/ISSUE_TEMPLATE/bug_report.yml")
-        for run in [1, 4095, 4096, 4097, 4097]:
-            tag = stamp(out, "fork/PC", run)
-            assert f'#define LARECOMP_VERSION "{tag}"' in read("runtime/ui/launcher.mm")
-            assert 'VICTOR_REPOSITORY "fork/PC"' in read("runtime/project.h")
-            assert 'github.com/fork/PC/releases/latest' in read("README.pt-BR.md")
-            assert read("runtime/platform/windows.rc").count(f'"{tag[1:]}.0"') == 2
-            assert "FILEVERSION " + tag[1:].replace(".", ",") + ",0" in read("runtime/platform/windows.rc")
-        assert version(4095) == "1.0.4095" and version(4096) == "1.1.0"
-        for invalid in ("missing-owner", "a/b/c", "https://github.com/a/b", "a/.."):
-            try:
-                configure(out, invalid)
-            except ValueError:
-                continue
-            raise AssertionError(invalid)
+        for tag in ("v1.0.0", "v1.0.1", "v1.1.0", "v1.1.0"):
+            stamp(out, tag)
+            assert f"# PokeLA-Victor {tag[1:]}" in (out / "README.md").read_text(encoding="utf-8")
+            launcher = (out / "runtime/ui/launcher.mm").read_text(encoding="utf-8")
+            rc = (out / "runtime/platform/windows.rc").read_text(encoding="utf-8")
+            assert f'#define LARECOMP_VERSION "{tag}"' in launcher
+            assert rc.count(f'"{tag[1:]}.0"') == 2
+            assert "FILEVERSION " + tag[1:].replace(".", ",") + ",0" in rc
+    repo = "retropcp/PokeLA-Victor"
+    assert f'VICTOR_REPOSITORY "{repo}"' in (root / "runtime/project.h").read_text()
+    assert "github.com/" + repo + "/releases/latest" in (root / "README.md").read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
     test_release()
-    print("Release metadata, fork links and version rollover passed")
+    print("Release numbering, metadata and official links passed")
