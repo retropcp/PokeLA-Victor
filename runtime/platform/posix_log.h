@@ -1,5 +1,5 @@
-// macOS / Linux session log (included by macos.c and linux.c): PokeL-ARecomp.log in <data folder>/logs is always the
-// latest run; a new start moves the previous one aside as PokeL-ARecomp-<YYYY-MM-DD_HH-MM-SS>.log (its last write) and
+// macOS / Linux session log (included by macos.c and linux.c): PokeLA-Victor.log in <data folder>/logs is always the
+// latest run; a new start moves the previous one aside as PokeLA-Victor-<YYYY-MM-DD_HH-MM-SS>.log (its last write) and
 // keeps the five newest of those, as on Windows. (Until v0.27.1: lasrecomp.log / lasrecomp-backup-*.log - left-over
 // ones are deleted once.) Moving instead of
 // truncating also means a copy still running or quitting keeps writing to its own (moved) file. Processes started by
@@ -23,9 +23,9 @@ static void session_log_backup(const char *dir, const char *name) {
     if (lstat(from, &st) != 0 || !S_ISREG(st.st_mode)) return;
     char when[32];
     strftime(when, sizeof when, "%Y-%m-%d_%H-%M-%S", localtime(&st.st_mtime));
-    snprintf(to, sizeof to, "%s/PokeL-ARecomp-%s.log", dir, when);
+    snprintf(to, sizeof to, "%s/PokeLA-Victor-%s.log", dir, when);
     for (int i = 2; access(to, F_OK) == 0 && i < 100; i++)  // (never replace another kept run)
-        snprintf(to, sizeof to, "%s/PokeL-ARecomp-%s-%d.log", dir, when, i);
+        snprintf(to, sizeof to, "%s/PokeLA-Victor-%s-%d.log", dir, when, i);
     rename(from, to);
 }
 
@@ -44,7 +44,7 @@ static void session_log_prune(const char *dir) {
     char path[1400];
     for (struct dirent *e; (e = readdir(d));) {
         size_t len = strlen(e->d_name);
-        if (strncmp(e->d_name, "PokeL-ARecomp-", 14) || len < 19 || len >= sizeof logs->name ||
+        if (strncmp(e->d_name, "PokeLA-Victor-", 14) || len < 19 || len >= sizeof logs->name ||
             strcmp(e->d_name + len - 4, ".log")) continue;
         struct stat st;
         snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
@@ -66,7 +66,7 @@ static void session_log_prune(const char *dir) {
     free(logs);
 }
 
-// stdout / stderr -> <dir>/logs/PokeL-ARecomp.log (path_out: its path, emptied on failure).
+// stdout / stderr -> <dir>/logs/PokeLA-Victor.log (path_out: its path, emptied on failure).
 static void session_log_open(const char *data_dir, char *path_out, size_t n) {
     // (every log in <data folder>/logs, as on Windows: the ones earlier versions left in the data folder move in once)
     char dir[1100];
@@ -82,7 +82,7 @@ static void session_log_open(const char *data_dir, char *path_out, size_t n) {
         rename(a, b);
     }
     if (old) closedir(old);
-    snprintf(path_out, n, "%s/PokeL-ARecomp.log", dir);
+    snprintf(path_out, n, "%s/PokeLA-Victor.log", dir);
     bool append = getenv("LASRECOMP_LOG_APPEND") != NULL;
     if (!append) {
         DIR *ld = opendir(dir);  // (the naming before v0.27.2: deleted once, nothing prunes those now)
@@ -94,7 +94,7 @@ static void session_log_open(const char *data_dir, char *path_out, size_t n) {
             unlink(old_log);
         }
         if (ld) closedir(ld);
-        session_log_backup(dir, "PokeL-ARecomp.log");
+        session_log_backup(dir, "PokeLA-Victor.log");
         session_log_prune(dir);
     }
     if (!freopen(path_out, "a", stderr)) { path_out[0] = 0; return; }

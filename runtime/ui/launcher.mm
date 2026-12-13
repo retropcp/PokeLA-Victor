@@ -1,3 +1,4 @@
+#include "../project.h"
 // Start screen, shown before the game boots (user 2026-10-08, styled after Dusklight's launcher): PLAY (with
 // ‹ Vanilla / seed › picker), SETTINGS, QUIT, game-files status at the lower left. Nothing of the game ships with
 // LAS Recomp: on first launch the user picks the folder with their own game files (v1.0.0), we check the main
@@ -22,6 +23,7 @@
 #include <atomic>
 
 #include "imgui.h"
+#include "victor.h"
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
 #include "osk.h"
@@ -103,8 +105,8 @@ static const char *build_version(const uint8_t id[8]) {
 }
 static bool build_is_za(const uint8_t id[8]) { return build_version(id) && memcmp(id, BUILD_ID, 8); }
 // The release tag this build is (also names the release files; Makefile / tools/bundle_macos.sh / make_dmg.sh read
-// it): PokeL-ARecomp's v<major>.<minor>.<patch>.
-#define LARECOMP_VERSION "v0.0.1"
+// it): PokeLA-Victor's v<major>.<minor>.<patch>.
+#define LARECOMP_VERSION "v1.0.0"
 extern "C" const char *rt_version(void) { return LARECOMP_VERSION; }  // (runtime/main.c: the log's first line)
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }  // (the shader caches' tag)
 
@@ -117,11 +119,9 @@ static bool g_pt;
 static void lang_update(void) { g_pt = settings_ui_portuguese(); }  // (runtime/settings.c: the F1 menu speaks it too)
 
 // ------------------------------------------------------------------ update check
-// The start screen asks GitHub for the project's releases once per launch (a background curl, which macOS and
-// Windows 10+ ship) and offers the best one if it outranks this build: any v<x.y.z> above every beta, betas by
-// number; other tags are ignored. Offline / no curl / anything unexpected: nothing is shown.
-#define RELEASES_URL "https://api.github.com/repos/fabioschmidt01/PokeL-ARecomp/releases?per_page=100"
-#define RELEASE_PAGE "https://github.com/fabioschmidt01/PokeL-ARecomp/releases/tag/"
+// Fetch the latest published release once per launch. Offline failures stay silent.
+#define RELEASES_URL VICTOR_RELEASES
+#define RELEASE_PAGE VICTOR_URL "/releases/tag/"
 
 static long long tag_rank(const std::string &t) {
     int n, a, b, c;
@@ -147,7 +147,7 @@ static long long g_update_size;
 static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 #define UPDATE_ASSET "PokeLA-Victor-windows-x64.zip"
 
-// The update check (once per launch, a background thread): GitHub's release list for this repository, the newest
+// The check runs in the background. Only show a stable release tagged
 // vN.N.N above this build's LARECOMP_VERSION - the bottom bar then says "New version ... available", a link to its
 // release page. LARECOMP_NO_UPDATE_CHECK=1: no check. The in-place updater ("Update now": download the Windows zip and
 // swap the program's files) stays hidden until it is tested with this project's zips: LARECOMP_UPDATER=1 shows it.
@@ -170,7 +170,7 @@ static void *update_thread(void *) {
         std::string out = std::string(rt_data_root()) + "/cache/releases.json";
         mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
         const char *av[] = {curl.c_str(), "-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json",
-                            "-A", "LASRecomp/" LARECOMP_VERSION, RELEASES_URL, NULL};
+                            "-A", "PokeLA-Victor/" LARECOMP_VERSION, RELEASES_URL, NULL};
         PlatProc p = plat_spawn(av, out.c_str(), false);
         if (!p || plat_proc_wait(p, true) != 0) { remove(out.c_str()); return NULL; }
         if (FILE *f = fopen(out.c_str(), "rb")) {
@@ -187,7 +187,7 @@ static void *update_thread(void *) {
         size_t q1 = body.find('"', body.find(':', at) + 1), q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
         if (q2 == std::string::npos) break;
         std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
-        if (tag_rank(tag) > best_rank) {
+        if (tag.size() <= 32 && tag.find_first_not_of("v0123456789.") == std::string::npos && tag_rank(tag) > best_rank) {
             best_rank = tag_rank(tag), best = tag, url.clear(), size = 0;
             // its assets follow the tag in GitHub's release object, up to the next release's tag
             size_t end = body.find("\"tag_name\"", q2), u = q2;
@@ -195,7 +195,7 @@ static void *update_thread(void *) {
                 size_t a = body.find('"', body.find(':', u) + 1), b = a == std::string::npos ? a : body.find('"', a + 1);
                 if (b == std::string::npos) break;
                 std::string link = body.substr(a + 1, b - a - 1);
-                if (link.size() > strlen(UPDATE_ASSET) && link.compare(link.size() - strlen(UPDATE_ASSET), std::string::npos, UPDATE_ASSET) == 0) {
+                if (link == VICTOR_URL "/releases/download/" + tag + "/" UPDATE_ASSET) {
                     url = link;
                     size_t sz = body.rfind("\"size\"", u);  // (the asset's own size comes before its link)
                     if (sz != std::string::npos && sz > q2) size = atoll(body.c_str() + body.find(':', sz) + 1);
@@ -263,7 +263,7 @@ static void *upd_thread(void *) {
     } else {
         g_upd_zip = zip;
         std::string curl = sys + "curl.exe";
-        const char *av[] = {curl.c_str(), "-fsSL", "--retry", "2", "--max-time", "1800", "-A", "LASRecomp/" LARECOMP_VERSION,
+        const char *av[] = {curl.c_str(), "-fsSL", "--retry", "2", "--max-time", "1800", "-A", "PokeLA-Victor/" LARECOMP_VERSION,
                             "-o", zip.c_str(), url.c_str(), NULL};
         PlatProc p = plat_spawn(av, NULL, false);
         if (!p || plat_proc_wait(p, true) != 0) return upd_fail("the download didn't finish"), (void *)NULL;
@@ -276,8 +276,7 @@ static void *upd_thread(void *) {
         if (!p || plat_proc_wait(p, true) != 0) return upd_fail("the zip couldn't be unpacked"), (void *)NULL;
     }
     fs::path src = u8p(work) / u8p("PokeLA-Victor");
-    if (!fs::exists(src)) src = u8p(work) / u8p("PokeL-ARecomp");
-    if (!fs::exists(src / "PokeLA-Victor.exe") && !fs::exists(src / "PokeL-ARecomp.exe") && !fs::exists(src / "lasrecomp.exe")) return upd_fail("the zip isn't a PokeLA-Victor release"), (void *)NULL;
+    if (!fs::exists(src / "PokeLA-Victor.exe")) return upd_fail("the zip isn't a PokeLA-Victor release"), (void *)NULL;
     g_upd_state = UPD_INSTALL;
     // every file first: a half-moved update would mix two versions - moves only once the list is complete
     std::vector<fs::path> files;
@@ -1436,9 +1435,7 @@ static void save_export(void) {
 }
 
 // ------------------------------------------------------------------ screen
-// ZA Recomp's start screen (2026-10-27, its own look - not LAS Recomp's): a top bar (logo, version, the pages Play,
-// Mods, Saves, Settings and About, PT | EN), the page under it over a night city of our own (drawn here: nothing of
-// the game's), a status bar at the bottom. Layout in 1280 x 720 units scaled to the window's height.
+// Launcher layout in design units. The minimum content width keeps navigation visible.
 static ImFont *g_font_title, *g_font_menu, *g_font_small;  // (the in-game menu's tabs and the first-play questions)
 static ImFont *F_BODY, *F_SMALL, *F_LABEL, *F_H2, *F_H1, *F_BTN;  // the start screen's own sizes
 static float g_fb = 1;  // pixel size per unit of a font's nominal size (Baloo 2 runs small: 1.5)
@@ -1457,11 +1454,11 @@ extern "C" void launcher_play_seed(const char *seed) {
     g_play_pending = true;
 }
 
-static const ImU32 C_TEXT = IM_COL32(238, 243, 246, 255), C_SOFT = IM_COL32(194, 209, 219, 255),
-                   C_MUTED = IM_COL32(159, 179, 194, 255), C_GOLD = IM_COL32(242, 181, 68, 255),
-                   C_GOLD_HI = IM_COL32(255, 215, 122, 255), C_TEAL = IM_COL32(63, 208, 201, 255),
+static const ImU32 C_TEXT = IM_COL32(255, 248, 241, 255), C_SOFT = IM_COL32(224, 215, 232, 255),
+                   C_MUTED = IM_COL32(185, 174, 204, 255), C_CORAL = IM_COL32(255, 137, 111, 255),
+                   C_CORAL_HI = IM_COL32(255, 198, 143, 255), C_LILAC = IM_COL32(189, 174, 255, 255),
                    C_GREEN = IM_COL32(74, 208, 138, 255), C_RED = IM_COL32(255, 138, 112, 255),
-                   C_INK = IM_COL32(27, 20, 5, 255), C_PANEL = IM_COL32(8, 19, 31, 218),
+                   C_INK = IM_COL32(39, 20, 36, 255), C_PANEL = IM_COL32(37, 32, 57, 218),
                    C_LINE = IM_COL32(255, 255, 255, 28), C_GLASS = IM_COL32(255, 255, 255, 16);
 
 static ImVec2 P(float x, float y) { return ImVec2(g_o.x + x * g_s, g_o.y + y * g_s); }
@@ -1479,7 +1476,7 @@ static ImVec2 text(ImDrawList *dl, ImFont *f, float size, float x, float y, ImU3
     return text_size(f, size, t, wrap);
 }
 static void panel(ImDrawList *dl, float x, float y, float w, float h, ImU32 fill = C_PANEL, ImU32 border = C_LINE,
-                  float r = 18) {
+                  float r = 9) {
     dl->AddRectFilled(P(x, y), P(x + w, y + h), fill, r * g_s);
     if (border) dl->AddRect(P(x, y), P(x + w, y + h), border, r * g_s, 0, 1.2f * g_s);
 }
@@ -1537,44 +1534,12 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
     }
     }
 }
-// the project's mark: Arceus Celestial Wheel (Roda Celestial de Arceus)
+// Shared Victor mark for the launcher and F1 menu.
 static void logo(ImDrawList *dl, float x, float y, float size) {
-    float u = size / 30.0f;
-    auto Q = [&](float a, float b) { return P(x + a * u, y + b * u); };
-
-    // Outer golden halo aura
-    dl->AddCircle(Q(15, 15), 13.5f * u, IM_COL32(245, 158, 11, 70), 36, 3.5f * u * g_s);
-    // Main sacred golden wheel
-    dl->AddCircle(Q(15, 15), 12.0f * u, C_GOLD, 36, 2.2f * u * g_s);
-
-    // Sacred Cardinal Spokes (extending slightly past ring with ornate cross bars)
-    dl->AddLine(Q(15, 1), Q(15, 29), C_GOLD, 2.0f * u * g_s);
-    dl->AddLine(Q(1, 15), Q(29, 15), C_GOLD, 2.0f * u * g_s);
-
-    // Four diagonal arched wings of Arceus (the iconic flared outer arches)
-    ImVec2 wing_ne[] = {Q(15, 6), Q(21, 9), Q(24, 15)};
-    ImVec2 wing_se[] = {Q(24, 15), Q(21, 21), Q(15, 24)};
-    ImVec2 wing_sw[] = {Q(15, 24), Q(9, 21), Q(6, 15)};
-    ImVec2 wing_nw[] = {Q(6, 15), Q(9, 9), Q(15, 6)};
-    dl->AddPolyline(wing_ne, 3, C_GOLD_HI, 0, 1.8f * u * g_s);
-    dl->AddPolyline(wing_se, 3, C_GOLD_HI, 0, 1.8f * u * g_s);
-    dl->AddPolyline(wing_sw, 3, C_GOLD_HI, 0, 1.8f * u * g_s);
-    dl->AddPolyline(wing_nw, 3, C_GOLD_HI, 0, 1.8f * u * g_s);
-
-    // The 4 Cardinal Emerald Jewels of Creation
-    const ImU32 C_EMERALD = IM_COL32(52, 211, 153, 255);
-    dl->AddCircleFilled(Q(15, 3.5f), 2.2f * u * g_s, C_EMERALD, 16);
-    dl->AddCircleFilled(Q(15, 26.5f), 2.2f * u * g_s, C_EMERALD, 16);
-    dl->AddCircleFilled(Q(3.5f, 15), 2.2f * u * g_s, C_EMERALD, 16);
-    dl->AddCircleFilled(Q(26.5f, 15), 2.2f * u * g_s, C_EMERALD, 16);
-
-    // Center Divine Core: golden ring with radiant celestial cyan jewel
-    dl->AddCircleFilled(Q(15, 15), 4.2f * u * g_s, C_GOLD, 24);
-    dl->AddCircleFilled(Q(15, 15), 2.5f * u * g_s, IM_COL32(15, 23, 42, 255), 16);
-    dl->AddCircleFilled(Q(15, 15), 1.6f * u * g_s, IM_COL32(103, 232, 249, 255), 12);
+    victor_mark(dl, P(x, y), size * g_s);
 }
 
-// A button. kind: primary (gold), secondary (glass), ghost (text), tab. w <= 0: as wide as its text. True when pressed.
+// A button. kind: primary (coral), secondary (glass), ghost (text), tab. w <= 0: as wide as its text. True when pressed.
 enum { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, BTN_DANGER };
 static bool button(const char *id, const char *label, float x, float y, float w, float h, int kind, bool enabled = true,
                    int ic = IC_NONE, ImFont *f = NULL, float fs = 15, bool default_focus = false) {
@@ -1589,19 +1554,17 @@ static bool button(const char *id, const char *label, float x, float y, float w,
     ImGui::EndDisabled();
     if (hot && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    float r = fminf(14, h * 0.3f);
+    float r = fminf(9, h * 0.2f);
     ImU32 fg = C_TEXT;
     if (!enabled && kind == BTN_GHOST) {
-        fg = IM_COL32(159, 179, 194, 70);  // (an arrow with nowhere to go: just faded)
+        fg = IM_COL32(185, 174, 204, 70);  // (an arrow with nowhere to go: just faded)
     } else if (!enabled) {
         dl->AddRectFilled(P(x, y), P(x + w, y + h), IM_COL32(255, 255, 255, 14), r * g_s);
         dl->AddRect(P(x, y), P(x + w, y + h), IM_COL32(255, 255, 255, 30), r * g_s, 0, 1.2f * g_s);
         fg = C_MUTED;
     } else if (kind == BTN_PRIMARY) {
-        dl->AddRectFilled(P(x, y + 4), P(x + w, y + h + 6), IM_COL32(242, 181, 68, hot ? 70 : 40), r * g_s);  // (glow)
-        dl->AddRectFilled(P(x, y), P(x + w, y + h), hot ? IM_COL32(255, 206, 102, 255) : C_GOLD, r * g_s);
-        dl->AddRectFilled(P(x + 2, y + 2), P(x + w - 2, y + h * 0.48f), IM_COL32(255, 255, 255, hot ? 46 : 30), r * g_s,
-                          ImDrawFlags_RoundCornersTop);
+        dl->AddRectFilled(P(x, y + 3), P(x + w, y + h + 3), IM_COL32(142, 55, 67, 255), r * g_s);
+        dl->AddRectFilled(P(x, y), P(x + w, y + h), hot ? C_CORAL_HI : C_CORAL, r * g_s);
         fg = C_INK;
     } else if (kind == BTN_SECONDARY || kind == BTN_DANGER) {
         dl->AddRectFilled(P(x, y), P(x + w, y + h), hot ? IM_COL32(255, 255, 255, 34) : C_GLASS, r * g_s);
@@ -1632,157 +1595,65 @@ static bool toggle(const char *id, bool *v, float x, float y) {
     return pressed;
 }
 
-// ---- the background: Hisui Realm (Cosmic night sky, Space-Time Rift vortex, Mount Coronet peaks with snow,
-// cedar pine silhouettes and warm feudal stone lanterns), covering 1280 x 720
+// Sunset over the lake. The focal point follows the right side on wide screens.
 static void draw_art(ImDrawList *dl, ImVec2 o, ImVec2 ds) {
-    float k = fmaxf(ds.x / 1280.0f, ds.y / 720.0f);
-    ImVec2 off(o.x + (ds.x - 1280.0f * k) / 2.0f, o.y + (ds.y - 720.0f * k) / 2.0f);
-    auto A = [&](float x, float y) { return ImVec2(off.x + x * k, off.y + y * k); };
-    auto band = [&](float y0, float y1, ImU32 a, ImU32 b) {
-        dl->AddRectFilledMultiColor(A(0, y0), A(1280, y1), a, a, b, b);
+    float k = ds.y / 720.f, right = ds.x / k;
+    auto A = [&](float x, float y) { return ImVec2(o.x + (right - 1280 + x) * k, o.y + y * k); };
+    auto band = [&](float a, float b, ImU32 top, ImU32 bottom) {
+        dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + a*k), A(1280, b), top, top, bottom, bottom);
     };
-
-    // 1. Hisui Cosmic Night Sky Gradient
-    band(0, 260, IM_COL32(5, 11, 26, 255), IM_COL32(15, 34, 68, 255));
-    band(260, 480, IM_COL32(15, 34, 68, 255), IM_COL32(29, 63, 102, 255));
-    band(480, 720, IM_COL32(29, 63, 102, 255), IM_COL32(12, 25, 42, 255));
-
-    float tw = (float)ImGui::GetTime();
-
-    // 2. Space-Time Rift (A Fenda Espaço-Tempo) in upper Hisui sky (centred around X=880, Y=165)
-    // Pulsing ethereal cosmic nebula layers
-    float rift_pulse = 0.85f + 0.15f * sinf(tw * 1.4f);
-    for (int i = 0; i < 20; i++) {
-        float r = (360.0f - i * 16.0f) * k;
-        ImU32 col = (i < 8) ? IM_COL32(123, 44, 191, (int)(7 * rift_pulse))      // outer violet
-                  : (i < 14) ? IM_COL32(168, 85, 247, (int)(12 * rift_pulse))    // mid magenta-purple
-                             : IM_COL32(0, 255, 224, (int)(18 * rift_pulse));    // inner rift cyan glow
-        dl->AddCircleFilled(A(880, 165), r, col, 48);
+    const ImU32 sky = IM_COL32(40, 32, 73, 255), rose = IM_COL32(200, 88, 114, 255);
+    const ImU32 peach = IM_COL32(255, 172, 119, 255), pine = IM_COL32(29, 25, 52, 255);
+    band(0, 300, sky, rose);
+    band(300, 453, rose, peach);
+    band(453, 720, IM_COL32(165, 84, 117, 255), pine);
+    for (int i = 1; i < 56; ++i) {
+        float x = 550 + i * 131 % 720, y = 74 + i * i * 13 % 147;
+        dl->AddCircleFilled(A(x, y), (i % 4 ? .8f : 1.4f)*k, IM_COL32(255, 226, 196, 160), 6);
     }
-
-    // Space-Time Distortion Tendrils / Lightning fractures
-    auto rift_bolt = [&](float x0, float y0, float x1, float y1, float x2, float y2, ImU32 c, float w) {
-        ImVec2 pts[] = {A(x0, y0), A(x1, y1), A(x2, y2)};
-        dl->AddPolyline(pts, 3, c, 0, w * k);
-    };
-    float bolt_flicker = 0.7f + 0.3f * sinf(tw * 4.5f);
-    ImU32 c_bolt_cyan = IM_COL32(167, 243, 208, (int)(220 * bolt_flicker));
-    ImU32 c_bolt_purp = IM_COL32(192, 132, 252, (int)(190 * bolt_flicker));
-    ImU32 c_bolt_gold = IM_COL32(252, 211, 77, (int)(200 * bolt_flicker));
-    rift_bolt(880, 80, 870, 135, 880, 190, c_bolt_cyan, 2.5f);
-    rift_bolt(880, 190, 895, 240, 880, 280, c_bolt_cyan, 2.0f);
-    rift_bolt(870, 135, 830, 155, 800, 190, c_bolt_purp, 1.8f);
-    rift_bolt(880, 150, 930, 175, 960, 210, c_bolt_gold, 1.8f);
-
-    // Rift core dimensional fissure
-    dl->AddEllipseFilled(A(880, 165), ImVec2(8.0f * k, 38.0f * k), IM_COL32(255, 255, 255, 240), -0.15f, 24);
-    dl->AddEllipseFilled(A(880, 165), ImVec2(16.0f * k, 55.0f * k), IM_COL32(0, 255, 224, 180), -0.15f, 24);
-
-    // 3. Ancient Hisui Twinkling Stars
-    static const float stars[][4] = {
-        {64, 48, 1.2f, .8f}, {142, 110, .9f, .6f}, {230, 36, 1.4f, .9f}, {318, 88, .8f, .5f},
-        {402, 22, 1.1f, .7f}, {470, 140, .9f, .5f}, {556, 64, 1.3f, .8f}, {640, 30, .8f, .6f},
-        {712, 118, 1, .6f}, {760, 45, 1.3f, .8f}, {1030, 52, 1.4f, .9f}, {1120, 96, .9f, .5f},
-        {1180, 40, 1.2f, .8f}, {1240, 132, .9f, .6f}, {1112, 210, .8f, .5f}, {96, 190, 1, .5f},
-        {276, 226, .8f, .4f}, {602, 198, .9f, .4f}, {720, 250, .8f, .4f}, {1040, 240, 1, .5f}
-    };
-    for (int i = 0; i < 20; i++) {
-        float a = stars[i][3] * (0.75f + 0.25f * sinf(tw * 1.5f + i * 1.7f));
-        dl->AddCircleFilled(A(stars[i][0], stars[i][1]), stars[i][2] * k * 1.1f, IM_COL32(230, 242, 255, (int)(a * 255)));
+    for (int i = 6; i > 0; --i)
+        dl->AddCircleFilled(A(1004, 297), (100 + 18*i)*k, IM_COL32(255, 157, 95, 13), 80);
+    dl->AddCircleFilled(A(1004, 297), 100*k, IM_COL32(255, 220, 161, 255), 96);
+    for (int i = 0; i < 5; ++i) {
+        float x = 850 + i*30, y = 193 - i*5 + (i%3)*11;
+        dl->AddLine(A(x-7, y-3), A(x, y), pine, 1.6f*k);
+        dl->AddLine(A(x, y), A(x+6, y-5), pine, 1.6f*k);
     }
-
-    // 4. Distant Mountain Range Silhouettes (Deep Hisuian Ridgelines)
-    ImVec2 far_ridge[] = {
-        A(0, 520), A(120, 460), A(250, 485), A(380, 430), A(510, 470),
-        A(640, 410), A(780, 450), A(920, 395), A(1060, 440), A(1180, 420), A(1280, 460),
-        A(1280, 720), A(0, 720)
-    };
-    dl->AddConcavePolyFilled(far_ridge, 13, IM_COL32(20, 42, 68, 255));
-
-    // 5. Mount Coronet (Monte Coronet) - Majestic Summit below the Space-Time Rift!
-    // Base mountain shadow body
-    ImVec2 coronet_body[] = {
-        A(650, 680), A(730, 510), A(800, 430), A(845, 340), A(880, 240),
-        A(915, 340), A(960, 440), A(1030, 530), A(1120, 680)
-    };
-    dl->AddConcavePolyFilled(coronet_body, 9, IM_COL32(18, 30, 48, 255));
-
-    // Mount Coronet Snow-capped Summit & Ridges
-    ImVec2 coronet_snow[] = {
-        A(845, 340), A(880, 240), A(915, 340), A(895, 380), A(880, 360), A(865, 385)
-    };
-    dl->AddConcavePolyFilled(coronet_snow, 6, IM_COL32(226, 234, 248, 230));
-
-    // Mountain rock facets & snow couloirs
-    dl->AddLine(A(880, 240), A(880, 460), IM_COL32(148, 163, 184, 120), 1.8f * k);
-    dl->AddLine(A(880, 360), A(840, 440), IM_COL32(203, 213, 225, 90), 1.5f * k);
-    dl->AddLine(A(880, 360), A(920, 440), IM_COL32(100, 116, 139, 120), 1.5f * k);
-
-    // 6. Mid-ground Rugged Foothills & Obsidian Fieldlands Slopes
-    ImVec2 mid_ridge[] = {
-        A(0, 610), A(140, 560), A(310, 590), A(460, 530), A(620, 570),
-        A(760, 520), A(900, 560), A(1050, 520), A(1200, 570), A(1280, 540),
-        A(1280, 720), A(0, 720)
-    };
-    dl->AddConcavePolyFilled(mid_ridge, 12, IM_COL32(12, 22, 36, 255));
-
-    // 7. Feudal Cedar / Pine Tree Silhouettes (Sugi) along the mountain slopes
-    auto draw_pine = [&](float cx, float cy, float h) {
-        float hw = h * 0.38f;
-        ImVec2 t1[] = {A(cx, cy - h), A(cx + hw * 0.6f, cy - h * 0.55f), A(cx - hw * 0.6f, cy - h * 0.55f)};
-        ImVec2 t2[] = {A(cx, cy - h * 0.65f), A(cx + hw * 0.85f, cy - h * 0.25f), A(cx - hw * 0.85f, cy - h * 0.25f)};
-        ImVec2 t3[] = {A(cx, cy - h * 0.35f), A(cx + hw, cy), A(cx - hw, cy)};
-        ImU32 c_pine = IM_COL32(6, 14, 22, 255);
-        dl->AddTriangleFilled(t1[0], t1[1], t1[2], c_pine);
-        dl->AddTriangleFilled(t2[0], t2[1], t2[2], c_pine);
-        dl->AddTriangleFilled(t3[0], t3[1], t3[2], c_pine);
-        dl->AddLine(A(cx, cy), A(cx, cy + h * 0.12f), c_pine, 2.0f * k);
-    };
-
-    static const float pines[][3] = {
-        {60, 600, 36}, {110, 575, 42}, {160, 585, 30}, {220, 605, 34},
-        {380, 550, 40}, {430, 540, 48}, {480, 555, 35}, {590, 580, 38},
-        {680, 545, 44}, {730, 535, 50}, {960, 565, 42}, {1010, 550, 46},
-        {1140, 570, 38}, {1230, 560, 44}
-    };
-    for (auto &p : pines) draw_pine(p[0], p[1], p[2]);
-
-    // 8. Near Foreground Ridge
-    ImVec2 near_ridge[] = {
-        A(0, 670), A(180, 645), A(380, 665), A(580, 635), A(780, 660),
-        A(980, 635), A(1150, 655), A(1280, 640), A(1280, 720), A(0, 720)
-    };
-    dl->AddConcavePolyFilled(near_ridge, 10, IM_COL32(5, 10, 16, 255));
-
-    // 9. Feudal Stone Lanterns (Tōrō) with warm amber flame glow in foreground
-    auto draw_lantern = [&](float lx, float ly, float s) {
-        float sw = s * 0.5f;
-        ImU32 c_stone = IM_COL32(18, 22, 28, 255);
-        // Roof cap
-        ImVec2 roof[] = {A(lx, ly - s), A(lx + sw * 1.3f, ly - s * 0.65f), A(lx - sw * 1.3f, ly - s * 0.65f)};
-        dl->AddTriangleFilled(roof[0], roof[1], roof[2], c_stone);
-        // Light chamber & fire
-        float glow_a = 0.75f + 0.25f * sinf(tw * 2.8f + lx);
-        for (int i = 0; i < 8; i++) {
-            dl->AddCircleFilled(A(lx, ly - s * 0.45f), (18.0f - i * 2.0f) * k,
-                                IM_COL32(245, 158, 11, (int)(18 * glow_a)), 24);
+    auto ridge = [&](const ImVec2 *points, int count, float base, ImU32 color) {
+        for (int i = 1; i < count; ++i) {
+            ImVec2 l = points[i-1], r = points[i];
+            dl->AddQuadFilled(A(l.x, l.y), A(r.x, r.y), A(r.x, base), A(l.x, base), color);
         }
-        dl->AddRectFilled(A(lx - sw * 0.5f, ly - s * 0.6f), A(lx + sw * 0.5f, ly - s * 0.3f),
-                          IM_COL32(254, 240, 138, (int)(230 * glow_a)));
-        // Stone post & pedestal
-        dl->AddRectFilled(A(lx - sw * 0.25f, ly - s * 0.3f), A(lx + sw * 0.25f, ly), c_stone);
-        dl->AddRectFilled(A(lx - sw * 0.7f, ly), A(lx + sw * 0.7f, ly + s * 0.18f), c_stone);
     };
-
-    draw_lantern(140, 665, 28);
-    draw_lantern(520, 655, 26);
-    draw_lantern(880, 650, 30);
-    draw_lantern(1180, 660, 28);
-
-    // Warm atmospheric amber mist on the Hisui ground level
-    dl->AddRectFilledMultiColor(A(0, 660), A(1280, 720),
-                                IM_COL32(245, 158, 11, 0), IM_COL32(245, 158, 11, 0),
-                                IM_COL32(245, 158, 11, 22), IM_COL32(245, 158, 11, 22));
+    const ImVec2 far_hills[] = {{0,380},{618,293},{710,355},{790,321},{860,378},{920,350},{973,371},
+                                {1070,298},{1103,326},{1140,305},{1188,350},{1280,290}};
+    ridge(far_hills, IM_ARRAYSIZE(far_hills), 453, IM_COL32(153, 74, 105, 255));
+    dl->AddTriangleFilled(A(1070,298), A(973,371), A(1048,338), IM_COL32(255, 157, 130, 255));
+    const ImVec2 near_hills[] = {{0,365},{637,319},{720,358},{812,277},{832,300},{844,296},{899,365},
+                                 {950,394},{1025,425},{1098,396},{1160,391},{1280,325}};
+    ridge(near_hills, IM_ARRAYSIZE(near_hills), 453, IM_COL32(87, 54, 92, 255));
+    dl->AddTriangleFilled(A(812,277), A(720,358), A(793,322), IM_COL32(220, 109, 117, 255));
+    for (int i = 0; i < 45; ++i) {
+        float y = 456 + i * 4.5f, x = 1004 + i * 79 % 91 - 45, w = 8 + i * 23 % 54;
+        dl->AddLine(A(x-w, y), A(x+w, y), IM_COL32(255, 192, 141, 185 - i*4), k*(1+i%3));
+    }
+    auto cedar = [&](float x, float y, float h) {
+        dl->AddLine(A(x,y), A(x,y-h*.82f), pine, h*.035f*k);
+        for (int j = 0; j < 5; ++j) {
+            float w = h*(.083f+.025f*j), t = y-h+j*.136f*h;
+            dl->AddTriangleFilled(A(x,t), A(x+w,t+h*.32f), A(x-w,t+h*.32f), pine);
+        }
+    };
+    const ImVec2 shore[] = {{0,395},{622,375},{740,421},{824,481},{916,524},{981,566},
+                            {1080,547},{1172,488},{1280,465}};
+    ridge(shore, IM_ARRAYSIZE(shore), 720, pine);
+    for (int i = 0; i < 22; ++i) {
+        cedar(1280-i*9, 472+i*4, 40+(i*71%83)*(22-i)/15.f);
+        cedar(675+i*10, 406+i*5, 40+(i*47%73)*(22-i)/13.f);
+    }
+    cedar(1220, 520, 257);
+    cedar(1166, 538, 172);
+    cedar(746, 451, 154);
 }
 
 static bool g_tip_test;  // (LARECOMP_LAUNCHER_SHOT=<frame>:tip / :aspect)
@@ -1793,8 +1664,8 @@ static bool begin_question(const char *id, float s) {
     ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.8f, 760 * s), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(36 * s, 28 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.03f, 0.07f, 0.12f, 0.97f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.71f, 0.27f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.085f, 0.074f, 0.145f, 0.97f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.5f));
     bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PopStyleColor(2);
@@ -1802,6 +1673,72 @@ static bool begin_question(const char *id, float s) {
     if (open) ImGui::SetWindowFontScale(1.25f);
     return open;
 }
+// Record a notice only after ImGui displays it. Keep this outside the shader
+// cache so clearing cached data does not re-open a dismissed notice.
+static bool notice_seen(const std::string &path, const std::string &tag) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char value[256] = {};
+    size_t n = fread(value, 1, sizeof value, f);
+    fclose(f);
+    return std::string(value, n) == VICTOR_REPOSITORY "\n" + tag;
+}
+
+static void remember_notice(const std::string &path, const std::string &tag) {
+    FILE *f = fopen(path.c_str(), "wb");
+    if (f) {
+        bool ok = fprintf(f, "%s\n%s", VICTOR_REPOSITORY, tag.c_str()) > 0;
+        if (!fclose(f) && ok) return;
+    }
+    fprintf(stderr, "[update] unable to save the notification receipt\n");
+}
+
+static void release_notice(const std::string &tag, float s, bool available) {
+    if (tag.empty()) return;
+    static std::string checked, recorded;
+    static bool pending;
+    static const std::string path = std::string(rt_data_root()) + "/victor-update-seen.txt";
+    const char *id = "##victorRelease";
+    if (checked != tag) {
+        checked = tag;
+        pending = !notice_seen(path, tag);
+    }
+    if (pending && available && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        ImGui::OpenPopup(id);
+    if (!ImGui::IsPopupOpen(id) || !begin_question(id, s)) return;
+    pending = false;
+    if (recorded != tag) {
+        remember_notice(path, tag);
+        recorded = tag;
+    }
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    victor_mark(ImGui::GetWindowDrawList(), pos, 48*s);
+    ImGui::Dummy(ImVec2(62*s, 48*s));
+    ImGui::SameLine();
+    ImGui::PushFont(F_H1);
+    ImGui::TextColored(ImVec4(1, .73f, .56f, 1), "%s", TR("New update available", "Atualização disponível"));
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 12*s));
+    ImGui::Text(TR("Installed   %s       Available   %s", "Instalada   %s       Disponível   %s"), LARECOMP_VERSION, tag.c_str());
+    ImGui::Spacing();
+    ImGui::TextWrapped("%s", TR("See what changed and download the new version from GitHub. You can also use the link at the bottom of the launcher later.",
+                                "Veja as novidades e baixe a nova versão no GitHub. O link também fica disponível no rodapé."));
+    ImGui::Dummy(ImVec2(0, 20*s));
+    float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f;
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.62f,.22f,.28f,1));
+    if (ImGui::Button(TR("View release", "Ver versão"), ImVec2(w, 54*s))) {
+        SDL_OpenURL((RELEASE_PAGE + tag).c_str());
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::Button(TR("Later", "Depois"), ImVec2(w, 54*s)) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+        ImGui::CloseCurrentPopup();
+    ImGui::SetItemDefaultFocus();
+    ImGui::EndPopup();
+}
+
 static bool aspect_prompt(float s) {
     bool done = false;
     if (begin_question("##aspect", s)) {
@@ -2012,9 +1949,9 @@ static void reveal_folder(const std::string &dir) {
     SDL_OpenURL(url.c_str());
 }
 
-// "Save logs to...": the logs (PokeL-ARecomp.log, its backups, play.log), larecomp.ini and the newest crash report copied
+// "Save logs to...": the logs (PokeLA-Victor.log, its backups, play.log), larecomp.ini and the newest crash report copied
 // into a folder the player picks (the Desktop, say), so sending them is easy - on Linux the data folder is hidden
-// (~/.local/share/plarecomp). The copy goes into <folder>/PokeL-ARecomp-logs-<date>; the result shows on the bottom bar.
+// (~/.local/share/plarecomp). The copy goes into <folder>/PokeLA-Victor-logs-<date>; the result shows on the bottom bar.
 static std::string g_logs_saved;  // (the bottom bar's note: where they went, or that it failed)
 static bool copy_one(const std::string &from, const std::string &to) {
     FILE *in = fopen(from.c_str(), "rb");
@@ -2069,7 +2006,7 @@ static void SDLCALL picked_logs_dir(void *, const char *const *list, int) {
 static SDL_Window *g_launcher_win;
 static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
 static void prelaunch_tab(float sc) {
-    const ImVec4 gold(0.95f, 0.71f, 0.27f, 1);
+    const ImVec4 gold(1.0f, 0.54f, 0.44f, 1);
     auto heading = [&](const char *t) {
         ImGui::PushFont(g_font_menu);
         ImGui::TextColored(gold, "%s", t);
@@ -2147,7 +2084,11 @@ static bool g_focus_play;       // put the controller's cursor on PLAY (opening,
 struct Status { ImU32 dot; std::string text; };
 
 static void page_title(ImDrawList *dl, float x, float y, const char *kicker, const char *title) {
-    if (kicker && *kicker) text(dl, F_SMALL, 13, x, y, C_TEAL, kicker), y += 24;
+    if (kicker && *kicker) {
+        dl->AddRectFilled(P(x, y+6), P(x+22, y+9), C_CORAL);
+        text(dl, F_SMALL, 13, x+32, y, C_LILAC, kicker);
+        y += 24;
+    }
     text(dl, F_H1, 46, x, y, C_TEXT, title);
 }
 
@@ -2156,7 +2097,7 @@ static float chip(ImDrawList *dl, float x, float y, int ic, const std::string &t
     float tw = text_size(F_BODY, 14, t.c_str()).x, w = tw + 30 + 22, h = 34;
     dl->AddRectFilled(P(x, y), P(x + w, y + h), IM_COL32(255, 255, 255, 18), h / 2 * g_s);
     dl->AddRect(P(x, y), P(x + w, y + h), IM_COL32(255, 255, 255, 32), h / 2 * g_s, 0, 1.2f * g_s);
-    icon(dl, ic, x + 22, y + h / 2, 16, C_TEAL);
+    icon(dl, ic, x + 22, y + h / 2, 16, C_LILAC);
     text(dl, F_BODY, 14, x + 36, y + (h - text_size(F_BODY, 14, t.c_str()).y) / 2, C_TEXT, t.c_str());
     return w;
 }
@@ -2440,13 +2381,13 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
     if (g_party.empty()) return 0;
     if (g_party_icons_proc && plat_proc_wait(g_party_icons_proc, false) >= 0)
         g_party_icons_proc = 0, g_party_icons.clear();  // (made: looked for again)
-    text(dl, F_LABEL, 13, x, y, C_GOLD_HI, TR("YOUR TEAM", "SEU TIME"));
+    text(dl, F_LABEL, 13, x, y, C_CORAL_HI, TR("YOUR TEAM", "SEU TIME"));
     y += 26;
     float gap = 10, cw = (w - gap * 5) / 6, ch = cw + 44;
     for (size_t i = 0; i < g_party.size(); i++) {
         const PartyMon &m = g_party[i];
         float cx = x + i * (cw + gap);
-        panel(dl, cx, y, cw, ch, IM_COL32(8, 19, 31, 200), m.shiny ? IM_COL32(255, 215, 122, 110) : C_LINE, 14);
+        panel(dl, cx, y, cw, ch, IM_COL32(37, 32, 57, 200), m.shiny ? IM_COL32(255, 198, 143, 110) : C_LINE, 14);
         float is = cw - 30;  // (inset: the art touched the card's border)
         if (uint64_t tex = party_icon(m))
             dl->AddImage((ImTextureID)tex, P(cx + 15, y + 12), P(cx + 15 + is, y + 12 + is));
@@ -2463,7 +2404,7 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
                 float a = -1.5707963f + k * 0.6283185f, r = (k & 1 ? 2.6f : 6.5f) * g_s;
                 pts[k] = ImVec2(c.x + cosf(a) * r, c.y + sinf(a) * r);
             }
-            dl->AddConcavePolyFilled(pts, 10, C_GOLD_HI);
+            dl->AddConcavePolyFilled(pts, 10, C_CORAL_HI);
         }
         const char *nm = m.egg ? TR("Egg", "Ovo") : m.name.c_str();
         float nw = fminf(text_size(F_BODY, 13, nm).x, cw - 8);
@@ -2473,7 +2414,7 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
         if (!m.egg) {
             char lv[24];
             snprintf(lv, sizeof lv, TR("Lv. %d", "Nv. %d"), m.level);
-            text(dl, F_LABEL, 13, cx + (cw - text_size(F_LABEL, 13, lv).x) / 2, y + cw + 12, C_TEAL, lv);
+            text(dl, F_LABEL, 13, cx + (cw - text_size(F_LABEL, 13, lv).x) / 2, y + cw + 12, C_LILAC, lv);
         }
     }
     return 26 + ch;
@@ -2542,11 +2483,13 @@ extern "C" void launcher_run(const char *root) {
     st.Colors[ImGuiCol_Header] = ImVec4(0, 0, 0, 0);
     st.Colors[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, 0.08f);
     st.Colors[ImGuiCol_HeaderActive] = ImVec4(1, 1, 1, 0.14f);
-    st.Colors[ImGuiCol_NavCursor] = ImVec4(0.95f, 0.71f, 0.27f, 1);
+    st.Colors[ImGuiCol_NavCursor] = ImVec4(1.0f, 0.54f, 0.44f, 1);
     st.Colors[ImGuiCol_Button] = ImVec4(1, 1, 1, 0.07f);
-    st.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.95f, 0.71f, 0.27f, 0.35f);
-    st.Colors[ImGuiCol_ButtonActive] = ImVec4(0.95f, 0.71f, 0.27f, 0.55f);
-    st.FrameRounding = st.WindowRounding = 10;
+    st.Colors[ImGuiCol_ButtonHovered] = ImVec4(1.0f, 0.54f, 0.44f, 0.35f);
+    st.Colors[ImGuiCol_ButtonActive] = ImVec4(1.0f, 0.54f, 0.44f, 0.55f);
+    st.FrameRounding = st.WindowRounding = 7;
+    st.Colors[ImGuiCol_PopupBg] = ImVec4(.12f, .105f, .19f, 1);
+    st.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(.045f, .035f, .10f, .79f);
 #ifdef __APPLE__
     ImGui_ImplSDL3_InitForMetal(win);
     ImGui_ImplMetal_Init(dev);
@@ -2717,23 +2660,20 @@ extern "C" void launcher_run(const char *root) {
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;
-            float s = ds.y / 720.0f;
-            g_s = s, g_o = ImVec2(0, 0), W_ = ds.x / s, H_ = 720;
+            float s = fminf(ds.y / 720.0f, ds.x / 1024.0f);
+            g_s = s, g_o = ImVec2(0, 0), W_ = ds.x / s, H_ = ds.y / s;
             io.FontGlobalScale = s * 0.5f;  // (the in-game menu's tabs and the questions: fonts built for ~2x)
             bool typing = typed_before || ui_text_busy();
             bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
-            draw_art(bg, ImVec2(0, 0), ds);
-            if (g_tab == TAB_PLAY) {  // the left side darkened under the text, the city open on the right
-                float a = W_ * 0.42f, b = W_ * 0.72f;
-                bg->AddRectFilledMultiColor(P(0, 0), P(a, H_), IM_COL32(4, 10, 19, 235), IM_COL32(4, 10, 19, 150),
-                                            IM_COL32(4, 10, 19, 150), IM_COL32(4, 10, 19, 235));
-                bg->AddRectFilledMultiColor(P(a, 0), P(b, H_), IM_COL32(4, 10, 19, 150), IM_COL32(4, 10, 19, 0),
-                                            IM_COL32(4, 10, 19, 0), IM_COL32(4, 10, 19, 150));
-            } else {
-                bg->AddRectFilled(P(0, 0), P(W_, H_), IM_COL32(4, 10, 19, 150));
-            }
+            bg->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(29, 25, 52, 255));
+            draw_art(bg, ImVec2(0, 0), ImVec2(ds.x, 720 * s));
+            ImU32 shade = IM_COL32(21, 19, 39, 255);
+            float edge = fmaxf(580, W_ - 750);
+            bg->AddRectFilled(P(0, 0), P(edge, H_), shade);
+            bg->AddRectFilledMultiColor(P(edge, 0), P(edge + 330, H_), shade, 0, 0, shade);
+            if (g_tab != TAB_PLAY) bg->AddRectFilled(P(0, 0), P(W_, H_), IM_COL32(21, 19, 39, 214));
 
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ds);
@@ -2747,14 +2687,14 @@ extern "C" void launcher_run(const char *root) {
             ImDrawList *dl = ImGui::GetWindowDrawList();
 
             // ---- top bar: logo, version, the pages, PT | EN
-            dl->AddRectFilled(P(0, 0), P(W_, 64), IM_COL32(4, 10, 19, 150));
+            dl->AddRectFilled(P(0, 0), P(W_, 64), IM_COL32(22, 19, 37, 247));
             dl->AddLine(P(0, 64), P(W_, 64), IM_COL32(255, 255, 255, 18), 1.2f * g_s);
             logo(dl, 26, 17, 30);
-            float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "POKELA-VICTOR").y / 2, C_TEXT, "POKELA-VICTOR").x;
+            float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "PokeLA-Victor").y / 2, C_TEXT, "PokeLA-Victor").x;
             text(dl, F_SMALL, 13, lx + 8, 32 - text_size(F_SMALL, 13, "v").y / 2 + 1, C_MUTED, LARECOMP_VERSION);
-            const char *tab_names[N_TABS] = {TR("Play", "Jogar"), TR("Mods", "Mods"), TR("Saves", "Saves"),
+            const char *tab_names[N_TABS] = {TR("Home", "Início"), TR("Mods", "Mods"), TR("Saves", "Saves"),
                                              TR("Settings", "Configurações"), TR("About", "Sobre")};
-            float tx = lx + 70;
+            float tx = fmaxf(lx + 108, W_ * .5f - 190);
             int prev_tab = g_tab;
             for (int i = 0; i < N_TABS; i++) {
                 float tw = text_size(F_LABEL, 15, tab_names[i]).x + 32;
@@ -2768,11 +2708,11 @@ extern "C" void launcher_run(const char *root) {
                 bool hot = item_hot();
                 ImGui::PopID();
                 if (cur) {
-                    dl->AddRectFilled(P(tx, 12), P(tx + tw, 52), IM_COL32(242, 181, 68, 40), 10 * g_s);
-                    dl->AddRectFilled(P(tx + 10, 49), P(tx + tw - 10, 52), C_GOLD, 2 * g_s);
+                    dl->AddRectFilled(P(tx, 12), P(tx + tw, 52), IM_COL32(255, 131, 111, 36), 7 * g_s);
+                    dl->AddRectFilled(P(tx + tw / 2 - 12, 50), P(tx + tw / 2 + 12, 53), C_CORAL, 2 * g_s);
                 } else if (hot) dl->AddRectFilled(P(tx, 12), P(tx + tw, 52), IM_COL32(255, 255, 255, 18), 10 * g_s);
                 float th = text_size(F_LABEL, 15, tab_names[i]).y;
-                text(dl, F_LABEL, 15, tx + 16, 32 - th / 2, cur ? C_GOLD_HI : !en ? IM_COL32(159, 179, 194, 110) : C_SOFT,
+                text(dl, F_LABEL, 15, tx + 16, 32 - th / 2, cur ? C_CORAL_HI : !en ? IM_COL32(185, 174, 204, 110) : C_SOFT,
                      tab_names[i]);
                 tx += tw + 4;
             }
@@ -2795,7 +2735,7 @@ extern "C" void launcher_run(const char *root) {
                     else if (hot) dl->AddRectFilled(P(bx, sy + 3), P(bx + bw, sy + sh - 3), IM_COL32(255, 255, 255, 30), (sh - 6) / 2 * g_s);
                     const char *l = i == 0 ? "PT" : "EN";
                     ImVec2 ts = text_size(F_LABEL, 13, l);
-                    text(dl, F_LABEL, 13, bx + (bw - ts.x) / 2, sy + (sh - ts.y) / 2, on ? IM_COL32(8, 19, 31, 255) : C_SOFT, l);
+                    text(dl, F_LABEL, 13, bx + (bw - ts.x) / 2, sy + (sh - ts.y) / 2, on ? IM_COL32(37, 32, 57, 255) : C_SOFT, l);
                 }
             }
             // L / R (Q / E) change pages (not while typing, in a question, or setting a binding)
@@ -2829,7 +2769,7 @@ extern "C" void launcher_run(const char *root) {
 
             // ================= Play
             if (g_tab == TAB_PLAY) {
-                float x = 72, w = fminf(640, W_ - 144);
+                float x = 56, w = fminf(650, W_ - 112);
                 // (the setup's clock, from the click on Set up / Compile / Recompile; and the live log's switch)
                 static double build_t0 = 0;
                 static bool show_build_log = false;
@@ -2851,27 +2791,27 @@ extern "C" void launcher_run(const char *root) {
                     panel(dl, x, cy, w, ch);
                     char pct[16];
                     snprintf(pct, sizeof pct, "%d%%", (int)(f * 100));
-                    ImVec2 ps = text(dl, F_H2, 30, x + 24, cy + 16, C_GOLD_HI, pct);
+                    ImVec2 ps = text(dl, F_H2, 30, x + 24, cy + 16, C_CORAL_HI, pct);
                     const char *now_t = step == 0 ? TR("Reading your game files", "Lendo os seus arquivos do jogo")
                                       : step == 1 ? TR("Compiling the game's code", "Compilando o código do jogo")
                                                   : TR("Drawing the button icons", "Desenhando os ícones dos botões");
                     text(dl, F_BODY, 15, x + 34 + ps.x, cy + 16 + ps.y - text_size(F_BODY, 15, now_t).y - 4, C_SOFT, now_t);
                     float by = cy + 24 + ps.y;
                     dl->AddRectFilled(P(x + 24, by), P(x + w - 24, by + 12), IM_COL32(255, 255, 255, 22), 6 * g_s);
-                    if (f > 0) dl->AddRectFilledMultiColor(P(x + 24, by), P(x + 24 + (w - 48) * f, by + 12), C_TEAL, C_GOLD,
-                                                           C_GOLD, C_TEAL);
+                    if (f > 0) dl->AddRectFilledMultiColor(P(x + 24, by), P(x + 24 + (w - 48) * f, by + 12), C_LILAC, C_CORAL,
+                                                           C_CORAL, C_LILAC);
                     const char *steps[3] = {TR("Read your game files", "Ler os seus arquivos do jogo"),
                                             TR("Compile the game's code (the longest part)", "Compilar o código do jogo (a parte mais demorada)"),
                                             TR("Draw the button icons", "Desenhar os ícones dos botões")};
                     for (int i = 0; i < 3; i++) {
                         float ly = by + 30 + i * 34;
-                        ImU32 c = i < step ? C_TEXT : i == step ? C_GOLD_HI : C_MUTED;
+                        ImU32 c = i < step ? C_TEXT : i == step ? C_CORAL_HI : C_MUTED;
                         if (i < step) icon(dl, IC_CHECK, x + 36, ly + 10, 20, C_GREEN);
                         else if (i == step) {
                             float t = (float)ImGui::GetTime() * 5;
-                            dl->AddCircle(P(x + 36, ly + 10), 8 * g_s, IM_COL32(255, 215, 122, 70), 24, 2 * g_s);
+                            dl->AddCircle(P(x + 36, ly + 10), 8 * g_s, IM_COL32(255, 198, 143, 70), 24, 2 * g_s);
                             dl->PathArcTo(P(x + 36, ly + 10), 8 * g_s, t, t + 1.8f, 12);
-                            dl->PathStroke(C_GOLD_HI, 0, 2.2f * g_s);
+                            dl->PathStroke(C_CORAL_HI, 0, 2.2f * g_s);
                         } else dl->AddCircle(P(x + 36, ly + 10), 8 * g_s, C_MUTED, 24, 1.6f * g_s);
                         text(dl, F_BODY, 15, x + 56, ly, c, steps[i]);
                     }
@@ -2921,7 +2861,7 @@ extern "C" void launcher_run(const char *root) {
                             ImGui::PopStyleColor();
                         }
                     }
-                    bar = {C_GOLD, TR("Setting up the game...", "Preparando o jogo...")};
+                    bar = {C_CORAL, TR("Setting up the game...", "Preparando o jogo...")};
                 } else if (!ready || g_changing_folder) {
                     // ---- not set up (or choosing another dump): the folder with the dump + keys, then set up
                     bool rebuild = !ready && src.empty() && check_copied_files(g_root).empty();  // (an update: new code)
@@ -2948,7 +2888,7 @@ extern "C" void launcher_run(const char *root) {
                     float ty = 196 + text(dl, F_BODY, 16, x, 196, C_SOFT, what, w).y + 22;
                     if (!rebuild) {
                         panel(dl, x, ty, w, 64, C_PANEL);
-                        icon(dl, IC_FOLDER, x + 30, ty + 32, 22, src.empty() ? C_MUTED : C_TEAL);
+                        icon(dl, IC_FOLDER, x + 30, ty + 32, 22, src.empty() ? C_MUTED : C_LILAC);
                         std::string shown = src.empty() ? TR("No folder chosen yet", "Nenhuma pasta escolhida ainda") : src;
                         dl->PushClipRect(P(x + 50, ty), P(x + w - 150, ty + 64), true);
                         text(dl, F_BODY, 15, x + 52, ty + 32 - text_size(F_BODY, 15, "A").y / 2, src.empty() ? C_MUTED : C_TEXT,
@@ -2997,15 +2937,13 @@ extern "C" void launcher_run(const char *root) {
                         text(dl, F_BODY, 14, x + 24, ty + 42, C_SOFT, hint.c_str(), w - 48);
                     }
                     bar = failed && g_fail ? Status{C_RED, fail_head(g_fail, g_pt)}
-                        : Status{C_GOLD, rebuild ? TR("The game code needs a rebuild", "O código do jogo precisa ser recompilado")
+                        : Status{C_CORAL, rebuild ? TR("The game code needs a rebuild", "O código do jogo precisa ser recompilado")
                                                  : TR("Set up the game files to play", "Prepare os arquivos do jogo para jogar")};
                 } else {
                     // ---- ready
-                    page_title(dl, x, 104, "POKÉMON LEGENDS: ARCEUS", TR("Ready to play", "Pronto para jogar"));
-                    float ty = 196 + text(dl, F_BODY, 17, x, 196, C_SOFT, TR("Your game files are set up and the game's code "
-                                                                              "is compiled for this PC.", "Os seus arquivos do "
-                                                                              "jogo estão configurados e o código já foi "
-                                                                              "compilado para este PC."), w).y + 18;
+                    text(dl, F_LABEL, 15, x, 102, C_LILAC, TR("HISUI   /   EXPEDITION", "HISUI   /   EXPEDIÇÃO"));
+                    text(dl, F_H1, 48, x, 132, C_TEXT, "Pokémon Legends: Arceus");
+                    float ty = 218;
                     if (!g_save_scanned) saves_scan();
                     float cx = x;
                     cx += chip(dl, cx, ty, IC_CHECK, std::string(TR("Version ", "Versão ")) + game_version(g_root) +
@@ -3014,7 +2952,8 @@ extern "C" void launcher_run(const char *root) {
                     char mods_t[64];
                     snprintf(mods_t, sizeof mods_t, on == 1 ? TR("1 mod on", "1 mod ativo") : TR("%d mods on", "%d mods ativos"), on);
                     cx += chip(dl, cx, ty, IC_LAYERS, mods_t) + 8;
-                    cx += chip(dl, cx, ty, IC_GAMEPAD, active_controller_label()) + 8;
+                    ty += 42;
+                    cx = x + chip(dl, x, ty, IC_GAMEPAD, active_controller_label()) + 8;
                     if (g_save_time) chip(dl, cx, ty, IC_SAVE, std::string(TR("Save from ", "Save de ")) + fmt_time(g_save_time));
                     ty += 34;
                     {   // this PC's likely trouble, before PLAY: an old graphics driver (#43), little RAM (#24)
@@ -3027,14 +2966,14 @@ extern "C" void launcher_run(const char *root) {
                                        "Este PC tem 8 GB de RAM ou menos: feche o navegador e outros programas antes de jogar.");
                         }
                         if (!warn.empty()) {
-                            dl->AddCircleFilled(P(x + 9, ty + 10), 4 * g_s, C_GOLD_HI);  // (a dot: the launcher has no info icon)
-                            ty += text(dl, F_BODY, 14, x + 26, ty, C_GOLD_HI, warn.c_str(), w - 26).y + 12;
+                            dl->AddCircleFilled(P(x + 9, ty + 10), 4 * g_s, C_CORAL_HI);  // (a dot: the launcher has no info icon)
+                            ty += text(dl, F_BODY, 14, x + 26, ty, C_CORAL_HI, warn.c_str(), w - 26).y + 12;
                         } else ty += 34;
                     }
-                    bool pressed = button("##play", TR("PLAY", "JOGAR"), x, ty, 0, 68, BTN_PRIMARY, true, IC_PLAY, F_BTN, 26);
+                    bool pressed = button("##play", TR("Play game", "Jogar"), x, ty, 190, 68, BTN_PRIMARY, true, IC_PLAY, F_BTN, 22);
                     if (g_focus_play) ImGui::SetKeyboardFocusHere(-1), g_focus_play = false;
                     float pw = ImGui::GetItemRectSize().x / g_s;
-                    if (button("##chg", TR("Change game folder", "Trocar pasta do jogo"), x + pw + 14, ty + 8, 0, 52, BTN_SECONDARY,
+                    if (button("##chg", TR("Game folder", "Pasta do jogo"), x + pw + 14, ty + 8, 0, 52, BTN_SECONDARY,
                                true, IC_FOLDER)) {
                         g_changing_folder = true;
                         pthread_mutex_lock(&g_lock);
@@ -3092,7 +3031,7 @@ extern "C" void launcher_run(const char *root) {
                 snprintf(cnt, sizeof cnt, TR("%d of %d on", "%d de %d ativos"), mods_on_count(), (int)g_mods.size());
                 float cw = text_size(F_LABEL, 13, cnt).x + 24;
                 dl->AddRectFilled(P(x + ts.x + 14, y + ts.y / 2 - 13), P(x + ts.x + 14 + cw, y + ts.y / 2 + 13),
-                                  IM_COL32(63, 208, 201, 40), 13 * g_s);
+                                  IM_COL32(189, 174, 255, 40), 13 * g_s);
                 text(dl, F_LABEL, 13, x + ts.x + 26, y + ts.y / 2 - text_size(F_LABEL, 13, cnt).y / 2, IM_COL32(127, 230, 224, 255), cnt);
                 float open_w = 200, en_w = 120, dis_w = 135, gap = 8;
                 float rx = x + w - open_w;
@@ -3126,13 +3065,13 @@ extern "C" void launcher_run(const char *root) {
                     bool pt_on = g_mods[pt_idx].on;
                     bool pt_first = (pt_idx == 0);
                     ImU32 card_bg = pt_on ? IM_COL32(10, 36, 44, 235) : IM_COL32(24, 28, 36, 220);
-                    ImU32 card_border = pt_on ? C_TEAL : IM_COL32(245, 158, 11, 140);
+                    ImU32 card_border = pt_on ? C_LILAC : IM_COL32(245, 158, 11, 140);
                     panel(dl, x, y, w, card_h, card_bg, card_border);
 
                     // Badge / Flag box
-                    dl->AddRectFilled(P(x + 14, y + 12), P(x + 58, y + 58), pt_on ? IM_COL32(63, 208, 201, 45) : IM_COL32(255, 255, 255, 14), 10 * g_s);
+                    dl->AddRectFilled(P(x + 14, y + 12), P(x + 58, y + 58), pt_on ? IM_COL32(189, 174, 255, 45) : IM_COL32(255, 255, 255, 14), 10 * g_s);
                     ImVec2 bs = text_size(F_H2, 17, "BR");
-                    text(dl, F_H2, 17, x + 36 - bs.x / 2, y + 35 - bs.y / 2, pt_on ? C_TEAL : C_MUTED, "BR");
+                    text(dl, F_H2, 17, x + 36 - bs.x / 2, y + 35 - bs.y / 2, pt_on ? C_LILAC : C_MUTED, "BR");
 
                     // Title
                     ImVec2 tit_sz = text(dl, F_LABEL, 17, x + 70, y + 12, C_TEXT, TR("Portuguese Translation (PT-BR)", "Tradução para Português (PT-BR)"));
@@ -3140,7 +3079,7 @@ extern "C" void launcher_run(const char *root) {
                     // Status Pill
                     const char *badge_t = (pt_on && pt_first) ? TR("ACTIVE · TOP PRIORITY", "ATIVA · PRIORIDADE #1")
                                         : pt_on ? TR("ACTIVE", "ATIVA") : TR("DISABLED", "DESATIVADA");
-                    ImU32 badge_c = (pt_on && pt_first) ? C_GREEN : pt_on ? C_TEAL : C_GOLD_HI;
+                    ImU32 badge_c = (pt_on && pt_first) ? C_GREEN : pt_on ? C_LILAC : C_CORAL_HI;
                     float bw = text_size(F_LABEL, 11, badge_t).x + 18;
                     dl->AddRectFilled(P(x + 70 + tit_sz.x + 12, y + 13), P(x + 70 + tit_sz.x + 12 + bw, y + 33),
                                       pt_on ? IM_COL32(34, 197, 94, 38) : IM_COL32(245, 158, 11, 38), 6 * g_s);
@@ -3176,8 +3115,8 @@ extern "C" void launcher_run(const char *root) {
                     y += card_h + 14;
                 } else {
                     float card_h = 52;
-                    panel(dl, x, y, w, card_h, IM_COL32(18, 26, 36, 200), IM_COL32(63, 208, 201, 80));
-                    icon(dl, IC_GLOBE, x + 24, y + 26, 18, C_TEAL);
+                    panel(dl, x, y, w, card_h, IM_COL32(18, 26, 36, 200), IM_COL32(189, 174, 255, 80));
+                    icon(dl, IC_GLOBE, x + 24, y + 26, 18, C_LILAC);
                     text(dl, F_BODY, 13, x + 44, y + 17, C_SOFT,
                          TR("PT-BR Translation: Place the 'Tradução PT-BR' folder into mods/ or drop its .zip here to activate in 1 click.",
                             "Tradução PT-BR: Coloque a pasta 'Tradução PT-BR' em mods/ ou arraste o arquivo .zip aqui para ativar com 1 clique."));
@@ -3202,11 +3141,11 @@ extern "C" void launcher_run(const char *root) {
                     ImVec2 save_o = g_o;
                     g_o = ImVec2(o.x - 0, o.y);  // (row-local coordinates for the helpers)
                     bool is_pt = is_ptbr_mod_name(m.name);
-                    ImU32 row_bg = is_pt && m.on ? IM_COL32(12, 38, 46, 220) : m.on ? C_PANEL : IM_COL32(8, 19, 31, 170);
-                    ImU32 row_border = is_pt && m.on ? C_TEAL : C_LINE;
+                    ImU32 row_bg = is_pt && m.on ? IM_COL32(12, 38, 46, 220) : m.on ? C_PANEL : IM_COL32(37, 32, 57, 170);
+                    ImU32 row_border = is_pt && m.on ? C_LILAC : C_LINE;
                     cl->AddRectFilled(P(0, 0), P(rw, rh), row_bg, 14 * g_s);
                     cl->AddRect(P(0, 0), P(rw, rh), row_border, 14 * g_s, 0, (is_pt && m.on ? 1.6f : 1.2f) * g_s);
-                    cl->AddRectFilled(P(12, 10), P(56, 54), m.on ? IM_COL32(63, 208, 201, 36) : IM_COL32(255, 255, 255, 16), 10 * g_s);
+                    cl->AddRectFilled(P(12, 10), P(56, 54), m.on ? IM_COL32(189, 174, 255, 36) : IM_COL32(255, 255, 255, 16), 10 * g_s);
                     std::string ini = is_pt ? "BR" : m.name.substr(0, 2);
                     for (auto &c : ini) c = (char)toupper((unsigned char)c);
                     ImVec2 is = text_size(F_H2, 16, ini.c_str());
@@ -3267,15 +3206,15 @@ extern "C" void launcher_run(const char *root) {
                 {  // the dashed border
                     float seg = 14 * g_s, gap = 8 * g_s;
                     for (float px = a.x; px < b.x; px += seg + gap) {
-                        dl->AddLine(ImVec2(px, a.y), ImVec2(fminf(px + seg, b.x), a.y), IM_COL32(242, 181, 68, 130), 2 * g_s);
-                        dl->AddLine(ImVec2(px, b.y), ImVec2(fminf(px + seg, b.x), b.y), IM_COL32(242, 181, 68, 130), 2 * g_s);
+                        dl->AddLine(ImVec2(px, a.y), ImVec2(fminf(px + seg, b.x), a.y), IM_COL32(255, 137, 111, 130), 2 * g_s);
+                        dl->AddLine(ImVec2(px, b.y), ImVec2(fminf(px + seg, b.x), b.y), IM_COL32(255, 137, 111, 130), 2 * g_s);
                     }
                     for (float py = a.y; py < b.y; py += seg + gap) {
-                        dl->AddLine(ImVec2(a.x, py), ImVec2(a.x, fminf(py + seg, b.y)), IM_COL32(242, 181, 68, 130), 2 * g_s);
-                        dl->AddLine(ImVec2(b.x, py), ImVec2(b.x, fminf(py + seg, b.y)), IM_COL32(242, 181, 68, 130), 2 * g_s);
+                        dl->AddLine(ImVec2(a.x, py), ImVec2(a.x, fminf(py + seg, b.y)), IM_COL32(255, 137, 111, 130), 2 * g_s);
+                        dl->AddLine(ImVec2(b.x, py), ImVec2(b.x, fminf(py + seg, b.y)), IM_COL32(255, 137, 111, 130), 2 * g_s);
                     }
                 }
-                icon(dl, IC_UP_ARROW, x + 46, zy + 56, 30, C_GOLD);
+                icon(dl, IC_UP_ARROW, x + 46, zy + 56, 30, C_CORAL);
                 text(dl, F_LABEL, 18, x + 78, zy + 26, C_TEXT, mbusy ? TR("Installing...", "Instalando...") : TR("Install a mod", "Instalar um mod"));
                 text(dl, F_BODY, 14, x + 78, zy + 56, C_SOFT, TR("Drop a .zip, .rar, .7z or a folder here, or click to choose a file",
                                                                  "Arraste um .zip, .rar, .7z ou uma pasta para cá, ou clique para escolher"),
@@ -3287,9 +3226,9 @@ extern "C" void launcher_run(const char *root) {
                 std::string mm = g_mod_msg;
                 bool mf = g_mod_failed;
                 pthread_mutex_unlock(&g_mod_lock);
-                bar = mbusy ? Status{C_GOLD, TR("Installing a mod...", "Instalando um mod...")}
+                bar = mbusy ? Status{C_CORAL, TR("Installing a mod...", "Instalando um mod...")}
                     : !mm.empty() ? Status{mf ? C_RED : C_GREEN, mm}
-                    : Status{C_TEAL, TR("Changes apply from the next game start", "As mudanças valem a partir do próximo início do jogo")};
+                    : Status{C_LILAC, TR("Changes apply from the next game start", "As mudanças valem a partir do próximo início do jogo")};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
@@ -3304,8 +3243,8 @@ extern "C" void launcher_run(const char *root) {
                 panel(dl, x, y, cw, h);
                 float ly = y + 22;
                 ly += text(dl, F_H1, 32, x + 26, ly, C_TEXT, TR("Saves", "Saves")).y + 10;
-                panel(dl, x + 26, ly, cw - 52, 96, IM_COL32(63, 208, 201, 26), IM_COL32(63, 208, 201, 90), 14);
-                text(dl, F_SMALL, 12, x + 44, ly + 14, C_TEAL, TR("CURRENT SAVE", "SAVE ATUAL"));
+                panel(dl, x + 26, ly, cw - 52, 96, IM_COL32(189, 174, 255, 26), IM_COL32(189, 174, 255, 90), 14);
+                text(dl, F_SMALL, 12, x + 44, ly + 14, C_LILAC, TR("CURRENT SAVE", "SAVE ATUAL"));
                 std::string cur = g_save_time ? std::string(TR("Saved ", "Salvo em ")) + fmt_time(g_save_time)
                                               : TR("No save yet", "Nenhum save ainda");
                 text(dl, F_H2, 20, x + 44, ly + 32, C_TEXT, cur.c_str());
@@ -3391,7 +3330,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::Dummy(ImVec2(1, 0));
                 }
                 ImGui::EndChild();
-                bar = {C_TEAL, TR("Saves live in the save folder next to PokeLA-Victor", "Os saves ficam na pasta save, ao lado do PokeLA-Victor")};
+                bar = {C_LILAC, TR("Saves live in the save folder next to PokeLA-Victor", "Os saves ficam na pasta save, ao lado do PokeLA-Victor")};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
@@ -3399,7 +3338,7 @@ extern "C" void launcher_run(const char *root) {
             if (g_tab == TAB_SETTINGS) {
                 float sc = ds.y / 1080.0f;
                 ImGui::SetCursorScreenPos(P(40, 80));
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.03f, 0.07f, 0.12f, 0.94f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.085f, 0.074f, 0.145f, 0.94f));
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 18 * g_s);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * sc, 22 * sc));
                 ImGui::BeginChild("##settings", S(W_ - 80, H_ - 80 - 64), ImGuiChildFlags_AlwaysUseWindowPadding,
@@ -3410,7 +3349,7 @@ extern "C" void launcher_run(const char *root) {
                 menu_tabs_draw(sc, g_font_small, g_font_menu, false, prelaunch_tab);
                 ImGui::PopFont();
                 ImGui::EndChild();
-                bar = {C_TEAL, TR("Settings are saved as you change them · in game: F1", "As configurações são salvas na hora · no jogo: F1")};
+                bar = {C_LILAC, TR("Settings are saved as you change them · in game: F1", "As configurações são salvas na hora · no jogo: F1")};
                 if (back_key && !controls_ui_took_back() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                     bind_capture_cancel();
                     settings_save();
@@ -3422,26 +3361,26 @@ extern "C" void launcher_run(const char *root) {
             if (g_tab == TAB_ABOUT) {
                 float x = 72, w = fminf(760, W_ - 144), y = 100;
                 y += text(dl, F_H1, 40, x, y, C_TEXT, "PokeLA-Victor").y + 4;
-                y += text(dl, F_LABEL, 16, x, y, C_GOLD_HI,
+                y += text(dl, F_LABEL, 16, x, y, C_CORAL_HI,
                           (std::string(TR("Version ", "Versão ")) + tag_label(LARECOMP_VERSION, false)).c_str()).y + 18;
                 const char *about = TR("A PC port of Pokémon Legends: Arceus made by static recompilation: the game's code is "
                                        "turned into native code for your PC, and the Switch's system and graphics are "
-                                       "rebuilt around it. Picked from PokeLA-Recomp (0.27.2), built on LAS Recomp by "
+                                       "rebuilt around it. Adapted from fabioschmidt01’s port (0.27.2), built on LAS Recomp by "
                                        "Peiikai and its contributors, with Ryujinx as a reference.\n\nNo part of the game "
                                        "is included: you bring your own dump and keys. Pokémon and Nintendo Switch are "
                                        "trademarks of their owners; this project isn't affiliated with them.",
                                        "Um port para PC de Pokémon Legends: Arceus feito por recompilação estática: o código "
                                        "do jogo vira código nativo para o seu PC, e o sistema e os gráficos do Switch são "
-                                       "refeitos em volta dele. Baseado no PokeLA-Recomp (0.27.2), feito sobre o LAS Recomp "
+                                       "refeitos em volta dele. Baseado no port de fabioschmidt01 (0.27.2), feito sobre o LAS Recomp "
                                        "do Peiikai e colaboradores, com o Ryujinx como referência.\n\nNenhuma parte do jogo "
                                        "vem junto: você usa o seu próprio dump e as suas chaves. Pokémon e Nintendo Switch "
                                        "são marcas dos seus donos; este projeto não tem ligação com eles.");
                 y += text(dl, F_BODY, 16, x, y, C_SOFT, about, w).y + 26;
                 if (button("##gh", TR("Project page (GitHub)", "Página do projeto (GitHub)"), x, y, 0, 48, BTN_SECONDARY))
-                    SDL_OpenURL("https://github.com/fabioschmidt01/PokeL-ARecomp");
+                    SDL_OpenURL(VICTOR_URL);
                 float bx2 = x + ImGui::GetItemRectSize().x / g_s + 12;
                 if (button("##issues", TR("Report a problem", "Relatar um problema"), bx2, y, 0, 48, BTN_SECONDARY))
-                    SDL_OpenURL("https://github.com/fabioschmidt01/PokeL-ARecomp/issues");
+                    SDL_OpenURL(VICTOR_URL "/issues");
                 bx2 += ImGui::GetItemRectSize().x / g_s + 12;
                 if (button("##logs", TR("Open the logs folder", "Abrir a pasta de logs"), bx2, y, 0, 48, BTN_SECONDARY, true, IC_FOLDER))
                     reveal_folder("logs");
@@ -3451,14 +3390,14 @@ extern "C" void launcher_run(const char *root) {
                 text(dl, F_BODY, 14, x + ImGui::GetItemRectSize().x / g_s + 14, y + 15, C_MUTED,
                      TR("Copies the logs and settings to a folder you pick, to attach to a bug report.",
                         "Copia os logs e as configurações para uma pasta que você escolher, para anexar num relatório de bug."));
-                bar = g_logs_saved.empty() ? Status{C_TEAL, TR("Thank you for playing!", "Obrigado por jogar!")}
+                bar = g_logs_saved.empty() ? Status{C_LILAC, TR("Thank you for playing!", "Obrigado por jogar!")}
                                            : Status{C_GREEN, g_logs_saved.c_str()};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
             }
 
             // ---- bottom bar: status, and a newer release when the update check found one
             dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(P(0, H_ - 48), P(W_, H_), IM_COL32(4, 10, 19, 185));
+            dl->AddRectFilled(P(0, H_ - 48), P(W_, H_), IM_COL32(20, 17, 34, 185));
             dl->AddLine(P(0, H_ - 48), P(W_, H_ - 48), IM_COL32(255, 255, 255, 18), 1.2f * g_s);
             dl->AddCircleFilled(P(32, H_ - 24), 4.5f * g_s, bar.dot);
             text(dl, F_BODY, 14, 46, H_ - 24 - text_size(F_BODY, 14, "A").y / 2, C_SOFT, bar.text.c_str());
@@ -3468,6 +3407,8 @@ extern "C" void launcher_run(const char *root) {
                 long long upd_size = g_update_size;
                 pthread_mutex_unlock(&g_update_lock);
                 int ust = g_upd_state.load();
+                release_notice(upd, s, ust == UPD_IDLE && !busy && !play && !typing && cap_dev < 0 &&
+                               !getenv("LARECOMP_UPDATE_AUTO"));
 #ifdef _WIN32
                 if (ust == UPD_DONE) {  // the new program, same command line; this one ends
                     fprintf(stderr, "[update] starting the new version\n");
@@ -3505,11 +3446,11 @@ extern "C" void launcher_run(const char *root) {
                     if (ust != UPD_FAILED) {
                         float bw = 180, bx0 = mx - 16 - bw, by0 = H_ - 24 - 3;
                         dl->AddRectFilled(P(bx0, by0), P(bx0 + bw, by0 + 6), IM_COL32(255, 255, 255, 30), 3 * g_s);
-                        if (frac >= 0) dl->AddRectFilled(P(bx0, by0), P(bx0 + bw * frac, by0 + 6), C_TEAL, 3 * g_s);
+                        if (frac >= 0) dl->AddRectFilled(P(bx0, by0), P(bx0 + bw * frac, by0 + 6), C_LILAC, 3 * g_s);
                         else {
                             float t = (float)fmod(SDL_GetTicks() / 1000.0, 1.4) / 1.4f, seg = bw * 0.3f, a = bx0 + (bw + seg) * t - seg;
                             float lo = a < bx0 ? bx0 : a, hi = a + seg > bx0 + bw ? bx0 + bw : a + seg;
-                            if (hi > lo) dl->AddRectFilled(P(lo, by0), P(hi, by0 + 6), C_TEAL, 3 * g_s);
+                            if (hi > lo) dl->AddRectFilled(P(lo, by0), P(hi, by0 + 6), C_LILAC, 3 * g_s);
                         }
                     }
                     if (ust == UPD_FAILED) {
@@ -3517,7 +3458,7 @@ extern "C" void launcher_run(const char *root) {
                         if (ui_invisible_button("##updfail", S(ms.x, ms.y), ImGuiButtonFlags_EnableNav)) SDL_OpenURL((RELEASE_PAGE + upd).c_str());
                         if (item_hot()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     }
-                    text(dl, F_LABEL, 14, mx, my, ust == UPD_FAILED ? C_GOLD : C_SOFT, msg.c_str());
+                    text(dl, F_LABEL, 14, mx, my, ust == UPD_FAILED ? C_CORAL : C_SOFT, msg.c_str());
                     upd.clear();  // (no link meanwhile)
                 }
                 pthread_mutex_lock(&g_update_lock);
@@ -3527,8 +3468,8 @@ extern "C" void launcher_run(const char *root) {
                     std::string m = std::string(TR("Updated to version ", "Atualizado para a versão ")) + tag_label(updated, false);
                     ImVec2 ms = text_size(F_LABEL, 14, m.c_str());
                     float mx = W_ - 28 - ms.x, my = H_ - 24 - ms.y / 2;
-                    dl->AddCircleFilled(P(mx - 12, H_ - 24), 4.5f * g_s, C_TEAL);
-                    text(dl, F_LABEL, 14, mx, my, C_TEAL, m.c_str());
+                    dl->AddCircleFilled(P(mx - 12, H_ - 24), 4.5f * g_s, C_LILAC);
+                    text(dl, F_LABEL, 14, mx, my, C_LILAC, m.c_str());
                 }
                 if (!upd.empty()) {
                     std::string link = std::string(TR("New version ", "Nova versão ")) + tag_label(upd, false) +
@@ -3538,9 +3479,9 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::SetCursorScreenPos(P(lx2, ly2));
                     bool click = ui_invisible_button("##update", S(ls.x, ls.y), ImGuiButtonFlags_EnableNav);
                     bool hover = item_hot();
-                    text(dl, F_LABEL, 14, lx2, ly2, hover ? C_GOLD_HI : C_GOLD, link.c_str());
+                    text(dl, F_LABEL, 14, lx2, ly2, hover ? C_CORAL_HI : C_CORAL, link.c_str());
                     if (hover) {
-                        dl->AddLine(P(lx2, ly2 + ls.y), P(lx2 + ls.x, ly2 + ls.y), C_GOLD_HI, 1.2f * g_s);
+                        dl->AddLine(P(lx2, ly2 + ls.y), P(lx2 + ls.x, ly2 + ls.y), C_CORAL_HI, 1.2f * g_s);
                         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     }
                     if (click) SDL_OpenURL((RELEASE_PAGE + upd).c_str());
@@ -3552,7 +3493,7 @@ extern "C" void launcher_run(const char *root) {
                         ImGui::SetCursorScreenPos(P(bx, by));
                         bool go = ui_invisible_button("##updnow", S(bs.x + 20, bs.y + 10), ImGuiButtonFlags_EnableNav);
                         bool hot = item_hot();
-                        dl->AddRectFilled(P(bx, by), P(bx + bs.x + 20, by + bs.y + 10), hot ? C_GOLD_HI : C_GOLD, 6 * g_s);
+                        dl->AddRectFilled(P(bx, by), P(bx + bs.x + 20, by + bs.y + 10), hot ? C_CORAL_HI : C_CORAL, 6 * g_s);
                         text(dl, F_LABEL, 14, bx + 10, by + 5, IM_COL32(8, 14, 24, 255), bl);
                         if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         // asked first: what happens, and that the player's things stay (LARECOMP_LAUNCHER_SHOT=<f>:askupdate)

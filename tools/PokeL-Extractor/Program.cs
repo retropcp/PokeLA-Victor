@@ -113,7 +113,7 @@ public static class Program
         Console.WriteLine();
         if (ok)
         {
-            Console.WriteLine("[4/4] Concluído com sucesso! Pasta de destino pronta para o PokeL-ARecomp.");
+            Console.WriteLine("[4/4] Concluído com sucesso! Pasta de destino pronta para o PokeLA-Victor.");
         }
         else
         {

@@ -1,6 +1,6 @@
 """Independent Windows logs, latest-run alias, bounded backups and inherited relaunches."""
 # NOTE: written for the naming before v0.27.2 (lasrecomp-backup-<stamp>-<pid>.log); the logs are now
-# PokeL-ARecomp.log / PokeL-ARecomp-<date>.log (runtime/platform/windows.c) - the per-pid lookups below need rework.
+# PokeLA-Victor.log / PokeLA-Victor-<date>.log (runtime/platform/windows.c) - the per-pid lookups below need rework.
 import os
 from pathlib import Path
 import shlex

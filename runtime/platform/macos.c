@@ -31,7 +31,7 @@ void rt_crash_explain(char *out, size_t n, const char *log_path);  // runtime/cr
 
 static mach_timebase_info_data_t tb;
 
-// Started as the app (Finder, Dock: no terminal): stdout / stderr go to PokeL-ARecomp.log in the data folder, with five
+// Started as the app (Finder, Dock: no terminal): stdout / stderr go to PokeLA-Victor.log in the data folder, with five
 // backups (posix_log.h; as on Linux / Windows), and a fatal error is explained in an alert instead of the app
 // vanishing. Runs from a terminal or a test script (not the .app's executable) keep their own output.
 static char g_log_path[1024];
@@ -209,14 +209,14 @@ void plat_fatal_notice(void) {
     if (!g_log_path[0]) return;
     fflush(stderr);
     CFStringRef msg = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
-    CFUserNotificationDisplayAlert(0, kCFUserNotificationStopAlertLevel, NULL, NULL, NULL, CFSTR("PokeL-ARecomp"), msg,
+    CFUserNotificationDisplayAlert(0, kCFUserNotificationStopAlertLevel, NULL, NULL, NULL, CFSTR("PokeLA-Victor"), msg,
                                    CFSTR("OK"), NULL, NULL, NULL);
     if (msg) CFRelease(msg);
 }
 
 static void *notice_thread(void *text) {
     CFStringRef msg = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
-    CFUserNotificationDisplayAlert(0, kCFUserNotificationCautionAlertLevel, NULL, NULL, NULL, CFSTR("PokeL-ARecomp"), msg,
+    CFUserNotificationDisplayAlert(0, kCFUserNotificationCautionAlertLevel, NULL, NULL, NULL, CFSTR("PokeLA-Victor"), msg,
                                    CFSTR("OK"), NULL, NULL, NULL);
     if (msg) CFRelease(msg);
     free(text);

@@ -1,3 +1,4 @@
+#include "project.h"
 // "Report on GitHub" (the crash dialog's button, platform/windows.c and linux.c plat_fatal_notice): everything a bug
 // report needs, gathered in one click - the player's settings (larecomp.ini), this session's log and the game's last
 // two play logs, and a system.txt with the PC (version, OS, CPU, RAM, GPU and driver, the video profile: the log's
@@ -13,7 +14,7 @@
 
 #include <SDL3/SDL.h>
 
-#define REPORT_REPO "https://github.com/fabioschmidt01/PokeL-ARecomp"
+#define REPORT_REPO VICTOR_URL
 
 static bool copy_file(const char *from, const char *to) {
     FILE *in = fopen(from, "rb");

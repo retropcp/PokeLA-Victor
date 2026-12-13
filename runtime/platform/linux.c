@@ -201,7 +201,7 @@ void plat_thread_background(bool bg) {
 }
 
 // ---- process
-// stdout / stderr go to PokeL-ARecomp.log in the data folder (runtime/paths.h; rt_paths_init runs later, so the same rule
+// stdout / stderr go to PokeLA-Victor.log in the data folder (runtime/paths.h; rt_paths_init runs later, so the same rule
 // is applied here), with five backups (posix_log.h) - also when started from a terminal: that kept the log on the
 // terminal only, and a player asked to run a test from one had no log file to send (issue #37). The terminal gets one
 // line saying where the log is. LARECOMP_LOG_TERMINAL=1: the log on the terminal instead, as before.
@@ -220,7 +220,7 @@ static void log_to_file_without_terminal(void) {
     session_log_open(dir, g_log_path, sizeof g_log_path);
     if (term >= 0) {
         char msg[1200];
-        int n = g_log_path[0] ? snprintf(msg, sizeof msg, "PokeL-ARecomp: the log is written to %s\n"
+        int n = g_log_path[0] ? snprintf(msg, sizeof msg, "PokeLA-Victor: the log is written to %s\n"
                                          "(LARECOMP_LOG_TERMINAL=1 shows it here instead)\n", g_log_path) : 0;
         if (n > 0) (void)!write(term, msg, (size_t)n);
         close(term);
@@ -234,7 +234,7 @@ static void log_to_file_without_terminal(void) {
 static void require_cpu(void) {
     __builtin_cpu_init();
     if (__builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt")) return;
-    fprintf(stderr, "FATAL: PokeL-ARecomp needs a CPU with SSE4.2 (Intel Core i3/i5/i7 / 2008 or newer, AMD Bulldozer / "
+    fprintf(stderr, "FATAL: PokeLA-Victor needs a CPU with SSE4.2 (Intel Core i3/i5/i7 / 2008 or newer, AMD Bulldozer / "
                     "2011 or newer).\n");
     exit(1);
 }
@@ -379,7 +379,7 @@ void plat_fatal_notice(void) {
 }
 
 static void *notice_thread(void *text) {
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "PokeL-ARecomp", text, NULL);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "PokeLA-Victor", text, NULL);
     free(text);
     return NULL;
 }

@@ -7,8 +7,8 @@
 1 24 "windows.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,27,2,0
-PRODUCTVERSION 0,27,2,0
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -19,13 +19,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "PokeL-ARecomp - Pokémon Legends: Arceus PC Port"
-            VALUE "FileVersion", "0.27.2.0"
-            VALUE "InternalName", "PokeL-ARecomp"
+            VALUE "FileDescription", "PokeLA-Victor - Pokémon Legends: Arceus PC Port"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "PokeLA-Victor"
             VALUE "LegalCopyright", "Open source native recompiler for Pokémon Legends: Arceus"
-            VALUE "OriginalFilename", "PokeL-ARecomp.exe"
-            VALUE "ProductName", "PokeL-ARecomp"
-            VALUE "ProductVersion", "0.27.2.0"
+            VALUE "OriginalFilename", "PokeLA-Victor.exe"
+            VALUE "ProductName", "PokeLA-Victor"
+            VALUE "ProductVersion", "1.0.0.0"
         END
     END
     BLOCK "VarFileInfo"

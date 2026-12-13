@@ -1,4 +1,5 @@
-// Discord Rich Presence ("Playing PokeL-ARecomp" on the player's Discord profile): Discord's local RPC, spoken
+#include "project.h"
+// Discord Rich Presence ("Playing PokeLA-Victor" on the player's Discord profile): Discord's local RPC, spoken
 // directly - no SDK. The client listens on a named pipe (Windows: \\.\pipe\discord-ipc-0..9) or a Unix socket
 // ($XDG_RUNTIME_DIR / $TMPDIR / /tmp, also the Flatpak and Snap folders: discord-ipc-0..9). Each message is a frame:
 // opcode (u32 LE), length (u32 LE), JSON. Handshake (op 0) with the application's id, then SET_ACTIVITY commands
@@ -32,7 +33,7 @@
 // and its Rich Presence art holds the "logo" image named below. Empty: presence off (logged once).
 #define DISCORD_APP_ID "1576262169253908781"
 #define DISCORD_IMAGE "logo"
-#define PROJECT_URL "https://github.com/fabioschmidt01/PokeL-ARecomp"
+#define PROJECT_URL VICTOR_URL
 
 enum { RETRY_S = 15, UPDATE_S = 15, OP_HANDSHAKE = 0, OP_FRAME = 1, OP_CLOSE = 2 };
 
@@ -149,8 +150,8 @@ static bool activity_send(conn_t c, long long started) {
              "\"details\":\"Pok\\u00e9mon Legends: Arceus\","
              "\"state\":\"%s\","
              "\"timestamps\":{\"start\":%lld},"
-             "\"assets\":{\"large_image\":\"" DISCORD_IMAGE "\",\"large_text\":\"PokeL-ARecomp %s\"},"
-             "\"buttons\":[{\"label\":\"Get PokeL-ARecomp\",\"url\":\"" PROJECT_URL "\"}]}}}",
+             "\"assets\":{\"large_image\":\"" DISCORD_IMAGE "\",\"large_text\":\"PokeLA-Victor %s\"},"
+             "\"buttons\":[{\"label\":\"Get PokeLA-Victor\",\"url\":\"" PROJECT_URL "\"}]}}}",
              ++nonce, self_pid(), g_settings.fps60 ? "Playing at 60 fps" : "Playing at 30 fps", started, rt_version());
     return frame_send(c, OP_FRAME, json) && frame_drop(c);
 }

@@ -1,20 +1,29 @@
 <div align="center">
 
-<img src="docs/icon/icon_1024.png" alt="Ícone PokeL-ARecomp" width="140">
+<img src="docs/icon/icon_1024.png" alt="Ícone PokeLA-Victor" width="140">
 
-# PokeL-ARecomp (PLA Recomp)
+# PokeLA-Victor
 
 **Port nativo para PC de *Pokémon Legends: Arceus*, construído por recompilação estática.**
 
 [English](README.md) · **Português (Brasil)**
 
-[Relatar um problema](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) ·
-[![Última versão](https://img.shields.io/github/v/release/fabioschmidt01/PokeL-ARecomp?label=latest)](https://github.com/fabioschmidt01/PokeL-ARecomp/releases/latest) ·
-[Download](https://github.com/fabioschmidt01/PokeL-ARecomp/releases/latest)
+[Relatar um problema](https://github.com/zenderman2/PokeLA-Victor/issues) ·
+[![Última versão](https://img.shields.io/github/v/release/zenderman2/PokeLA-Victor?label=latest)](https://github.com/zenderman2/PokeLA-Victor/releases/latest) ·
+[Download](https://github.com/zenderman2/PokeLA-Victor/releases/latest)
 
 <a href="https://recomplauncher.com/game/pokel-arecomp"><img src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" alt="Get it on RecompLauncher" height="56"></a>
 
 </div>
+
+## Novidades desta versão
+
+- Novo visual no início e nas configurações. Um aviso aparece uma vez por nova versão.
+- Melhorias na chuva e na neve, no carregamento em HD e no uso da memória da placa de vídeo em Jubilife.
+- As versões para Windows e Linux são publicadas juntas. O desempenho varia conforme o computador e a cena.
+
+Esta versão é um fork do [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) mantido por zenderman2.
+
 
 ---
 
@@ -33,22 +42,22 @@
 > 🇧🇷 **Aviso da Comunidade:**  
 > Este é um projeto de código aberto em estágio ativo de desenvolvimento. Durante os testes internos (feitos por mim e amigos da comunidade), observamos que **bugs visuais, quedas temporárias de performance em transições (telas de carregamento, início de batalhas e fades) e eventuais travamentos/crashes são esperados**.
 > 
-> Pedimos a sua paciência e compreensão! Se você encontrar qualquer problema ou crash, **nos ajude reportando na aba [Issues](https://github.com/fabioschmidt01/PokeL-ARecomp/issues)** anexando o `larecomp.ini` e os logs da pasta `logs` (se o jogo travar, o botão **Reportar no GitHub** da janela de crash junta tudo e abre a issue preenchida). Com o seu feedback, conseguiremos lapidar e melhorar o port cada vez mais rápido!
+> Pedimos a sua paciência e compreensão! Se você encontrar qualquer problema ou crash, **nos ajude reportando na aba [Issues](https://github.com/zenderman2/PokeLA-Victor/issues)** anexando o `larecomp.ini` e os logs da pasta `logs` (se o jogo travar, o botão **Reportar no GitHub** da janela de crash junta tudo e abre a issue preenchida). Com o seu feedback, conseguiremos lapidar e melhorar o port cada vez mais rápido!
 >
 > ---
 >
 > 🇺🇸 **Community Notice:**  
 > This is an open-source project under active development. Throughout testing (conducted by myself, friends, and community testers), we have observed that **visual glitches, temporary performance drops during transitions (loading screens, battle entries, fades), and occasional crashes are expected**.
 >
-> We kindly ask for your patience and understanding! If you encounter any bugs or crashes, **please help us by opening a report in the [Issues](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) tab**, attaching your `larecomp.ini` and the logs from the `logs` folder (after a crash, the crash window's **Report on GitHub** button gathers everything and opens the issue already filled in). Your feedback is essential to helping us improve the port as quickly as possible!
+> We kindly ask for your patience and understanding! If you encounter any bugs or crashes, **please help us by opening a report in the [Issues](https://github.com/zenderman2/PokeLA-Victor/issues) tab**, attaching your `larecomp.ini` and the logs from the `logs` folder (after a crash, the crash window's **Report on GitHub** button gathers everything and opens the issue already filled in). Your feedback is essential to helping us improve the port as quickly as possible!
 
-O **PokeL-ARecomp** (PLA Recomp) transforma o código do Nintendo Switch de *Pokémon Legends: Arceus* em um programa nativo de 64-bit para Windows e Linux.
+O **PokeLA-Victor** (PLA Recomp) transforma o código do Nintendo Switch de *Pokémon Legends: Arceus* em um programa nativo de 64-bit para Windows e Linux.
 O código de máquina ARM64 do jogo é traduzido antecipadamente (AOT) para C e compilado nativamente para arquitetura x86-64. O kernel do Switch, sistema de arquivos, áudio e gráficos NVN/Maxwell são reimplementados diretamente sobre Vulkan.
 
 **Nenhum emulador roda enquanto você joga.** O jogo executa com máxima fluidez e eficiência direto na sua CPU e GPU.
 
 > [!IMPORTANT]
-> **Você precisa da sua própria cópia do jogo.** O PokeL-ARecomp não inclui nenhum código proprietário, ROMs, modelos, texturas ou chaves criptográficas da Nintendo. Você deve fornecer sua cópia legalmente adquirida (`.nsp` / `.xci` + atualização 1.1.1) e as chaves `prod.keys` extraídas do seu próprio console.
+> **Você precisa da sua própria cópia do jogo.** O PokeLA-Victor não inclui nenhum código proprietário, ROMs, modelos, texturas ou chaves criptográficas da Nintendo. Você deve fornecer sua cópia legalmente adquirida (`.nsp` / `.xci` + atualização 1.1.1) e as chaves `prod.keys` extraídas do seu próprio console.
 
 ---
 
@@ -85,10 +94,10 @@ O código de máquina ARM64 do jogo é traduzido antecipadamente (AOT) para C e 
 ### Estabilidade
 - **Listas de comandos protegidas contra sobrescrita**: o jogo reaproveita a memória de comandos muito antes de o port terminar de traduzi-la. Agora as listas ficam na memória do próprio port até serem traduzidas. Isso corrigiu os crashes na Floaro Main Street, em Jubilife ([#7](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/7), [#12](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/12)).
 - **Serviço de rede offline**: funções que tentam ficar online (por exemplo *Conectar à internet* no menu) recebem a resposta de que o Switch está sem internet, em vez de derrubar o jogo.
-- **Log de diagnóstico**: o `logs/PokeL-ARecomp.log` mostra a velocidade do jogo em relação ao tempo real (`[speed]`, a cada 10 s) e cada configuração alterada no jogo (`[settings] changed`), o que ajuda nos relatórios de bug.
+- **Log de diagnóstico**: o `logs/PokeLA-Victor.log` mostra a velocidade do jogo em relação ao tempo real (`[speed]`, a cada 10 s) e cada configuração alterada no jogo (`[settings] changed`), o que ajuda nos relatórios de bug.
 
 ### Cheats — 🧪 Experimental
-- Arquivos de cheats do Atmosphere da versão 1.1.1 (`AEE8F150DDA1B5A8.txt`, ou a pasta `atmosphere` inteira) vão na pasta `cheats` ao lado do `PokeL-ARecomp.exe`. **F1 > Cheats** lista cada um com um botão de liga/desliga.
+- Arquivos de cheats do Atmosphere da versão 1.1.1 (`AEE8F150DDA1B5A8.txt`, ou a pasta `atmosphere` inteira) vão na pasta `cheats` ao lado do `PokeLA-Victor.exe`. **F1 > Cheats** lista cada um com um botão de liga/desliga.
 - **Cheats que mudam valores** (dinheiro, itens...) funcionam na hora. **Cheats de código** (taxa de captura...) mudam o código do jogo: depois de ligar ou desligar, reinicie e a tela inicial recompila o jogo com ele (como a primeira compilação).
 - Um cheat pode estragar o save ou travar o jogo: mantenha um backup (`save/backups/`) e desligue os cheats antes de reportar um bug.
 
@@ -126,17 +135,17 @@ O código de máquina ARM64 do jogo é traduzido antecipadamente (AOT) para C e 
 | **Armazenamento** | ~12 GB de espaço livre | SSD / NVMe |
 
 > [!NOTE]
-> **ARM64 (Android via GameHub, Windows on ARM):** não é suportado por este projeto. Existe um **fork não oficial da comunidade** para isso, o [PokeL-ARecomp-ARM64](https://github.com/olivergrosche/PokeL-ARecomp-ARM64), de [olivergrosche](https://github.com/olivergrosche). Ele é mantido separadamente: reporte problemas de ARM / Android [nas issues dele](https://github.com/olivergrosche/PokeL-ARecomp-ARM64/issues), não aqui.
+> **ARM64 (Android via GameHub, Windows on ARM):** não é suportado por este projeto. Existe um **fork não oficial da comunidade** para isso, o [PokeLA-Victor-ARM64](https://github.com/olivergrosche/PokeLA-Victor-ARM64), de [olivergrosche](https://github.com/olivergrosche). Ele é mantido separadamente: reporte problemas de ARM / Android [nas issues dele](https://github.com/olivergrosche/PokeLA-Victor-ARM64/issues), não aqui.
 
 ---
 
 ## Como Jogar (Início Rápido)
 
-1. Baixe o pacote mais recente na página de [Releases](https://github.com/fabioschmidt01/PokeL-ARecomp/releases/latest) (`PokeL-ARecomp-windows-x64.zip` para Windows, ou `.AppImage` para Linux).
-2. Extraia o conteúdo para uma pasta com permissão de escrita (exemplo: `C:\Jogos\PokeL-ARecomp`).
+1. Baixe o pacote mais recente na página de [Releases](https://github.com/zenderman2/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` para Windows, ou `.AppImage` para Linux).
+2. Extraia o conteúdo para uma pasta com permissão de escrita (exemplo: `C:\Jogos\PokeLA-Victor`).
 3. Prepare seus arquivos do jogo:
    - Jogo base (`.nsp` ou `.xci`), a **atualização 1.1.1** (`.nsp`) e o arquivo `prod.keys` do seu console.
-4. Execute `PokeL-ARecomp.exe` (ou `./plarecomp.AppImage` no Linux).
+4. Execute `PokeLA-Victor.exe` (ou `./PokeLA-Victor-linux-x86_64.AppImage` no Linux).
 5. Na tela inicial, selecione a pasta do jogo e clique em **Configurar o jogo**.
 6. A recompilação inicial do código leva de 10 a 25 minutos dependendo da sua CPU (isso ocorre **apenas uma vez**).
 7. Clique em **Jogar** e aproveite sua aventura por Hisui!
@@ -146,18 +155,18 @@ O código de máquina ARM64 do jogo é traduzido antecipadamente (AOT) para C e 
 ## Perguntas Frequentes
 
 - **O som está muito baixo / tem chiado na tela título.** Problema conhecido ([#17](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/17)): a mistura do jogo sai mais baixa do que deveria. Aumente **F1 > Áudio > Volume** acima de 100% (vai até 800%, com um limitador para os momentos altos não distorcerem).
-- **Caixas cinza no texto de *Estilo Forte / Ágil*.** Problema conhecido ([#26](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/26)). Se o próprio texto tiver um **retângulo escuro atrás**, isso vem da imagem de um mod de tradução, não do PokeL-ARecomp: desligue o mod em **Mods** na tela inicial para comparar.
+- **Caixas cinza no texto de *Estilo Forte / Ágil*.** Problema conhecido ([#26](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/26)). Se o próprio texto tiver um **retângulo escuro atrás**, isso vem da imagem de um mod de tradução, não do PokeLA-Victor: desligue o mod em **Mods** na tela inicial para comparar.
 - **Desligar o status no Discord:** **F1 > Jogo > Status no Discord**.
-- **Onde ficam os logs?** Na pasta **`logs`** ao lado do `PokeL-ARecomp.exe` (AppImage no Linux: `~/.local/share/plarecomp/logs`). O `PokeL-ARecomp.log` é o da última vez que o jogo rodou.
+- **Onde ficam os logs?** Na pasta **`logs`** ao lado do `PokeLA-Victor.exe` (AppImage no Linux: `~/.local/share/plarecomp/logs`). O `PokeLA-Victor.log` é o da última vez que o jogo rodou.
 - **O jogo não abre / o driver de vídeo travou.** Atualize o driver da placa de vídeo pelo site do fabricante (NVIDIA / AMD / Intel), não pelo Windows Update: driver antigo é a causa mais comum. Depois apague a pasta `cache` ao lado do exe e tente de novo.
 - **A compilação do jogo falhou.** Desligue os cheats de código (F1 > Cheats) e tente de novo; confira se há ~4 GB livres. Se continuar falhando, abra uma issue com o log mais recente.
 
 ## Como Reportar um Bug
 
-O PokeL-ARecomp agora tem um **sistema básico de envio de relatório** (🆕 v0.27):
+O PokeLA-Victor agora tem um **sistema básico de envio de relatório** (🆕 v0.27):
 
 - **Se o jogo travar (crash):** a janela de crash tem o botão **Reportar no GitHub**. Um clique junta o seu `larecomp.ini`, os logs e os dados do seu PC (versão, sistema, CPU, RAM, GPU e driver) na pasta `logs/report-<data>/`, abre essa pasta e abre uma issue nova no GitHub já preenchida. **Arraste os arquivos da pasta para a issue** e conte o que você estava fazendo. Nada é enviado sozinho: você vê tudo antes de postar.
-- **Qualquer outro bug** (gráficos, som, controles...): abra uma [issue nova](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) e anexe o `larecomp.ini` e o `lasrecomp*.log` mais recente da pasta **`logs`**, ao lado do `PokeL-ARecomp.exe`. Uma captura de tela (**F12**) ajuda muito.
+- **Qualquer outro bug** (gráficos, som, controles...): abra uma [issue nova](https://github.com/zenderman2/PokeLA-Victor/issues) e anexe o `larecomp.ini` e o `lasrecomp*.log` mais recente da pasta **`logs`**, ao lado do `PokeLA-Victor.exe`. Uma captura de tela (**F12**) ajuda muito.
 - Desligue os cheats e diga quais mods você usa: muitos bugs vêm deles.
 
 ## Controles Básicos
@@ -192,4 +201,4 @@ Este projeto foi construído graças ao trabalho pioneiro da comunidade de códi
 
 ## Aviso Legal
 
-O *PokeL-ARecomp* é um projeto feito por fãs sem fins lucrativos. **Não** é afiliado, patrocinado ou associado à Nintendo, Game Freak, Creatures Inc. ou The Pokémon Company. *Pokémon* e *Pokémon Legends: Arceus* são marcas registradas de seus respectivos proprietários. Nenhum arquivo binário, textura, modelo ou código protegido é distribuído neste repositório.
+O *PokeLA-Victor* é um projeto feito por fãs sem fins lucrativos. **Não** é afiliado, patrocinado ou associado à Nintendo, Game Freak, Creatures Inc. ou The Pokémon Company. *Pokémon* e *Pokémon Legends: Arceus* são marcas registradas de seus respectivos proprietários. Nenhum arquivo binário, textura, modelo ou código protegido é distribuído neste repositório.

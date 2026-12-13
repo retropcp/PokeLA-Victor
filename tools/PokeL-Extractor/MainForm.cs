@@ -48,24 +48,14 @@ public partial class MainForm : Form
         BuildUI();
         RegisterEvents();
 
-        // Default paths based on workspace
-        string defaultGameDir = @"D:\Rons\Pokemon Legends Arceus\jogo";
-        if (Directory.Exists(defaultGameDir)) txtInput.Text = defaultGameDir;
-
-        string defaultOutDir = @"D:\Rons\Pokemon Legends Arceus\PokeL-ARecomp-Release\PokeL-ARecomp\extracted";
-        txtOutput.Text = defaultOutDir;
-
-        if (!string.IsNullOrEmpty(txtInput.Text))
-        {
-            AutoDetectKeys(txtInput.Text);
-            _ = ScanPackagesAsync();
-        }
+        txtOutput.Text = Path.Combine(AppContext.BaseDirectory, "extracted");
     }
 
     private void BuildUI()
     {
         this.Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
-        this.BackColor = Color.FromArgb(245, 247, 250);
+        this.Text = "PokeLA-Victor · Extrator";
+        this.BackColor = Color.FromArgb(248, 244, 251);
         this.AllowDrop = true;
 
         try
@@ -194,7 +184,7 @@ public partial class MainForm : Form
             Dock = DockStyle.Fill,
             Height = 45,
             Font = new Font("Segoe UI", 10F, FontStyle.Bold),
-            BackColor = Color.FromArgb(46, 125, 50),
+            BackColor = Color.FromArgb(156, 54, 72),
             ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat
         };
@@ -239,7 +229,7 @@ public partial class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ReadOnly = true,
-            BackColor = Color.FromArgb(28, 30, 36),
+            BackColor = Color.FromArgb(21, 19, 39),
             ForeColor = Color.FromArgb(220, 220, 220),
             Font = new Font("Consolas", 9F),
             BorderStyle = BorderStyle.None
@@ -286,9 +276,9 @@ public partial class MainForm : Form
 
         btnUseRecompOutput.Click += (s, e) =>
         {
-            string recDir = @"D:\Rons\Pokemon Legends Arceus\PokeL-ARecomp-Release\PokeL-ARecomp\extracted";
+            string recDir = Path.Combine(AppContext.BaseDirectory, "extracted");
             txtOutput.Text = recDir;
-            AppendLog(LogType.Info, $"Destino definido para a pasta do PokeL-ARecomp: {recDir}");
+            AppendLog(LogType.Info, $"Destino definido para a pasta do PokeLA-Victor: {recDir}");
         };
 
         btnScan.Click += async (s, e) => await ScanPackagesAsync();
@@ -511,7 +501,7 @@ public partial class MainForm : Form
             bool ok = await engine.ExtractAsync(currentKeySet, outDir, toExtract, extractionCts.Token);
             if (ok)
             {
-                MessageBox.Show("Extração e fusão concluídas com sucesso!\n\nOs arquivos estão prontos para o PokeL-ARecomp.", "Sucesso", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Extração e fusão concluídas com sucesso!\n\nOs arquivos estão prontos para o PokeLA-Victor.", "Sucesso", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
         catch (Exception ex)

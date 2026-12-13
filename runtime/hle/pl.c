@@ -289,7 +289,7 @@ static void load_fonts(void) {
         load_one_checked(bundled, &fonts[F_STD], true);
     if (!fonts[F_STD].addr)  // (only a broken install: the app ships DejaVu Sans)
         FATAL("no font for the game's text: import the Switch fonts in Settings (Game font), or reinstall %s\n",
-              "PokeL-ARecomp");
+              "PokeLA-Victor");
 }
 
 // The prompts' style, chosen once at boot: "keyboard", "xbox", "playstation", "nintendo" (a controller SDL names no

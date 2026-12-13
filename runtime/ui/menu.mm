@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "imgui.h"
+#include "victor.h"
+extern "C" const char *rt_version(void);
 #include "option_rows.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
@@ -331,30 +333,30 @@ int g_tab_request_ext = -1;
 static void style_init(void) {
     ImGuiStyle &s = ImGui::GetStyle();
     ImGui::StyleColorsDark();
-    s.WindowRounding = 18; s.FrameRounding = 10; s.GrabRounding = 10; s.TabRounding = 10; s.ChildRounding = 14;
-    s.PopupRounding = 14;
+    s.WindowRounding = 10; s.FrameRounding = 6; s.GrabRounding = 5; s.TabRounding = 5; s.ChildRounding = 8;
+    s.PopupRounding = 9;
     s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
     s.WindowBorderSize = 1; s.PopupBorderSize = 1; s.ScrollbarSize = 16; s.TabBarBorderSize = 1;
     ImVec4 *c = s.Colors;
-    ImVec4 gold(0.95f, 0.71f, 0.27f, 1), gold_dim(0.62f, 0.47f, 0.18f, 1), glass(1, 1, 1, 0.07f), glass_hi(1, 1, 1, 0.13f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.03f, 0.07f, 0.12f, 0.95f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.05f, 0.10f, 0.16f, 0.80f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.04f, 0.09f, 0.15f, 0.98f);
+    ImVec4 gold(1.0f, 0.54f, 0.44f, 1), gold_dim(0.82f, 0.36f, 0.33f, 1), glass(1, 1, 1, 0.07f), glass_hi(1, 1, 1, 0.13f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.085f, 0.074f, 0.145f, 0.95f);
+    c[ImGuiCol_ChildBg] = ImVec4(0.16f, 0.14f, 0.24f, 0.80f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.125f, 0.105f, 0.19f, 0.98f);
     c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.10f);
     c[ImGuiCol_Text] = ImVec4(0.93f, 0.95f, 0.96f, 1);
     c[ImGuiCol_TextDisabled] = ImVec4(0.62f, 0.70f, 0.76f, 1);
     c[ImGuiCol_FrameBg] = glass;
     c[ImGuiCol_FrameBgHovered] = glass_hi;
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.95f, 0.71f, 0.27f, 0.25f);
+    c[ImGuiCol_FrameBgActive] = ImVec4(1.0f, 0.54f, 0.44f, 0.25f);
     c[ImGuiCol_Button] = glass;
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.95f, 0.71f, 0.27f, 0.30f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.95f, 0.71f, 0.27f, 0.50f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(1.0f, 0.54f, 0.44f, 0.30f);
+    c[ImGuiCol_ButtonActive] = ImVec4(1.0f, 0.54f, 0.44f, 0.50f);
     c[ImGuiCol_Header] = glass_hi;
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.95f, 0.71f, 0.27f, 0.22f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.95f, 0.71f, 0.27f, 0.38f);
-    c[ImGuiCol_Tab] = ImVec4(1, 1, 1, 0.04f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(1.0f, 0.54f, 0.44f, 0.22f);
+    c[ImGuiCol_HeaderActive] = ImVec4(1.0f, 0.54f, 0.44f, 0.38f);
+    c[ImGuiCol_Tab] = ImVec4(.20f, .17f, .30f, .76f);
     c[ImGuiCol_TabHovered] = ImVec4(1, 1, 1, 0.12f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.95f, 0.71f, 0.27f, 0.20f);
+    c[ImGuiCol_TabSelected] = ImVec4(1.0f, 0.54f, 0.44f, 0.20f);
     c[ImGuiCol_TabSelectedOverline] = gold;
     c[ImGuiCol_TabDimmed] = c[ImGuiCol_Tab];
     c[ImGuiCol_TabDimmedSelected] = c[ImGuiCol_TabSelected];
@@ -490,7 +492,7 @@ static void tab_display(bool in_game) {
                 g_settings.fps60_lock = !fall;
             ImGui::EndDisabled();
             if (in_game && g_settings.fps60 && g_fps60_fell_back)
-                ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s",
+                ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1), "%s",
                                    TR("Running at 30 fps: this PC didn't keep 60 fps.", "Rodando a 30 fps: este PC não segurou 60 fps."));
         }
     }
@@ -1170,7 +1172,7 @@ static void keyboard_draw(ImGuiIO &io, float scale) {
     ImGui::Begin("##kbd", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                     ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PushFont(g_font_big);
-    ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s", TR("Enter your name", "Digite seu nome"));
+    ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1), "%s", TR("Enter your name", "Digite seu nome"));
     ImGui::PopFont();
     static bool was_open, was_pad;
     // LARECOMP_KBD_KEYBOARD=1: type with the physical keyboard even while a pad is connected.
@@ -1378,7 +1380,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
                 float h = 4 * scale > 2 ? 4 * scale : 2;
                 ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + 2, b.y - h), ImVec2(b.x - 2, b.y),
-                                                          IM_COL32(242, 181, 68, 255));  // (the menu's gold)
+                                                          IM_COL32(255, 137, 111, 255));  // (the menu's gold)
             }
             if (ImGui::IsItemFocused()) focused_tab = t.id;
             else if (focused_tab == t.id) focused_tab = -99;
@@ -1503,7 +1505,7 @@ static void perfmon_draw(const ImVec2 &display, float scale) {
                      ram_c(0.80f, 0.45f, 0.70f, 1.0f), fps_c(0.95f, 0.95f, 0.95f, 1.0f),
                      wait_c(0.93f, 0.76f, 0.33f, 1.0f), pic_c(0.62f, 0.70f, 0.95f, 1.0f);
 
-        ImGui::TextDisabled("%s", TR("PokeLA-Victor 0.0.1, game 1.1.1", "PokeLA-Victor 0.0.1, jogo 1.1.1"));
+        ImGui::TextDisabled(TR("PokeLA-Victor %s, game 1.1.1", "PokeLA-Victor %s, jogo 1.1.1"), rt_version());
 
         if (ImGui::BeginTable("##perft", 4, ImGuiTableFlags_SizingFixedFit)) {
             float w0 = ImGui::CalcTextSize(TR("Frame", "Quadro")).x + 8.0f * scale;
@@ -1755,7 +1757,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
     if (open) {
         // dim the game behind the menu (towards the start screen's night blue)
-        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(4, 10, 19, 150));
+        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(20, 17, 34, 150));
         float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;  // (all the height: a slim margin)
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
@@ -1765,36 +1767,16 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::PushFont(g_menu_font);
         // header as on the start screen's Settings: the title, and a close X in the corner (B / Esc too). ("Title
         // screen" - rt_request_reboot(RT_REBOOT_TITLE) - is to find a new home; user 2026-10-11.)
-        {   // PokeLA-Victor's mark (Arceus Celestial Wheel with emerald jewels & divine core), then the title
+        {
             float u = ImGui::GetFontSize() * 1.15f / 30;
             ImVec2 o = ImGui::GetCursorScreenPos();
             o.y += ImGui::GetFontSize() * 0.35f;
-            auto Q = [&](float x, float y) { return ImVec2(o.x + x * u, o.y + y * u); };
-            ImDrawList *dl = ImGui::GetWindowDrawList();
-            const ImU32 C_GOLD = IM_COL32(242, 181, 68, 255), C_GOLD_HI = IM_COL32(255, 215, 122, 255);
-            const ImU32 C_EMERALD = IM_COL32(52, 211, 153, 255);
-            dl->AddCircle(Q(15, 15), 13.5f * u, IM_COL32(245, 158, 11, 70), 36, 3.2f * u);
-            dl->AddCircle(Q(15, 15), 12.0f * u, C_GOLD, 36, 2.2f * u);
-            dl->AddLine(Q(15, 1), Q(15, 29), C_GOLD, 2.0f * u);
-            dl->AddLine(Q(1, 15), Q(29, 15), C_GOLD, 2.0f * u);
-            ImVec2 wing_ne[] = {Q(15, 6), Q(21, 9), Q(24, 15)}, wing_se[] = {Q(24, 15), Q(21, 21), Q(15, 24)};
-            ImVec2 wing_sw[] = {Q(15, 24), Q(9, 21), Q(6, 15)}, wing_nw[] = {Q(6, 15), Q(9, 9), Q(15, 6)};
-            dl->AddPolyline(wing_ne, 3, C_GOLD_HI, 0, 1.8f * u);
-            dl->AddPolyline(wing_se, 3, C_GOLD_HI, 0, 1.8f * u);
-            dl->AddPolyline(wing_sw, 3, C_GOLD_HI, 0, 1.8f * u);
-            dl->AddPolyline(wing_nw, 3, C_GOLD_HI, 0, 1.8f * u);
-            dl->AddCircleFilled(Q(15, 3.5f), 2.2f * u, C_EMERALD, 16);
-            dl->AddCircleFilled(Q(15, 26.5f), 2.2f * u, C_EMERALD, 16);
-            dl->AddCircleFilled(Q(3.5f, 15), 2.2f * u, C_EMERALD, 16);
-            dl->AddCircleFilled(Q(26.5f, 15), 2.2f * u, C_EMERALD, 16);
-            dl->AddCircleFilled(Q(15, 15), 4.2f * u, C_GOLD, 24);
-            dl->AddCircleFilled(Q(15, 15), 2.5f * u, IM_COL32(15, 23, 42, 255), 16);
-            dl->AddCircleFilled(Q(15, 15), 1.6f * u, IM_COL32(103, 232, 249, 255), 12);
+            victor_mark(ImGui::GetWindowDrawList(), o, 30*u);
             ImGui::Dummy(ImVec2(32 * u, 1));
             ImGui::SameLine();
         }
         ImGui::PushFont(g_font_big);
-        ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s", TR("PokeLA-Victor Settings", "PokeLA-Victor · Configurações"));
+        ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1), "%s", TR("PokeLA-Victor Settings", "PokeLA-Victor · Configurações"));
         ImGui::PopFont();
         {
             float bx = 44 * scale;
@@ -1804,7 +1786,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             bool close = ui_invisible_button("##close", ImVec2(bx, bx), ImGuiButtonFlags_EnableNav);
             ImGui::PopStyleColor();
             bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-            ImU32 col = hot ? IM_COL32(242, 181, 68, 255) : IM_COL32(194, 209, 219, 255);
+            ImU32 col = hot ? IM_COL32(255, 137, 111, 255) : IM_COL32(224, 215, 232, 255);
             float m = bx * 0.3f, t = (hot ? 3.0f : 2.4f) * scale * 1.5f;
             ImDrawList *dl = ImGui::GetWindowDrawList();
             if (hot) dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), IM_COL32(255, 255, 255, 20), 8 * scale);

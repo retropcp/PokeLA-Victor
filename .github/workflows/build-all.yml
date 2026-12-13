@@ -3,11 +3,10 @@ name: Build PokeLA-Victor (Windows & Linux)
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -71,6 +70,9 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Stamp repository and release version
+        run: python tools/stamp_release.py
+
       - name: Build Windows Package
         shell: msys2 {0}
         run: |
@@ -108,6 +110,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test release metadata
+        run: python3 tools/test_release.py
+
+      - name: Stamp repository and release version
+        run: python3 tools/stamp_release.py
+
       - name: Build Docker Container
         run: docker build -t za-linux-build -f tools/linux/Containerfile tools/linux
 
@@ -123,33 +131,29 @@ jobs:
       - name: Rename Output AppImage
         shell: bash
         run: |
-          mkdir -p build/dist
-          for f in build/dist/*.AppImage; do
-            if [ -f "$f" ]; then
-              echo "Found AppImage: $f"
-              cp -v "$f" "build/dist/PokeLA-Victor-linux-x86_64.AppImage" || true
-            fi
-          done
+          shopt -s nullglob
+          images=(build/dist/PokeLA-Victor-v*-linux-x86_64.AppImage)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" build/dist/PokeLA-Victor-linux-x86_64.AppImage
 
       - name: Upload Linux Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PokeLA-Victor-linux-x86_64
-          path: build/dist/*.AppImage
+          path: build/dist/PokeLA-Victor-linux-x86_64.AppImage
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: [windows, linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      # (only the release notes: .github/RELEASE_NOTES.md holds what changed in this version, rewritten every release)
-      - name: Checkout Release Notes
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/RELEASE_NOTES.md
-          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Download Windows Artifact
         uses: actions/download-artifact@v4
@@ -163,34 +167,25 @@ jobs:
           name: PokeLA-Victor-linux-x86_64
           path: dist-release
 
-      - name: Build Release Notes
-        shell: bash
+      - name: Publish the Windows and Linux packages together
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          {
-            echo "## PokeLA-Victor ${TAG}"
-            echo
-            echo "Native PC port of **Pokémon Legends: Arceus** (1.1.1), based on **PokeLA-Recomp v0.27.2**."
-            echo
-            echo "### Downloads"
-            echo "- **Windows**: \`PokeLA-Victor-windows-x64.zip\`"
-            echo "- **Linux**: \`PokeLA-Victor-${TAG}-linux-x86_64.AppImage\` (glibc 2.35+, Steam Deck / Ubuntu / Mint / Fedora / Arch)"
-            echo
-            if [ -s .github/RELEASE_NOTES.md ]; then
-              cat .github/RELEASE_NOTES.md
-            else
-              echo "See the [README](https://github.com/${GITHUB_REPOSITORY}#features) for the current feature list."
-            fi
-          } > release_notes.md
-          cat release_notes.md
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist-release/*.zip
-            dist-release/*.AppImage
-          name: "PokeLA-Victor ${{ github.ref_name }}"
-          draft: false
-          prerelease: false
-          body_path: release_notes.md
+          set -euo pipefail
+          tag=$(python3 tools/stamp_release.py)
+          cd dist-release
+          test -s PokeLA-Victor-windows-x64.zip
+          test -s PokeLA-Victor-linux-x86_64.AppImage
+          unzip -tq PokeLA-Victor-windows-x64.zip
+          sha256sum *.zip *.AppImage > SHA256SUMS.txt
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag has already been published."
+            exit 0
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          latest=false
+          if [[ "$GITHUB_SHA" == "$head" ]]; then latest=true; fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "PokeLA-Victor $tag" --latest="$latest" \
+            --notes-file ../.github/RELEASE_NOTES.md --generate-notes \
+            PokeLA-Victor-windows-x64.zip PokeLA-Victor-linux-x86_64.AppImage SHA256SUMS.txt

@@ -213,8 +213,8 @@ def render(entries, total):
            "This is an automatic summary of the LAS Recomp log files attached to this issue. It only reads the logs, "
            "so a person will still look at the details.",
            "",
-           "For a new report, please attach `PokeL-ARecomp.log` from the logs folder (it always holds the latest "
-           "run; `PokeL-ARecomp-<date>.log` there are the earlier runs)."]
+           "For a new report, please attach `PokeLA-Victor.log` from the logs folder (it always holds the latest "
+           "run; `PokeLA-Victor-<date>.log` there are the earlier runs)."]
     for k, (src, r) in enumerate(entries):
         out += ["", f"#### {'Newest log' if k == 0 else 'Earlier log'}: {src}"]
         out.append(summarise(r) if isinstance(r, dict) else f"- Could not read this log: {clean(r, 120)}")

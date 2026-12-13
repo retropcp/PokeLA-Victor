@@ -996,7 +996,7 @@ static const ImU32 kStFg[4] = {IM_COL32(0x06, 0x20, 0x0F, 255), IM_COL32(0x17, 0
 #define C_LINE IM_COL32(0x23, 0x40, 0x4D, 255)
 #define C_TEXT IM_COL32(0xF4, 0xEB, 0xD0, 255)
 #define C_DIM IM_COL32(0xB9, 0xC4, 0xC8, 255)
-#define C_GOLD IM_COL32(0xE8, 0xB8, 0x4A, 255)
+#define C_CORAL IM_COL32(0xE8, 0xB8, 0x4A, 255)
 
 static int filters(void) { return g_settings.tracker_filters >= 0 ? g_settings.tracker_filters : kDefaultFilters; }
 static void set_filters(int f) { g_settings.tracker_filters = f; settings_save(); }

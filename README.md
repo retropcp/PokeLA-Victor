@@ -4,34 +4,47 @@
 
 # PokeLA-Victor
 
-**A native PC port of *Pokémon Legends: Arceus*, built by static recompilation.**
+**Pokémon Legends: Arceus for Windows and Linux**
+
+Native PC gameplay · 30 and 60 FPS modes · Vulkan graphics
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ·
-[![Latest release](https://img.shields.io/github/v/release/zenderman2/PokeL-AComp?label=release)](https://github.com/zenderman2/PokeL-AComp/releases/latest) ·
-[Download](https://github.com/zenderman2/PokeL-AComp/releases/latest) ·
-[Report an Issue](https://github.com/zenderman2/PokeL-AComp/issues)
+[![Latest release](https://img.shields.io/github/v/release/zenderman2/PokeLA-Victor?label=release)](https://github.com/zenderman2/PokeLA-Victor/releases/latest) ·
+[Download](https://github.com/zenderman2/PokeLA-Victor/releases/latest) ·
+[Report an Issue](https://github.com/zenderman2/PokeLA-Victor/issues)
 
 </div>
 
 ---
 
-**PokeLA-Victor** is a fork of **PokeL-ARecomp** (`v0.27.2` with selective `v0.27.3` upstream fixes) that translates *Pokémon Legends: Arceus* (Nintendo Switch `1.1.1`) ARM64 machine code ahead-of-time (AOT) into native x86-64 C code, reimplementing Horizon OS services, audio, and Maxwell NVN graphics directly on top of **Vulkan**.
+PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC game. The first launch builds the game for your computer. After that, open the launcher to play, manage saves, change mods or adjust settings.
 
-**No emulator runs while you play.** The game runs natively on your CPU and GPU.
+This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) v0.27.2 with selected v0.27.3 fixes. The [credits](#contributions--credits) cover the projects and contributors behind the port.
 
 > [!IMPORTANT]
 > **Bring your own legally dumped game files.** PokeLA-Victor does not distribute ROMs, game binaries, textures, models, or encryption keys. You must provide your own Nintendo Switch dump (base game `.nsp`/`.xci` + **1.1.1** update `v262144`) and `prod.keys` (plus `title.keys` if required by your `.nsp`).
 
 ---
 
-## What's New & Improved in PokeLA-Victor
+## What changed since the last README
+
+- **Jubilife Village.** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
+- **Rain and snow.** The weather fixes address particles that hung in the air or stopped falling.
+- **Battles and new moves.** The game prepares more known effects ahead of time. A new effect can still stutter the first time you see it.
+- **Hard drives.** The game reads some files ahead of time and reuses more cached work to reduce waits on slower disks.
+- **New launcher and settings.** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu.
+- **Updates.** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
+
+In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went from about 46 to 60 FPS after the animation buffer change. This compares two buffer settings in the same build. Results depend on your hardware, camera angle and location. Busy scenes can still dip below 60 FPS.
+
+## Other improvements
 
 - **Proper 60 FPS Pacing (Delta-Time & Frame-Counting Fixes)**: 60 FPS movement and camera paired with fixed 30 Hz steppers and delta-time scaling so Pokéball throws, Berries/Bait, battle timers, and VFX stay at true **1.0x speed**, with clean 30 ↔ 60 FPS switching.
 - **Audio Hiss Elimination**: Float32 audio mix normalization removes the quiet-scene and title-screen hiss while preserving normal in-game volume range.
 - **NVN Alpha-Test Emulation (`discard`)**: Fixes grey/opaque rectangular boxes (`#626262`) around Strong/Agile Style callouts, area banners, and battle/world VFX.
 - **Faster & Cleaner Shader Compilation**: Normal-priority worker pool (`cores - 4`), restored scene-wait framing (`6 ms` budget), asynchronous background SPIR-V disk writes (avoiding HDD write stalls on first-time effects), and curated `shaders.list` + `shaders.seen` precompilation without bloated guessed boot compiles.
 - **Fullscreen Stability**: Prevents false-positive GDI screen-watch swapchain resets (`screen_watch`) on Windows DirectFlip fullscreen while keeping `VK_KHR_present_wait` active.
-- **Unified `PokeLA-Victor` F1 Settings UI**: Streamlined **Controls · Video · Audio · Cheats · Quit** tabs (merging *Video*, *Advanced Video*, *Draw Distance*, *FOV*, *Language*, and *Discord Status* under **Video**) with the Arceus Celestial Wheel emblem.
+- **Unified `PokeLA-Victor` F1 Settings UI**: Streamlined **Controls · Video · Audio · Cheats · Quit** tabs (merging *Video*, *Advanced Video*, *Draw Distance*, *FOV*, *Language*, and *Discord Status* under **Video**) with the Victor sunset emblem.
 - **Static In-Engine Draw Distance Presets**: Safe native C presets (**Low -25%**, **Standard 1x**, **High 2.5x**, **Ultra 4x**) with key-name verification before patching `field_common_config.bin` so custom mod layouts remain untouched.
 - **Upstream `v0.27.3` Reliability Cherry-Picks**: Full-path `lasgame.dll` loading + automatic Windows Error `193` `.id` recovery, `VK_KHR_robustness2` / `VK_EXT_robustness2` support (enabled by default on Linux RADV), decoded Windows NTSTATUS crash logging + single-process generator retry in `gamebuild`.
 
@@ -82,12 +95,12 @@
 
 ## Quick Start
 
-1. Download the latest build from [Releases](https://github.com/zenderman2/PokeL-AComp/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
+1. Download the latest build from [Releases](https://github.com/zenderman2/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
 2. Extract it into a writable folder (outside protected system directories).
 3. Have your legal game dump ready: base `.nsp`/`.xci`, **1.1.1** update `.nsp`, and `prod.keys` (plus `title.keys` if needed).
 4. Launch `PokeLA-Victor.exe` (or the Linux `.AppImage`).
 5. Select your game files / keys in the launcher and let the **one-time** native AOT build complete.
-6. Click **Play**. Press **F1** (or **Esc** / **Minus+Plus**) anytime to configure Video, Controls, Audio, and Cheats.
+6. Click **Play game**. Press **F1** (or **Esc** / **Minus+Plus**) anytime to configure Video, Controls, Audio, and Cheats.
 
 ---
 
@@ -108,11 +121,17 @@
 
 ---
 
+## Updating
+
+On Windows, close the game and extract the new ZIP over the previous folder. On Linux, replace the AppImage and make it executable. Keep your saves and settings. Back up your save folder before upgrading.
+
+For maintainers, [publishing a build](docs/releases.md) covers repository links, version numbers and the release workflow.
+
 ## Contributions & Credits
 
 PokeLA-Victor builds directly on the work of the static-recompilation and Pokémon emulation community:
 
-- **[zenderman2](https://github.com/zenderman2/PokeL-AComp)** — Maintainer of **PokeLA-Victor**: 60 FPS delta-time & frame-counter fixes, NVN alpha-test fix, audio hiss fix, Jubilife/renderer tuning, static draw distance & FOV integration, unified `PokeLA-Victor` UI overhaul, and build optimizations.
+- **[zenderman2](https://github.com/zenderman2/PokeLA-Victor)** — Maintainer of **PokeLA-Victor**: 60 FPS delta-time & frame-counter fixes, NVN alpha-test fix, audio hiss fix, Jubilife/renderer tuning, static draw distance & FOV integration, unified `PokeLA-Victor` UI overhaul, and build optimizations.
 - **[fabioschmidt01](https://github.com/fabioschmidt01/PokeL-ARecomp)** — Creator of **PokeL-ARecomp** (`v0.27.2` / `v0.27.3`), Intel XeSS / Arc / Xeon optimizations, HUD decoupling, Hisui visual filters, and ongoing upstream fixes.
 - **[Peiikai](https://github.com/peiikai/LASRecomp)** — Creator of **LAS Recomp**, the foundational ARM64-to-C static recompiler, Horizon HLE kernel, memory architecture, and Maxwell-to-Vulkan backend.
 - **[Hexveil404](https://github.com/Hexveil404/PokeZ-ARecomp)** — Creator of **PokeZ-ARecomp**, extending LAS Recomp to modern Pokémon titles and Switch services.
