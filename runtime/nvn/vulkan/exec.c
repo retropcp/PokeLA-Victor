@@ -3571,6 +3571,7 @@ static _Atomic int snap_state = -1;  // undecided until the heap / physical wind
 static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t snap_base;         // offset from snap_win_base() of the ring (on)
 static uint64_t snap_off;          // used bytes of the current half
+static uint64_t snap_free_end;  // end of the known free span starting at snap_off
 static int snap_half;              // the half being filled
 static uint64_t snap_half_seq[2];  // the submission pending when each half was last left (its copies may be in use until then)
 static uint32_t snap_gen = 1;      // (bumped at a half switch: older copies are never bound again)
@@ -3658,7 +3659,7 @@ static bool snap_on(void) { return snap_mode() == SNAP_STORAGE; }
 static uint64_t snap_ring_end(void) { return snap_mode() ? snap_base + SNAP_RING : 0; }  // (window offset; 0: no ring)
 static void snap_reset(void) {  // (vk_exec_reset: a reboot - the heap is set up again, its pages replaced)
     atomic_store_explicit(&snap_state, -1, memory_order_release);
-    snap_base = snap_off = 0;
+    snap_base = snap_off = snap_free_end = 0;
     snap_half = 0;
     snap_half_seq[0] = snap_half_seq[1] = 0;
     snap_gen++;
@@ -3684,15 +3685,21 @@ static void rs_log(RangeState *e, const char *what, bool cs_slot, uint64_t f) { 
 // The offset in the current half where `need` bytes fit from `at` on, skipping live copies (with their pristine
 // images); ~0 when none
 static uint64_t rs_ring_fit(uint64_t at, uint64_t need) {
+    // Allocations advance monotonically until the half changes. New copies
+    // consume only the front of the span. Retiring one can only widen it.
+    if (at + need <= snap_free_end) return at;
     uint64_t half_lo = snap_win_base() + snap_base + (uint64_t)snap_half * SNAP_HALF;
     for (bool moved = true; moved && at + need <= SNAP_HALF;) {
         moved = false;
+        uint64_t next = SNAP_HALF;
         for (int i = 0; i < nrs; i++) {
             const RangeState *o = &rs_tab[i];
             if (!o->copy || o->copy < half_lo || o->copy >= half_lo + SNAP_HALF) continue;
             uint64_t olo = o->copy - half_lo, ohi = (olo + o->size * (o->pristine ? 2 : 1) + 255) & ~255ull;
             if (at < ohi && at + need > olo) { at = ohi; moved = true; }
+            else if (olo >= at + need && olo < next) next = olo;
         }
+        if (!moved) snap_free_end = next;
     }
     return at + need <= SNAP_HALF ? at : ~0ull;
 }
@@ -3710,7 +3717,7 @@ static uint64_t ring_take(uint64_t need) {
         }
         snap_half_seq[snap_half] = vk_pending_seq();
         snap_half = other;
-        snap_off = 0;
+        snap_off = snap_free_end = 0;
         at = rs_ring_fit(0, need);
         if (at == ~0ull) {  // (the half is all live copies: not in practice - 512 entries, most far smaller)
             static int warned;
@@ -3749,9 +3756,10 @@ static uint64_t rs_copy_make(RangeState *e, uint64_t h, uint64_t merge) {
         if (merge > e->size) merge = e->size;
         for (uint64_t i = 0; i < merge; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
         if (kept) {
-            static int n;
+            static int n, verbose = -1;
+            if (verbose < 0) verbose = getenv("LARECOMP_LOG_BINDS") != NULL;
             extern uint64_t renderer_exec_frame(void);
-            if (n++ < 20 || getenv("LARECOMP_LOG_BINDS"))
+            if (n++ < 20 || verbose)
                 LOG("[snap] %llx+%llu remade: %llu bytes of the GPU's kept (frame %llu)\n", (unsigned long long)e->addr,
                     (unsigned long long)e->size, (unsigned long long)kept, (unsigned long long)renderer_exec_frame());
         }
@@ -3866,7 +3874,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     // GPU state with it (one dark frame per list buffer, see rs_copy_make). Its slot is free again at once: reused only
     // after the half is left and taken again (the wait in ring_take), as a remade copy's old slot.
     if (!cs_slot && (pf & 0x13) == 0x12 && size <= 65536) {
-        if (nrs_cs_copy)  // (a compute output the snapshot copy already holds: the fresh copy below would miss its bytes)
+        if (nrs_cs_copy && addr >= rs_cs_lo && addr < rs_cs_hi)  // (a compute output the snapshot copy already holds: the fresh copy below would miss its bytes)
             for (int i = 0; i < nrs; i++) {
                 const RangeState *o = &rs_tab[i];
                 if (o->cs_bound && o->mode == RS_COPY && o->copy && o->addr <= addr && addr + size <= o->addr + o->size)
@@ -4094,7 +4102,10 @@ static void snap_note_cs_store(void) {
         if (!eff || eff == st.sbuf[5][i].addr) continue;
         for (int k = 0; k < nrs; k++)
             if (rs_tab[k].cs_bound && rs_tab[k].copy && eff >= rs_tab[k].copy &&
-                eff - rs_tab[k].copy < rs_tab[k].size) rs_tab[k].gpu_seq = seq;
+                eff - rs_tab[k].copy < rs_tab[k].size) {
+                rs_tab[k].gpu_seq = seq;
+                break;  // live ring allocations cannot overlap
+            }
     }
 }
 
@@ -5370,7 +5381,7 @@ static VkPipeline gmerge_pipe;
 static VkPipelineLayout gmerge_layout;
 static VkDescriptorSetLayout gmerge_set_layout;
 static int gmerge_on = -1;
-static bool gfast_stores;  // (set before gfast_prepare: the dispatch stores to global memory)
+static bool gfast_needs_merge;  // (set before gfast_prepare: the dispatch stores to global memory)
 
 static bool gmerge_init(void) {
     if (gmerge_on < 0) gmerge_on = !ENV("LARECOMP_VK_GFAST_MERGE") || atoi(ENV("LARECOMP_VK_GFAST_MERGE")) != 0;
@@ -5579,6 +5590,22 @@ static void xm_copy_back(VkCommandBuffer cb) {
     gfx_fill_invalid();
 }
 
+// Only guest memory can receive simultaneous CPU edits. Disjoint private
+// snapshots need neither a second GPU copy nor a merge shader per slot.
+static bool gfast_private_targets(void) {
+    if (!sb_eff_on) return false;
+    for (int i = 0; i < 16; i++) {
+        Range r = sb_eff[5][i];
+        if (!r.addr || !r.size) continue;
+        if (r.addr == st.sbuf[5][i].addr || ((r.addr | r.size) & 3)) return false;
+        for (int j = 0; j < i; j++) {
+            Range o = sb_eff[5][j];
+            if (o.addr && o.size && o.addr < r.addr + r.size && r.addr < o.addr + o.size) return false;
+        }
+    }
+    return true;
+}
+
 static void gfast_prepare(VkCommandBuffer cb) {
     static int on = -1;
     // (on an integrated GPU the heap import is not across PCIe: the copy and the table search only cost, 234 -> 97 ms on a Steam Deck)
@@ -5626,7 +5653,8 @@ static void gfast_prepare(VkCommandBuffer cb) {
     }
     gmem_copy(cb, gfast_buf, cp, m, false);
     vk_full_barrier(cb);
-    if (gfast_stores && gmerge_init()) {  // (the twin: see gfast_back)
+    if (gfast_needs_merge && gfast_private_targets()) gfast_needs_merge = false;
+    if (gfast_needs_merge && gmerge_init()) {  // (the twin: see gfast_back)
         VkBufferCopy tw[16];
         for (int i = 0; i < m; i++) tw[i] = (VkBufferCopy){cp[i].dstOffset, cp[i].dstOffset, cp[i].size};
         rec_CmdCopyBuffer(cb, gfast_buf, gorig_buf, (uint32_t)m, tw);
@@ -5889,7 +5917,7 @@ static void gfast_finish(VkCommandBuffer cb) {
         gw_note("compute copy back", gwin_base + gfast_back[i].dstOffset, gfast_back[i].size, st.program ? st.program->stages[5].code_addr : 0);
     vk_full_barrier(cb);
     bool merged = false;
-    if (!gc_lazy && gfast_back_n && gmerge_init()) {  // (chunks: the plain copy, gmem_copy)
+    if (gfast_needs_merge && !gc_lazy && gfast_back_n && gmerge_init()) {  // (chunks: the plain copy, gmem_copy)
         merged = true;
         for (int i = 0; i < gfast_back_n; i++)
             if ((gfast_back[i].srcOffset | gfast_back[i].dstOffset | gfast_back[i].size) & 3 || gfast_back[i].dstOffset / 4 > 0xFFFFFFFFull)
@@ -7086,7 +7114,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
             }
         }
     }
-    gfast_stores = cp->si->uses_gmem_store;
+    gfast_needs_merge = cp->si->uses_gmem_store;
     if (cp->si->uses_gmem_map) gfast_prepare(cb);
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);

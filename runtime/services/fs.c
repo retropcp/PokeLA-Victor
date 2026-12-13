@@ -69,8 +69,80 @@ static uint64_t base_size(void) {
     return g_base.size;
 }
 
+#ifdef _WIN32
+// Default.pck interleaves thousands of short sound clips. On a slow drive
+// scattered 16 KiB reads can stall gameplay for several frames. After two slow
+// reads, cache the pack in RAM in order, on a separate low-priority handle.
+// The game still reads the normal RomFS path, including patches and overlays.
+static struct {
+    uint64_t start, size;
+    uint8_t *data;
+    volatile LONG slow_reads, stop, ready;  // published prefix in bytes, capped at 768 MiB
+    pthread_t thread;
+    bool running;
+} sound_pack;
+
+static bool sound_cache_room(void) {
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    return GlobalMemoryStatusEx(&m) && m.ullAvailPhys > (2ull << 30) + sound_pack.size;
+}
+
+static void *sound_cache_worker(void *arg) {
+    HANDLE h = ReOpenFile((HANDLE)arg, GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    bool low = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    LARGE_INTEGER at = {.QuadPart = (LONGLONG)sound_pack.start};
+    uint64_t left = sound_pack.size;
+    const DWORD block = 1u << 20;
+    sound_pack.data = low ? malloc((size_t)left) : NULL;
+    if (sound_pack.data && SetFilePointerEx(h, at, NULL, FILE_BEGIN)) {
+        while (left && !InterlockedCompareExchange(&sound_pack.stop, 0, 0)) {
+            if (!sound_cache_room()) break;
+            DWORD want = left < block ? (DWORD)left : block, got;
+            if (!ReadFile(h, sound_pack.data + (sound_pack.size - left), want, &got, NULL) || got != want) break;
+            left -= got;
+            InterlockedExchange(&sound_pack.ready, (LONG)(sound_pack.size - left));
+        }
+    }
+    if (left == sound_pack.size) {
+        free(sound_pack.data);
+        sound_pack.data = NULL;
+    }
+    CloseHandle(h);
+    if (low) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    return NULL;
+}
+
+// Only serve complete reads from the immutable prefix. The interlocked load
+// pairs with the worker's publication after each successful ReadFile.
+static bool sound_cache_read(void *dst, uint64_t n, uint64_t off) {
+    if (off < sound_pack.start || off - sound_pack.start >= sound_pack.size) return false;
+    uint64_t pos = off - sound_pack.start;
+    uint64_t ready = (uint64_t)InterlockedCompareExchange(&sound_pack.ready, 0, 0);
+    if (pos >= ready || n > ready - pos) return false;
+    memcpy(dst, sound_pack.data + pos, (size_t)n);
+    return true;
+}
+
+static void sound_cache_check(uint64_t off, uint64_t ns) {
+    if (ns < 8000000 || off < sound_pack.start || off - sound_pack.start >= sound_pack.size ||
+        InterlockedIncrement(&sound_pack.slow_reads) != 2) return;
+    const char *e = getenv("LARECOMP_AUDIO_PREFETCH");
+    if ((e && !atoi(e)) || !sound_cache_room()) return;
+    HANDLE base = (HANDLE)_get_osfhandle(g_base_fd);  // base_close joins before closing it
+    if (pthread_create(&sound_pack.thread, NULL, sound_cache_worker, base)) return;
+    sound_pack.running = true;
+    LOG("[fs] %.1f ms audio read, warming %llu MiB in the background\n", ns / 1e6,
+        (unsigned long long)(sound_pack.size >> 20));
+}
+#endif
+
 // n bytes of the base image at off (past its end: zeros)
 static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
+#ifdef _WIN32
+    if (sound_cache_read(dst_, n, off)) return (ssize_t)n;
+#endif
     if (g_base_fd >= 0) return pread(g_base_fd, dst_, n, (off_t)off);
     uint8_t *dst = dst_;
     memset(dst, 0, n);
@@ -105,6 +177,14 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
 }
 
 static void base_close(void) {
+#ifdef _WIN32
+    if (sound_pack.running) {
+        InterlockedExchange(&sound_pack.stop, 1);
+        pthread_join(sound_pack.thread, NULL);
+        free(sound_pack.data);
+    }
+    memset(&sound_pack, 0, sizeof sound_pack);
+#endif
     for (int k = 0; k < BASE_FDS; k++) if (g_base_fds[k].fd > 0) close(g_base_fds[k].fd);
     memset(g_base_fds, 0, sizeof g_base_fds);
     romfs_layout_free(&g_base);
@@ -787,6 +867,20 @@ static void rom_index(void) {
         LOG("[xbox-layout] %d battle resource overlay mounted\n", replaced);
     }
     qsort(rom_files, rom_nfiles, sizeof *rom_files, rom_cmp);
+#ifdef _WIN32
+    if (g_base_fd >= 0) {
+        uint64_t end = base_size();
+        for (int i = 0; i < rom_nfiles; i++) {
+            const RomFile *f = &rom_files[i];
+            if (strcmp(f->path, "bin/sound/NX64/wwise/bank/Default.pck")) continue;
+            if (f->size <= (768ull << 20) && f->off <= end && f->size <= end - f->off) {
+                sound_pack.start = f->off;
+                sound_pack.size = f->size;
+            }
+            break;
+        }
+    }
+#endif
     g_field_cfg_off = 0;
     g_field_cfg_size = 0;
     for (int i = 0; i < rom_nfiles; i++) {
@@ -1147,6 +1241,9 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t t0 = plat_now_ns();
         ssize_t n = romfs_read((uint8_t *)(uintptr_t)b->addr, size, off);
         uint64_t t1 = plat_now_ns();
+#ifdef _WIN32
+        if (n > 0) sound_cache_check(off, t1 - t0);
+#endif
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
         {   // (debug) LARECOMP_LOG_READS=<file>: every read as "<RomFS path> <offset in the file> <size> <ms since the
             // first read> <us it took>"

@@ -3318,7 +3318,9 @@ static ShaderInfo *cache_load(uint64_t h) {
     return info;
 }
 
-static void cache_store(uint64_t h, const ShaderInfo *info) {
+bool (*maxwell_cache_enqueue)(uint64_t hash, const ShaderInfo *info);
+
+void maxwell_cache_store_sync(uint64_t h, const ShaderInfo *info) {
     char path[64], tmp[96];
     snprintf(path, sizeof path, "cache/maxwell/%016llx.bin", (unsigned long long)h);
     snprintf(tmp, sizeof tmp, "%s.%p", path, (const void *)info);
@@ -3335,7 +3337,8 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     ShaderInfo *info = h ? cache_load(h) : NULL;
     if (info) return info;
     info = translate(blob, max_size, stage, key);
-    if (h && info->msl) cache_store(h, info);
+    if (h && info->msl && (!maxwell_cache_enqueue || !maxwell_cache_enqueue(h, info)))
+        maxwell_cache_store_sync(h, info);
     return info;
 }
 
