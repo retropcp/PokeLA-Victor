@@ -110,6 +110,12 @@ typedef struct {
     uint32_t const_offset, const_size;
 } ShaderBlob;
 
+#ifdef _WIN32
+// A particle file in the game's read buffer. No pointer survives this call.
+void shader_stream_effect(const uint8_t *data, size_t size);
+void renderer_warm_effect(uint64_t vs, uint64_t fs, const ShaderBlob stages[2]);
+#endif
+
 // Backend (runtime/nvn/renderer.m, runtime/nvn/vulkan/exec.c): build what the record describes through the draw
 // path's own code and keep it for the game. Called on one thread, while no game runs; builds may finish later
 // (renderer_prepare_pending). false: not built (the backend can't, or the translation failed).

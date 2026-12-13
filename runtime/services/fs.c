@@ -10,6 +10,7 @@
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
+#include "../nvn/shader_prep.h"
 #undef IN   // (windows.h's empty parameter markers; ipc.h defines its own)
 #undef OUT
 #endif
@@ -229,6 +230,82 @@ typedef struct { uint64_t off, size; char *path; uint32_t meta; } RomFile;
 static RomFile *rom_files;
 static int rom_nfiles;
 static uint64_t rom_data_off;
+#ifdef _WIN32
+// A battle sequence (ewNNN.wbin) precedes reads from the corresponding
+// particle directory. Give the HDD a head start without holding up IStorage.
+// Only the Windows file cache is warmed: all game reads still use romfs_read.
+typedef struct { uint64_t start, end; } MoveSpan;
+static MoveSpan move_spans[1000];
+static volatile LONG move_busy;
+typedef struct { HANDLE base; MoveSpan span; } MoveRead;
+
+static int move_number(const char *p) {
+    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return -1;
+    return 100 * (p[0] - '0') + 10 * (p[1] - '0') + p[2] - '0';
+}
+
+static void move_index(uint64_t end) {
+    static const char prefix[] = "bin/effect/battle/particle/ew";
+    memset(move_spans, 0, sizeof move_spans);
+    for (int i = 0; i < rom_nfiles; i++) {
+        const RomFile *f = &rom_files[i];
+        if (strncmp(f->path, prefix, sizeof prefix - 1) || f->off >= end || f->size > end - f->off) continue;
+        const char *p = f->path + sizeof prefix - 1;
+        int k = move_number(p);
+        if (k < 0 || p[3] != '/' || !f->size) continue;
+        MoveSpan *r = &move_spans[k];
+        if (!r->end) r->start = f->off;
+        else if (f->off > r->end + 4096) continue;  // separate extents: no speculative reads across gaps
+        r->end = f->off + f->size;
+    }
+}
+
+static DWORD WINAPI move_worker(void *arg) {
+    MoveRead *job = arg;
+    HANDLE h = ReOpenFile(job->base, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    CloseHandle(job->base);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER at = {.QuadPart = (LONGLONG)job->span.start};
+        uint64_t left = job->span.end - job->span.start;
+        if (left > (4u << 20)) left = 4u << 20;
+        const DWORD block = 256u << 10;
+        void *buf = malloc(block);
+        if (buf && SetFilePointerEx(h, at, NULL, FILE_BEGIN)) {
+            while (left) {
+                DWORD want = left < block ? (DWORD)left : block, got;
+                if (!ReadFile(h, buf, want, &got, NULL) || got != want) break;
+                left -= got;
+            }
+        }
+        free(buf);
+        CloseHandle(h);
+    }
+    free(job);
+    InterlockedExchange(&move_busy, 0);
+    return 0;
+}
+
+static void move_prefetch(const char *path) {
+    static const char prefix[] = "bin/effect/battle/sequence/ew";
+    if (g_base_fd < 0 || strncmp(path, prefix, sizeof prefix - 1)) return;
+    const char *p = path + sizeof prefix - 1;
+    int k = move_number(p);
+    if (k < 0 || strcmp(p + 3, ".wbin") || !move_spans[k].end) return;
+    const char *opt = getenv("LARECOMP_MOVE_PREFETCH");
+    if ((opt && !atoi(opt)) || InterlockedCompareExchange(&move_busy, 1, 0)) return;
+    // Own the handle and offsets independently of the mount, even on reboot.
+    MoveRead *job = malloc(sizeof *job);
+    HANDLE self = GetCurrentProcess();
+    if (job && DuplicateHandle(self, (HANDLE)_get_osfhandle(g_base_fd), self, &job->base, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        job->span = move_spans[k];
+        if (QueueUserWorkItem(move_worker, job, WT_EXECUTEDEFAULT)) return;
+        CloseHandle(job->base);
+    }
+    free(job);
+    InterlockedExchange(&move_busy, 0);
+}
+#endif
+
 static uint64_t g_field_cfg_off;
 static uint64_t g_field_cfg_size;
 static uint64_t g_field_cfg_ov_off;
@@ -870,6 +947,7 @@ static void rom_index(void) {
 #ifdef _WIN32
     if (g_base_fd >= 0) {
         uint64_t end = base_size();
+        move_index(end);
         for (int i = 0; i < rom_nfiles; i++) {
             const RomFile *f = &rom_files[i];
             if (strcmp(f->path, "bin/sound/NX64/wwise/bank/Default.pck")) continue;
@@ -1266,6 +1344,15 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
             if (path && path != last) {
                 last = path;
                 if (getenv("LARECOMP_LOG_FILES")) LOG("[fs] read %s\n", path);
+#ifdef _WIN32
+                move_prefetch(path);
+                static const char particle[] = "bin/effect/battle/particle/";
+                if (n > 0 && !strncmp(path, particle, sizeof particle - 1)) {
+                    uint64_t base;
+                    if (romfs_file_base(off, &base) && base == off)
+                        shader_stream_effect((const uint8_t *)(uintptr_t)b->addr, (size_t)n);
+                }
+#endif
                 romfs_file_read_hook(path);
             }
         }

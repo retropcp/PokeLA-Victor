@@ -2380,6 +2380,11 @@ static void note_code(const NvnShaderStage *s, uint64_t fp, const char *stage) {
 // addresses differ from run to run. Kept for the whole process (reboots included). prep_lock guards the tables.
 static pthread_mutex_t prep_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { uint64_t key; void *obj; } PrepEnt;
+#ifdef _WIN32
+static PrepEnt *effect_progs;
+static size_t effect_progs_cap, effect_progs_n;
+static _Atomic int effect_pending;
+#endif
 static PrepEnt *prep_progs, *prep_pipes, *prep_cs;  // program / pipeline / compute content key -> Prog / Pipe / CsProg
 static size_t prep_progs_cap, prep_pipes_cap, prep_cs_cap, prep_progs_n, prep_pipes_n, prep_cs_n;
 
@@ -2519,6 +2524,12 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         uint64_t vh = shader_stage_hash(&np->stages[0]), fh = shader_stage_hash(&np->stages[1]);
         uint64_t ck = prog_content_key(vh, fh, vkey, fkey);
         Prog *pp = vh && fh && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
+#ifdef _WIN32
+        if (!pp && vh && fh && !fkey->stencil_slots && !fkey->sint_slots) {
+            Prog *warm = PREP_GET(effect_progs, ck);
+            if (warm && atomic_load(&warm->state) == 1) pp = warm;
+        }
+#endif
         if (pp) {
             kv_set(&prog_kv, slot, h, pp);
             prog_fp_check(pp, np);
@@ -5434,16 +5445,20 @@ static VkDescriptorBufferInfo gfast_info(void) {
 // upper half. The draws that fell outside it still wrote the heap across PCIe, and every one of those stalls the GPU's
 // command front end 0.1-2 ms whatever its geometry: 22.8 such draws a frame, 10 ms of the 64x64 pass. 128 MB placed
 // 96 MB below covers the whole arena (0 slow draws, 0.42 ms a frame, 51.8 -> 57.2 fps). It costs 128 MB of
-// device-local memory, so it is only taken when the heap can spare 8 GB and maxStorageBufferRange allows it; the old
-// 64 / 16 otherwise. LARECOMP_XM_SIZE_MB / LARECOMP_XM_BELOW_MB override both. Like the placement, the size is settled
-// at the first session and does not change after it.
+// device-local memory. On smaller NVIDIA cards PLA can still cover both segments
+// with 96 MiB placed 76 MiB below the first buffer (Floaro Main Street, GTX 1660 SUPER).
+// LARECOMP_XM_SIZE_MB / LARECOMP_XM_BELOW_MB override the automatic choice.
 #define XM_SIZE_MB 64u
 #define XM_BELOW_MB 16u
+#define XM_PLA_SIZE_MB 96u
+#define XM_PLA_BELOW_MB 76u
+#define XM_PLA_MIN_FREE (1ull << 30)
 #define XM_BIG_SIZE_MB 128u
 #define XM_BIG_BELOW_MB 96u
 #define XM_BIG_MIN_FREE (8ull << 30)  // (device-local budget this process must have left to ask for 128 MB)
 #define XM_CHUNK 256ull
 static VkBuffer xm_buf;
+static bool xm_try_smaller;
 static VmaAllocation xm_mem;
 static uint64_t xm_lo;  // guest address of the mirror's first byte (0: not placed yet)
 static uint64_t xm_size = (uint64_t)XM_SIZE_MB << 20;   // the window (xm_window, at the first session)
@@ -5506,6 +5521,13 @@ static void xm_window(void) {
                 room = b[i].budget - b[i].usage;
         if (room >= XM_BIG_MIN_FREE && g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_BIG_SIZE_MB << 20))
             xm_size = (uint64_t)XM_BIG_SIZE_MB << 20, xm_below = (uint64_t)XM_BIG_BELOW_MB << 20;
+        else if (g_program_id == 0x01001f5010dfa000ull && g_vk.props.vendorID == 0x10de &&
+                 g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                 room >= XM_PLA_MIN_FREE && g_vk.props.limits.maxStorageBufferRange >= ((uint64_t)XM_PLA_SIZE_MB << 20)) {
+            xm_size = (uint64_t)XM_PLA_SIZE_MB << 20;
+            xm_below = (uint64_t)XM_PLA_BELOW_MB << 20;
+            xm_try_smaller = true;
+        }
     }
     if (xm_size > g_vk.props.limits.maxStorageBufferRange)  // (a device that reports less than the spec's floor)
         xm_size = (uint64_t)XM_SIZE_MB << 20, xm_below = (uint64_t)XM_BELOW_MB << 20;
@@ -5513,6 +5535,25 @@ static void xm_window(void) {
         xm_below = (uint64_t)XM_BELOW_MB << 20;
     LOG("[vk] transform feedback mirror: %llu MB, %llu MB below the first buffer\n",
         (unsigned long long)(xm_size >> 20), (unsigned long long)(xm_below >> 20));
+}
+
+// The mirror and the heap differ by a fixed offset. Keep their pending
+// copies sorted and merge touching or overlapping bytes only. Skinned meshes
+// often emit three adjacent streams in descending address order.
+static void xm_queue_range(uint64_t lo, uint64_t size) {
+    uint64_t hi = lo + size;
+    int first = xm_back_n;
+    while (first && xm_back[first - 1].srcOffset + xm_back[first - 1].size >= lo) first--;
+    int end = first;
+    while (end < xm_back_n && xm_back[end].srcOffset <= hi) {
+        VkBufferCopy r = xm_back[end++];
+        if (r.srcOffset < lo) lo = r.srcOffset;
+        if (r.srcOffset + r.size > hi) hi = r.srcOffset + r.size;
+    }
+    if (end != first + 1 && end < xm_back_n)
+        memmove(&xm_back[first + 1], &xm_back[end], (size_t)(xm_back_n - end) * sizeof *xm_back);
+    xm_back[first] = (VkBufferCopy){lo, xm_lo - gwin_base - gmem_lo + lo, hi - lo};
+    xm_back_n += 1 - (end - first);
 }
 
 // before a transform feedback draw: can its buffers all go to the mirror? (then they're marked written, and queued
@@ -5525,7 +5566,15 @@ static bool xm_prepare(void) {
                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &xm_buf, &xm_mem, NULL) != VK_SUCCESS) { xm_buf = VK_NULL_HANDLE; return false; }
+        VkResult allocated = vmaCreateBuffer(g_vk.vma, &bi, &ai, &xm_buf, &xm_mem, NULL);
+        if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY && xm_try_smaller && !xm_lo && !xm_written) {
+            xm_try_smaller = false;
+            bi.size = xm_size = (uint64_t)XM_SIZE_MB << 20;
+            xm_below = (uint64_t)XM_BELOW_MB << 20;
+            LOG("[vk] transform feedback mirror: retrying with 64 MiB\n");
+            allocated = vmaCreateBuffer(g_vk.vma, &bi, &ai, &xm_buf, &xm_mem, NULL);
+        }
+        if (allocated != VK_SUCCESS) { xm_buf = VK_NULL_HANDLE; return false; }
         if (!xm_written && !(xm_written = calloc((size_t)(xm_size / XM_CHUNK), sizeof *xm_written))) {
             vmaDestroyBuffer(g_vk.vma, xm_buf, xm_mem);  // (no room for the bookkeeping: the heap as before)
             xm_buf = VK_NULL_HANDLE, xm_mem = VK_NULL_HANDLE;
@@ -5547,25 +5596,18 @@ static bool xm_prepare(void) {
             return false;
         }
     }
+    // Reserve all four outputs before recording this draw. Never copy gaps
+    // between live ranges when the table fills: they may contain CPU data.
+    if (xm_back_n > (int)(sizeof xm_back / sizeof *xm_back) - 4) {
+        vk_end_pass();
+        xm_copy_back(vk_cmd());
+    }
     for (int b = 0; b < 4; b++) {
         if (!xfb_addr[b] || !xfb_size[b]) continue;
         uint64_t o = xfb_addr[b] - xm_lo;
         uint32_t now = (uint32_t)vk_frame_counter() + 1;
         for (uint64_t c = o / XM_CHUNK; c <= (o + xfb_size[b] - 1) / XM_CHUNK; c++) xm_written[c] = now;
-        int i = 0;
-        while (i < xm_back_n && !(xm_back[i].srcOffset == o && xm_back[i].size == xfb_size[b])) i++;
-        if (i == xm_back_n) {
-            if (xm_back_n == (int)(sizeof xm_back / sizeof *xm_back)) {  // (full: one range over them all)
-                uint64_t lo = xm_back[0].srcOffset, hi = lo + xm_back[0].size;
-                for (int k = 1; k < xm_back_n; k++) {
-                    if (xm_back[k].srcOffset < lo) lo = xm_back[k].srcOffset;
-                    if (xm_back[k].srcOffset + xm_back[k].size > hi) hi = xm_back[k].srcOffset + xm_back[k].size;
-                }
-                xm_back[0] = (VkBufferCopy){lo, xm_lo - gwin_base - gmem_lo + lo, hi - lo};
-                xm_back_n = 1;
-            }
-            xm_back[xm_back_n++] = (VkBufferCopy){o, xm_lo - gwin_base - gmem_lo + o, xfb_size[b]};
-        }
+        xm_queue_range(o, xfb_size[b]);
     }
     return true;
 }
@@ -5578,16 +5620,16 @@ static bool xm_lookup(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) 
     return true;
 }
 
+static void gfx_invalidate_xm(void);
+
 // the submission's end (outside any pass): what transform feedback wrote, to the heap
 static void xm_copy_back(VkCommandBuffer cb) {
     if (!xm_back_n || !xm_buf || !gmem_buf) { xm_back_n = 0; return; }
     vk_full_barrier(cb);
     rec_CmdCopyBuffer(cb, xm_buf, gmem_buf, (uint32_t)xm_back_n, xm_back);
     vk_full_barrier(cb);
+    gfx_invalidate_xm();
     xm_back_n = 0;
-    // (the heap now holds bytes the graphics device copy does not: a later draw whose ranges it already had must not
-    // read that copy without a fresh fill - the skinned vertices the next draws read are exactly this case)
-    gfx_fill_invalid();
 }
 
 // Only guest memory can receive simultaneous CPU edits. Disjoint private
@@ -5689,6 +5731,7 @@ static void gfast_prepare(VkCommandBuffer cb) {
 // different storage buffers don't split the render pass and flush on every draw)
 #define GFX_CACHE_MAX 64
 static struct { uint64_t lo, hi, off; } gfx_cache[GFX_CACHE_MAX];
+static int gfx_cp_n;                   // (copies computed but not yet recorded by gfast_gfx_emit)
 static int gfx_cache_n, gfx_want_cache_n;
 static uint64_t gfx_cursor, gfx_want_cursor;
 static uint64_t gfx_seq = ~0ull, gfx_gen;
@@ -5700,9 +5743,27 @@ static int gfx_back_n;
 static bool gfx_active;                    // (this draw reads through the copy: it filled it, or found it filled)
 static unsigned gfx_stat_copied, gfx_stat_skip, gfx_stat_reason[4], gfx_stat_invalid;  // (debug: LARECOMP_LOG_GFAST)
 
-// The heap changed under the copy (transform feedback wrote into it): the next draw's ranges are copied again, whatever
-// the cache says. Not a gfast_gen bump - that one also invalidates the compute path's fill, which has its own copy.
+// Compute may write through arbitrary pointers. Transform feedback has an
+// exact write set: retain disjoint graphics copies in the same submission.
+// Never recycle their storage here; earlier commands may still reference it.
 static void gfx_fill_invalid(void) { gfx_invalidated = true; gfx_stat_invalid++; }
+
+static void gfx_invalidate_xm(void) {
+    if (gfx_invalidated || !gfx_cache_n || gmem_lo || gfx_cp_n) {
+        gfx_fill_invalid();
+        return;
+    }
+    int keep = 0;
+    for (int i = 0; i < gfx_cache_n; i++) {
+        int j = 0;
+        while (j < xm_back_n && xm_back[j].dstOffset + xm_back[j].size <= gfx_cache[i].lo) j++;
+        if (j < xm_back_n && xm_back[j].dstOffset < gfx_cache[i].hi) continue;
+        if (keep != i) gfx_cache[keep] = gfx_cache[i];
+        keep++;
+    }
+    if (keep != gfx_cache_n) gfx_stat_invalid++;
+    gfx_cache_n = keep;
+}
 
 // (the copies in and out of gfast_buf, ordered against the shader reads that follow and the atomic writes that
 // precede. A full barrier here is a pipeline flush, and a pass of many small draws pays it once per draw: PLA's 64x64
@@ -5723,7 +5784,6 @@ static void gfx_dep(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAcces
 // -None-09553: inside vkCmdBeginRendering only framebuffer-space stages are allowed). NVIDIA tolerates both; Intel and
 // AMD need not, and validation flags them.
 static VkBufferCopy gfx_cp[GMAP_MAX];  // the map that fills gfast_buf: what a fill copied, and where
-static int gfx_cp_n;                   // (copies computed but not yet recorded by gfast_gfx_emit)
 
 static void gfast_gfx_want_stat(int reason) {  // (debug, LARECOMP_LOG_GFAST: is the fill skipped, and if not, why)
     static int on = -1;
@@ -6885,6 +6945,55 @@ static void prep_translate(void *arg) {
     for (PrepPipe *n; w; w = n) n = w->next, prep_job(prep_pipeline, w);  // (a failed program's: freed there)
 }
 
+// Copy exactly the bytes supplied by the caller. Streamed blobs can end
+// at the end of an IStorage buffer, so the translator's padding is ours.
+static Prog *prep_program(uint64_t vs, uint64_t fs, ShaderKey vk, ShaderKey fk,
+                          const ShaderBlob *vsb, const ShaderBlob *fsb) {
+    Prog *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->vkey = vk;
+    p->fkey = fk;
+    p->hash[0] = p->prep_vh = vs;
+    p->hash[1] = p->prep_fh = fs;
+    for (int s = 0; s < 2; s++) {
+        const ShaderBlob *b = s ? fsb : vsb;
+        p->cmax[s] = b->const_offset ? b->const_offset : 0x10000;
+        if (!b->code) continue;
+        void *d = calloc(1, (size_t)b->size + 0x100);
+        if (!d) { free((void *)(uintptr_t)p->code[0]); free(p); return NULL; }
+        p->code[s] = (uintptr_t)memcpy(d, b->code, b->size);
+    }
+    return p;
+}
+
+#ifdef _WIN32
+static void effect_build(void *arg) {
+    prep_translate(arg);
+    atomic_fetch_sub(&effect_pending, 1);
+}
+
+// The game's actual pipeline state is unknown until draw time. Only build
+// modules for the common floating-point variant. The draw must still match
+// its full program key, and never waits on speculative work.
+void renderer_warm_effect(uint64_t vs, uint64_t fs, const ShaderBlob stages[2]) {
+    if (atomic_load(&nworkers) < 2 || atomic_load(&effect_pending) >= 4) return;
+    ShaderKey vk = {.glsl = 1}, fk = {.glsl = 1};
+    uint64_t ck = prog_content_key(vs, fs, &vk, &fk);
+    pthread_mutex_lock(&prep_lock);
+    Prog *p = NULL;
+    if (effect_progs_n < 256 && atomic_load(&effect_pending) < 4 &&
+        !prep_get(prep_progs, prep_progs_cap, ck) && !prep_get(effect_progs, effect_progs_cap, ck)) {
+        p = prep_program(vs, fs, vk, fk, stages, stages + 1);
+        if (p) {
+            prep_put(&effect_progs, &effect_progs_cap, &effect_progs_n, ck, p);
+            atomic_fetch_add(&effect_pending, 1);
+        }
+    }
+    pthread_mutex_unlock(&prep_lock);
+    if (p) run_job(effect_build, p, NULL);
+}
+#endif
+
 bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlob *fsb) {
     if (r->kind == 'C') {
         uint64_t ck = cs_content_key(r->vs, r->local);
@@ -6909,19 +7018,8 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
     uint64_t ck = prog_content_key(r->vs, r->fs, &vkey, &fkey);
     Prog *p = PREP_GET(prep_progs, ck);
     if (!p) {
-        p = calloc(1, sizeof *p);
-        p->cmax[0] = vsb->const_offset ? vsb->const_offset : 0x10000;
-        p->cmax[1] = fsb->const_offset ? fsb->const_offset : 0x10000;
-        p->vkey = vkey;
-        p->fkey = fkey;
-        p->prep_vh = r->vs, p->prep_fh = r->fs;
-        p->hash[0] = r->vs, p->hash[1] = r->fs;
-        // (the game files' copies are gone after this call: the job gets its own, with blob_read's zero padding)
-        for (int s = 0; s < 2; s++) {
-            const ShaderBlob *b = s ? fsb : vsb;
-            void *d = b->code ? malloc(b->size + 0x100) : NULL;
-            if (d) p->code[s] = (uintptr_t)memcpy(d, b->code, b->size + 0x100);
-        }
+        p = prep_program(r->vs, r->fs, vkey, fkey, vsb, fsb);
+        if (!p) return false;
         PREP_PUT(prep_progs, ck, p);  // (failed ones too: the game then skips them as it would its own)
         prep_job(prep_translate, p);
     }

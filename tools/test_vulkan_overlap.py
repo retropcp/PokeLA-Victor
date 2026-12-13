@@ -13,7 +13,7 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'runtime/nvn/vulkan/exec.c').read_text()
 defer = source[source.index('static uint64_t overlap_defer('):source.index('\nuint64_t renderer_fence_seq(')]
 snap = source[source.index('#define SNAP_HALF'):source.index('// (debug) LARECOMP_LOG_BINDS=1:')]
-decide = source[source.index('#define VK_OVERLAP_DEFAULT'):source.index('static _Atomic uint64_t g_last_gpu_frame_ticks;')]
+decide = source[source.index('#define VK_OVERLAP_DEFAULT'):source.index('bool vk_overlap_state(void)')]
 assert 'VK_OVERLAP_DEFAULT 1' in decide, 'the default is on where the write watch is available (Beta 5)'
 assert 'static void snap_ring_import_tail(void);' in snap
 
@@ -68,6 +68,11 @@ decide_harness = r'''
 #include <string.h>
 #define HEAP_BASE 0x7240000000ull
 #define LOG(...) fprintf(stderr, __VA_ARGS__)
+// Exercise the default on a non-AMD GPU and a CPU with more than eight threads.
+enum { GPU_AUTO, GPU_ON, GPU_OVERLAP };
+static struct { int gpu_compat[3]; } g_settings;
+static struct { struct { int vendorID; } props; } g_vk;
+static int SDL_GetNumLogicalCPUCores(void) { return 12; }
 static int tracking = 1;
 static int pages_cpu_written(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
     assert(addr == HEAP_BASE && size == 4096 && !since); *now = 1; return tracking ? 0 : -1;
@@ -93,6 +98,14 @@ snap_harness = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <pthread.h>
+static struct { bool phys; } test_window;
+#define gwin() (&test_window)
+#define gwin_base HEAP_BASE
+static uint64_t gwin_max;
+#define GUEST_HI UINT64_MAX
+#define kernel_guest_mapped(a, b) 0
 typedef struct { uint64_t addr, size; } Range;
 static struct { Range sbuf[6][16]; } st;
 static uint8_t *heap_mem;
@@ -301,10 +314,13 @@ int main(int argc, char **argv) {
     uint64_t c4 = snap_storage(B, 2048, true);
     assert(c4 != c3 && ((uint8_t *)(uintptr_t)c4)[8] == 0x66);
     // 4. a range a draw reads as storage: a copy for good from its first use (no probe: the hash can't see the CPU
-    //    rewriting the same bytes), kept while unchanged, refreshed when changed; a compute bind takes the same copy
+    //    rewriting the same bytes), kept while unchanged, refreshed when changed. The first compute bind adds a pristine image.
     uint64_t c5 = snap_storage(C, 4096, false);
     assert(c5 != C && rs_tab[2].mode == RS_COPY && rs_tab[2].draw_bound);
-    assert(snap_storage(C, 4096, true) == c5);
+    uint64_t draw_only = c5;
+    c5 = snap_storage(C, 4096, true);
+    assert(c5 != C && c5 != draw_only && rs_tab[2].pristine == c5 + 4096);
+    assert(!memcmp((void *)(uintptr_t)c5, (void *)(uintptr_t)draw_only, 4096));
     frame++;
     assert(snap_storage(C, 4096, false) == c5 && snap_storage(C, 4096, true) == c5);
     frame++;
@@ -463,7 +479,7 @@ with tempfile.TemporaryDirectory(prefix='vulkan-overlap-') as temporary:
         cfile = temporary / f'{name}.c'
         cfile.write_text(harness)
         exe = temporary / (f'{name}.exe' if os.name == 'nt' else name)
-        subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
+        subprocess.run(shlex.split(os.environ.get('CC', 'clang')) + ['-std=gnu11', '-O1', '-UNDEBUG', '-pthread', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
                         str(cfile), '-o', str(exe)], check=True)
         env = dict(os.environ)
         env.pop('LARECOMP_OVERLAP_WATCH', None)

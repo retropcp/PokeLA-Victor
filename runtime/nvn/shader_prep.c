@@ -391,7 +391,7 @@ static bool off_get_or_add(uint64_t o, const uint8_t *code, uint32_t len, uint64
 }
 
 // One BNSH container at d[b..]: its shader programs' stage codes and (vs, fs) pairs. Every offset is checked against the container.
-static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file, uint8_t is_ptcl) {
+static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file, uint8_t is_ptcl, unsigned *budget) {
     if (b + 0x20 > n || memcmp(d + b + 0xC, "\xff\xfe", 2)) return;
     size_t fsz = rd32(d, b + 0x1C), first;
     if (fsz < 0x40 || b + fsz > n) return;
@@ -403,28 +403,62 @@ static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file, uint8_
     if (pvar >= fsz || nvar > (fsz - pvar) / 0x40) return;
     for (uint32_t v = 0; v < nvar; v++) {
         uint64_t pbin = rd64(d, b + pvar + (uint64_t)v * 0x40 + 0x10);  // variation: binary program
-        if (!pbin || pbin + 0x38 > fsz) continue;
+        if (!pbin || pbin > fsz - 0x38) continue;
+        if (budget) {
+            if (!*budget) return;
+            --*budget;
+        }
+        ShaderBlob stages[2] = {0};
         uint64_t vs_h = 0, fs_h = 0;
         bool has_geom_tess = false;
         for (int s = 0; s < 6; s++) {                                     // program: stage codes +8 (VS..CS)
             uint64_t pc = rd64(d, b + pbin + 8 + 8 * (uint64_t)s);
-            if (!pc || pc + 0x20 > fsz) continue;
+            if (!pc || pc > fsz - 0x20) continue;
             if (s >= 1 && s <= 3) has_geom_tess = true;
             uint64_t pctl = rd64(d, b + pc + 8), pcode = rd64(d, b + pc + 0x10);
             uint32_t csz = rd32(d, b + pc + 0x18);
-            if (pctl + 0x750 > fsz || pcode >= fsz || csz > fsz - pcode) continue;
+            if (pctl > fsz || fsz - pctl < 0x750 || pcode >= fsz || csz > fsz - pcode) continue;
             uint32_t coff = rd32(d, b + pctl + 0x700), cs = rd32(d, b + pctl + 0x6FC);
             if (!coff || coff > csz || cs > csz - coff) continue;
             uint32_t len = coff + cs;
             uint64_t h = 0;
-            if (off_get_or_add(b + pcode, d + b + pcode, len, &h))
+            if (budget) {
+                // Streaming is read-only. Never touch the indexer's scratch hash table.
+                if ((s != 0 && s != 4) || len > (256u << 10)) continue;
+                h = shader_code_hash(d + b + pcode, len);
+                stages[s == 4] = (ShaderBlob){d + b + pcode, len, NULL, coff, cs};
+            } else if (off_get_or_add(b + pcode, d + b + pcode, len, &h))
                 idx_add(h, file, (uint32_t)(b + pcode), len, coff, cs);
             if (s == 0) vs_h = h;
             else if (s == 4) fs_h = h;
         }
-        if (vs_h && !has_geom_tess) idx_prog_add(vs_h, fs_h, is_ptcl);
+        if (!budget) {
+            if (vs_h && !has_geom_tess) idx_prog_add(vs_h, fs_h, is_ptcl);
+            continue;
+        }
+#ifdef _WIN32
+        if (!vs_h || !fs_h || has_geom_tess) continue;
+        size_t j = prog_pair_hash(vs_h, fs_h) & (idx_pcap - 1);
+        while (idx_ptab[j].vs) {
+            if (idx_ptab[j].vs == vs_h && idx_ptab[j].fs == fs_h && idx_ptab[j].ptcl) {
+                renderer_warm_effect(vs_h, fs_h, stages);
+                break;
+            }
+            j = (j + 1) & (idx_pcap - 1);
+        }
+#endif
     }
 }
+
+#ifdef _WIN32
+static _Atomic bool stream_ready;
+void shader_stream_effect(const uint8_t *data, size_t size) {
+    if (!atomic_load(&stream_ready) || size > (8u << 20)) return;
+    unsigned budget = 16;
+    for (size_t i = 0; budget && i + 8 <= size; i += 8)
+        if (!memcmp(data + i, "BNSH\0\0\0\0", 8)) idx_bnsh(data, size, i, 0, 1, &budget);
+}
+#endif
 
 static void idx_file(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -440,7 +474,7 @@ static void idx_file(const char *path) {
         bool any = false;
         off_reset();
         for (size_t i = 0; i + 8 <= (size_t)n; i += 8)  // (containers are aligned)
-            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)n, i, file, is_ptcl); }
+            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)n, i, file, is_ptcl, NULL); }
         if (any) {
             idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
             idx_files[idx_nfiles++] = (IdxSrc){strdup(path), NULL, -1};
@@ -472,7 +506,7 @@ static void idx_nso(const char *path) {
             uint32_t file = (uint32_t)idx_nfiles;
             off_reset();
             for (size_t i = 0; ok && i + 8 <= size; i += 8)
-                if (!memcmp(seg + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(seg, size, i, file, 0); }
+                if (!memcmp(seg + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(seg, size, i, file, 0, NULL); }
             if (any) {
                 idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
                 idx_files[idx_nfiles++] = (IdxSrc){NULL, seg, -1};
@@ -530,7 +564,7 @@ static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *
         bool any = false;
         off_reset();
         for (size_t i = 0; i + 8 <= (size_t)size; i += 8)  // (containers are aligned)
-            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)size, i, file, is_ptcl ? 1 : 0); }
+            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)size, i, file, is_ptcl ? 1 : 0, NULL); }
         if (any) {
             idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
             idx_files[idx_nfiles++] = (IdxSrc){NULL, NULL, (long long)off};
@@ -939,7 +973,13 @@ void shader_prep_boot(const char *romfs) {
     extern int g_game_is_la;  // (runtime/rt.h)
     const char *e = getenv("LARECOMP_SHADER_PREP");
     if (g_game_is_la ? !(e && atoi(e)) : (e && !atoi(e))) return;
-    shader_prep_run(romfs, boot_progress, NULL);
+    bool prepared = shader_prep_run(romfs, boot_progress, NULL);
+#ifdef _WIN32
+    const char *stream = getenv("LARECOMP_STREAM_SHADERS");
+    atomic_store(&stream_ready, prepared && idx_pcap && (!stream || atoi(stream)));
+#else
+    (void)prepared;
+#endif
     if (boot_shown) {
         extern void menu_notice(const char *text, int seconds);
         menu_notice(UI_TR("Shaders ready.", "Shaders prontos."), 2);
