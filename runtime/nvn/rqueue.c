@@ -438,21 +438,8 @@ uint64_t rq_wait_item(uint64_t q) {
     if (q > q_enq) q = q_enq;
     wait_until(&cv_done, item_done, q, true, "fence (its list not translated yet)");
     gs = q_done >= q ? gpu_seq_of[q % RQ_HIST] : renderer_issued_seq();  // (gave up: whatever is queued)
-    // Snapshot the completion timestamp under the lock. A delayed wakeup
-    // can otherwise look like a long translation in the slow-frame log.
-    uint64_t done = q && q_done >= q && q_enq - q < RQ_HIST ? done_ns[q % RQ_HIST] : 0;
     pthread_mutex_unlock(&lock);
-    uint64_t end = plat_now_ns();
-    g_rq_wait_ns += end - t0;
-    if (end - t0 >= 25000000ull && done && done <= end) {
-        static __thread unsigned reports;
-        if (reports < 20) {
-            reports++;
-            uint64_t pending = done > t0 ? done - t0 : 0;
-            LOG("[rq] item %llu wait %.1f ms, %.1f ms pending, %.1f ms after completion\n",
-                (unsigned long long)q, (end - t0) / 1e6, pending / 1e6, (end - t0 - pending) / 1e6);
-        }
-    }
+    g_rq_wait_ns += plat_now_ns() - t0;
     return gs;
 }
 
