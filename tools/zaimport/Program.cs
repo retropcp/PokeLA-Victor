@@ -21,6 +21,7 @@ using Path = System.IO.Path;
 
 try
 {
+    if (args.Length == 3 && args[0] == "--nup") { Nup.Import(args[2], args[1]); return 0; }
     return Run(args);
 }
 catch (MissingKeyException e)  // (which key, and what to do about it: the players' most common problem)

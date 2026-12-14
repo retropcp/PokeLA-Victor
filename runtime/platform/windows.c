@@ -489,13 +489,18 @@ static void log_to_file_without_console(void) {
     const char *inherited = getenv("LASRECOMP_LOG_FILE");
     bool fresh = !inherited || !*inherited;
     HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    if (fresh && err && err != INVALID_HANDLE_VALUE && GetFileType(err) != FILE_TYPE_UNKNOWN) return;
+    if (fresh && !getenv("RECOMPLAUNCHER_DATA") && err && err != INVALID_HANDLE_VALUE && GetFileType(err) != FILE_TYPE_UNKNOWN) return;
     char dir[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, dir, sizeof dir);
     if (!n || n >= sizeof dir) return;
     char *slash = strrchr(dir, '\\');
     if (!slash) return;
     slash[1] = 0;
+    const char *managed = getenv("RECOMPLAUNCHER_DATA");
+    if (managed && *managed) {
+        if (strlen(managed) + 2 >= sizeof dir) return;
+        snprintf(dir, sizeof dir, "%s\\", managed);
+    }
     // Every log in the logs folder next to the program (2026-11-19: lasrecomp.log and the five session backups sat in
     // the program's own folder, beside play.log in logs\): the ones earlier versions left there are moved in once.
     {
@@ -595,6 +600,10 @@ static void log_to_file_without_console(void) {
 static void require_cpu(void) {
     __builtin_cpu_init();
     if (__builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt")) return;
+    if (getenv("LARECOMP_PREPARE_CLI")) {
+        fprintf(stderr, "PokeLA-Victor requires SSE4.2 and POPCNT.\n");
+        ExitProcess(1);
+    }
     MessageBoxA(NULL, "PokeLA-Victor needs a CPU with SSE4.2 (Intel Core i3/i5/i7 / 2008 or newer, AMD Bulldozer / 2011 or "
                 "newer).", "PokeLA-Victor", MB_ICONERROR | MB_OK);
     ExitProcess(1);
@@ -842,7 +851,7 @@ void plat_init(void) {
 #ifdef _WRITE_ABORT_MSG  // (MinGW's stdlib.h declares it with these flags)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
-    log_to_file_without_console();
+    if (!getenv("LARECOMP_PREPARE_CLI")) log_to_file_without_console();
     if (getenv("LARECOMP_SAMPLE")) CreateThread(NULL, 0, sampler_main, getenv("LARECOMP_SAMPLE"), 0, NULL);
     require_cpu();
     _fmode = _O_BINARY;  // fopen/open default to binary (the runtime's "r"/"w" files are binary or LF text)

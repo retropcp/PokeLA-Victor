@@ -302,7 +302,7 @@ void plat_system_info(PlatSysInfo *si) {
 }
 
 void plat_init(void) {
-    log_to_file_without_terminal();
+    if (!getenv("LARECOMP_PREPARE_CLI")) log_to_file_without_terminal();
     raise_open_file_limit();
     require_cpu();
 }

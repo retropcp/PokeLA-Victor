@@ -134,7 +134,7 @@ static bool writable(const char *dir) {
 
 static void fail(const char *msg) {
     fprintf(stderr, "%s\n", msg);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PLA Recomp", msg, NULL);
+    if (!getenv("LARECOMP_PREPARE_CLI")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PLA Recomp", msg, NULL);
     exit(1);
 }
 

@@ -275,7 +275,23 @@ static void log_startup_info(void) {
 }
 
 int main(int argc, char **argv) {
+    bool prepare = argc > 1 && !strcmp(argv[1], "--prepare");
+    if (prepare) setenv("LARECOMP_PREPARE_CLI", "1", 1);
+    const char *managed = getenv("RECOMPLAUNCHER_DATA");
+    bool has_managed_data = managed && *managed;
+    if (has_managed_data) {
+        if (strlen(managed) >= 1024 || setenv("LARECOMP_DATA_ROOT", managed, 1) != 0) return 1;
+    }
     plat_init();
+    if (prepare) {
+        extern int launcher_prepare(int argc, char **argv);
+        if (!has_managed_data) {
+            fprintf(stderr, "Set RECOMPLAUNCHER_DATA to the game data folder before setup.\n");
+            return 1;
+        }
+        rt_paths_init();
+        return launcher_prepare(argc, argv);
+    }
     log_startup_info();
     if (getenv("LARECOMP_REEXEC")) {  // (reserve_guest_space started this process again)
         const char *why = getenv("LARECOMP_REEXEC_WHY"), *n = getenv("LARECOMP_REEXEC");

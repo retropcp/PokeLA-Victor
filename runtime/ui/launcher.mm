@@ -144,7 +144,14 @@ static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 // vN.N.N above this build's LARECOMP_VERSION - the bottom bar then says "New version ... available", a link to its
 // release page. LARECOMP_NO_UPDATE_CHECK=1: no check. The in-place updater ("Update now": download the Windows zip and
 // swap the program's files) stays hidden until it is tested with this project's zips: LARECOMP_UPDATER=1 shows it.
-static bool updater_on(void) { const char *e = getenv("LARECOMP_UPDATER"); return e && atoi(e); }
+static bool managed_updates(void) {
+    const char *e = getenv("RECOMPLAUNCHER");
+    return e && !strcmp(e, "1");
+}
+static bool updater_on(void) {
+    const char *e = getenv("LARECOMP_UPDATER");
+    return !managed_updates() && e && atoi(e);
+}
 static void *update_thread(void *) {
     std::string body;
     if (const char *t = getenv("LARECOMP_UPDATE_TAGS")) {  // (test) "beta_2,v1.0.0": these releases, no network
@@ -593,6 +600,7 @@ static bool g_import_mode;                               // Z-A packages: the ba
 
 // zaimport (tools/zaimport, shipped as zaimport/zaimport.exe) writes <root>/exefs, romfs.bin, aoc/; its progress
 // lines ("progress <done> <total>") go to the bar, its last line is the reason when it fails
+static bool cli_setup;
 static bool import_packages(const std::vector<std::string> &pkgs, const std::string &keys, const std::string &title_keys,
                             std::string &err) {
     char tool[1100];
@@ -604,7 +612,7 @@ static bool import_packages(const std::vector<std::string> &pkgs, const std::str
     std::string log = g_root + "/import.log";
     std::vector<const char *> argv = {tool};
     if (!title_keys.empty()) argv.push_back("--title-keys"), argv.push_back(title_keys.c_str());
-    argv.push_back(keys.c_str());
+    argv.push_back(keys.empty() ? "--nup" : keys.c_str());
     argv.push_back(g_root.c_str());
     for (auto &p : pkgs) argv.push_back(p.c_str());
     argv.push_back(NULL);
@@ -632,6 +640,10 @@ static bool import_packages(const std::vector<std::string> &pkgs, const std::str
             if (pl && sscanf(pl, "progress %llu %llu", &d, &t) == 2) g_total = t, g_done = d;
         }
         if (r >= 0) break;
+        if (cli_setup && g_total) {
+            printf("progress %.4f Reading game files\n", 0.25 * (double)g_done / (double)g_total);
+            fflush(stdout);
+        }
         SDL_Delay(100);
     }
     fprintf(stderr, "[launcher] zaimport: exit %d, %s\n", r, last);
@@ -787,6 +799,10 @@ static bool build_cancelled(void) { return g_cancel_build.load(); }
 static bool g_copy_skipped;                  // (only the game code to build: the bar is all of that)
 static void setup_progress(uint64_t done, uint64_t) { g_done = g_phase_base + done; }
 static void build_progress(double f, const char *step) {
+    if (cli_setup) {
+        printf("progress %.4f %s\n", 0.25 + 0.74 * f, step ? step : "Building game code");
+        fflush(stdout);
+    }
     g_build_frac = (float)f;
     static const char *last;
     if (step != last) last = step, set_job(step);
@@ -816,6 +832,86 @@ static bool build_game_code(void) {
         else set_failure(FAIL_BUILD, gamebuild_killed() ? why : "");
     }
     return ok;
+}
+
+// RecompLauncher's temporary directory is on the same volume and cleaned
+// between attempts. Only publish a complete import to the persistent data root.
+extern "C" int launcher_prepare(int argc, char **argv) {
+    cli_setup = true;
+    auto fail = [](const std::string &why) {
+        fprintf(stderr, "%s\n", why.c_str());
+        return 1;
+    };
+    std::string game, update, prod, title;
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto read_arg = [&](const char *flag, std::string &value) {
+            if (arg == flag && i + 1 < argc) value = argv[++i];
+            else if (arg.find(std::string(flag) + "=") == 0) value = arg.substr(strlen(flag) + 1);
+            else return false;
+            return !value.empty();
+        };
+        if (!read_arg("--game", game) && !read_arg("--update", update) &&
+            !read_arg("--prod-keys", prod) && !read_arg("--title-keys", title))
+            return fail("Unknown setup option or missing path.");
+    }
+    const std::string root = "extracted";
+    auto valid = [&](const std::string &dir) {
+        uint8_t id[8];
+        const char *version = read_build_id(dir + "/exefs/main", id) ? build_version(id) : NULL;
+        return version && !strcmp(version, "1.1.1") && check_copied_files(dir).empty();
+    };
+    if (!valid(root)) {
+        if (game.empty()) return fail("Select your copy of Pokémon Legends: Arceus 1.1.1.");
+#ifdef _WIN32
+        const char *tmp = getenv("TEMP");
+#else
+        const char *tmp = getenv("TMPDIR");
+#endif
+        if (!tmp || !*tmp) return fail("No setup temporary directory.");
+        g_root = std::string(tmp) + "/pla-import";
+        if (g_root.size() > 950 || mkdir(g_root.c_str(), 0755))
+            return fail("Could not create the setup folder. Restart Easy Setup.");
+        puts("progress 0.01 Reading Pokémon Legends: Arceus");
+        fflush(stdout);
+        std::string ext = game.substr(game.find_last_of('.') + 1);
+        for (auto &c : ext) c = (char)tolower((unsigned char)c);
+        if (file_exists(game + "/exefs/main") && file_exists(game + "/romfs")) {
+            if (!update.empty()) return fail("Select an extracted folder with 1.1.1 already applied.");
+            if (!valid(game)) return fail("Select the extracted 1.1.1 folder containing exefs and romfs.");
+            if (!romfs_copy_tree((game + "/exefs").c_str(), (g_root + "/exefs").c_str(), NULL) ||
+                !romfs_copy_tree((game + "/romfs").c_str(), (g_root + "/romfs").c_str(), NULL))
+                return fail("Could not copy the game. Check the files and free space.");
+        } else {
+            std::vector<std::string> inputs{game};
+            if (ext == "nup") {
+                if (!update.empty()) return fail("Select a NUP containing the 1.1.1 update.");
+                prod.clear();
+                title.clear();
+            } else if (ext == "nsp" || ext == "xci") {
+                if (prod.empty() || title.empty()) return fail("Select prod.keys and title.keys for this game.");
+                if (!update.empty()) inputs.push_back(update);
+            } else return fail("Choose a NUP, XCI, NSP or an extracted game folder.");
+            std::string error;
+            if (!import_packages(inputs, prod, title, error)) return fail("Import failed. " + error);
+        }
+        if (!valid(g_root)) return fail("This port requires Pokémon Legends: Arceus with update 1.1.1.");
+        if (file_exists(root)) rmdir(root.c_str()); // only an empty directory
+        if (rename(g_root.c_str(), root.c_str()))
+            return fail("Could not install the game. Check for an existing incomplete extracted folder.");
+    }
+    g_root = root;
+    mkdir("mods", 0755);
+    if (gamelib_present(root.c_str())) {
+        puts("progress 1 Already built");
+        return 0;
+    }
+    puts("progress 0.25 Building game code");
+    fflush(stdout);
+    if (!build_game_code() || !gamelib_present(root.c_str()))
+        return fail("Could not build game code. Check the build log and free space.");
+    puts("progress 1 Ready to play");
+    return 0;
 }
 
 static void *extract_thread(void *) {
@@ -2364,7 +2460,7 @@ extern "C" void launcher_run(const char *root) {
     g_start_screen = 1;
     settings_load();
     static bool update_checked;  // (once per launch, not again after a "Title screen" reboot)
-    if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
+    if (!managed_updates() && !update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
         update_checked = true;
         pthread_t t;
         if (pthread_create(&t, NULL, update_thread, NULL) == 0) pthread_detach(t);
