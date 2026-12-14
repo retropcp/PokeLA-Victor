@@ -128,6 +128,46 @@ bool gamelib_present(const char *game_dir) {
     return false;
 }
 
+#ifdef _WIN32
+// The recompiled code spans hundreds of MiB. A first camera turn or action
+// can fault in dozens of scattered code pages on the game thread. Give
+// Windows a single opportunity to batch those reads before gameplay.
+// No second copy or locked working set. Windows can reclaim the pages.
+static void prefetch_game_code(HMODULE game) {
+    const char *opt = getenv("LARECOMP_CODE_PREFETCH");
+    MEMORYSTATUSEX mem = {.dwLength = sizeof mem};
+    if ((opt && !atoi(opt)) || !GlobalMemoryStatusEx(&mem) || mem.ullAvailPhys < (3ull << 30)) return;
+    typedef BOOL (WINAPI *PrefetchFn)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    PrefetchFn prefetch = (PrefetchFn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    if (!prefetch) return;
+    WIN32_MEMORY_RANGE_ENTRY ranges[32];
+    size_t count = 0, bytes = 0;
+    MEMORY_BASIC_INFORMATION info;
+    for (uintptr_t p = (uintptr_t)game; VirtualQuery((void *)p, &info, sizeof info) &&
+         info.AllocationBase == (void *)game; p += info.RegionSize) {
+        if (info.Type != MEM_IMAGE || info.State != MEM_COMMIT || info.Protect != PAGE_EXECUTE_READ) continue;
+        if (count == sizeof ranges / sizeof *ranges || info.RegionSize > (512u << 20) - bytes) return;
+        ranges[count++] = (WIN32_MEMORY_RANGE_ENTRY){info.BaseAddress, info.RegionSize};
+        bytes += info.RegionSize;
+    }
+    if (!count) return;
+    ULONGLONG start = GetTickCount64();
+    // The hint alone can leave pages on standby. Read each executable
+    // page once while the validated module is resident, before starting
+    // guest threads. Exclude writable, guard and non-code regions above.
+    if (!prefetch(GetCurrentProcess(), count, ranges, 0)) return;
+    SYSTEM_INFO sys;
+    GetSystemInfo(&sys);
+    for (size_t i = 0; i < count; i++) {
+        const volatile unsigned char *code = ranges[i].VirtualAddress;
+        for (size_t j = 0; j < ranges[i].NumberOfBytes; j += sys.dwPageSize)
+            (void)code[j];
+    }
+    LOG("[gamelib] warmed %zu MiB of game code in %llu ms\n", bytes >> 20,
+        (unsigned long long)(GetTickCount64() - start));
+}
+#endif
+
 static const GameLibTables *open_lib(const char *path, const char *want) {
 #ifdef _WIN32
     // Ensure the application directory is in the DLL search path
@@ -183,6 +223,9 @@ static const GameLibTables *open_lib(const char *path, const char *want) {
         snprintf(g_error, sizeof g_error, "%s was built for another version", path);
         return NULL;  // (left loaded: nothing of it runs)
     }
+#ifdef _WIN32
+    prefetch_game_code(h);
+#endif
     return t;
 }
 
