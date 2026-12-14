@@ -9,7 +9,11 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "nvn.h"
+#include "prep_pack.h"
 #include "shader_prep.h"
 #include "../settings.h"
 
@@ -685,7 +689,15 @@ static void idx_dir(const char *dir, int depth) {
 
 // The shader's code (+ its constants), read from the game files; NULL: not there
 static uint8_t *blob_read(const IdxEnt *e, ShaderBlob *b, FILE **files) {
-    uint8_t *d = calloc(1, (size_t)e->size + 0x100);  // (zero padding past the constants)
+    size_t size;
+    uint8_t *d = prep_pack_get(PACK_GAME, e->hash, &size, 0x100);
+    if (d && size == e->size) {
+        *b = (ShaderBlob){d, e->size, NULL, e->const_offset, e->const_size};
+        return d;
+    }
+    free(d);
+    d = calloc(1, (size_t)e->size + 0x100);
+    if (!d) return NULL;  // (zero padding past the constants)
     if (idx_files[e->file].mem) memcpy(d, idx_files[e->file].mem + e->off, e->size);
     else if (idx_files[e->file].rom_off >= 0) {
         if (fs_romfs_pread(d, e->size, (uint64_t)idx_files[e->file].rom_off + e->off) != (long long)e->size) { free(d); return NULL; }
@@ -694,6 +706,7 @@ static uint8_t *blob_read(const IdxEnt *e, ShaderBlob *b, FILE **files) {
         if (!*f && !(*f = fopen(idx_files[e->file].path, "rb"))) { free(d); return NULL; }
         if (fseek(*f, (long)e->off, SEEK_SET) || fread(d, 1, e->size, *f) != e->size) { free(d); return NULL; }
     }
+    prep_pack_put(PACK_GAME, e->hash, d, e->size, NULL, 0);
     *b = (ShaderBlob){d, e->size, NULL, e->const_offset, e->const_size};
     return d;
 }
@@ -728,9 +741,10 @@ bool shader_cache_write(const char *path, const void *data, size_t n) {
     ok &= fclose(f) == 0;
     if (ok) {
 #ifdef _WIN32
-        remove(path);  // (rename doesn't replace on Windows; a crash here loses the cache, never corrupts it)
-#endif
+        ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
         ok = rename(tmp, path) == 0;
+#endif
     }
     if (!ok) remove(tmp);
     return ok;
@@ -760,6 +774,8 @@ static double ms_now(void) {
 }
 
 static bool prep_run_locked(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel);
+#include "prep_pack.inc"
+
 bool shader_prep_run(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // (one run at a time: the index, the translator)
     pthread_mutex_lock(&one);
@@ -847,6 +863,7 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         return false;
     }
     double t_idx = ms_now() - t0;
+    pack_begin(idx_game_id());
     if (idx_n) {  // (the player's list of other game files - none yet, or an update: only what this game has)
         uint64_t game = idx_game_id();
         char *keep = NULL;
@@ -930,6 +947,7 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     }
     free(ptab);
     prep_throttle(progress, done, total, cancel, 0);
+    pack_end(!(cancel && *cancel));
     if (!(cancel && *cancel)) renderer_prepare_end();
     if (progress) progress(total + 1, total + 1);
     for (int i = 0; i < idx_nfiles; i++) if (files[i]) fclose(files[i]);

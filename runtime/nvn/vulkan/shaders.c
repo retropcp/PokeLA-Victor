@@ -1,11 +1,13 @@
 // GLSL -> SPIR-V (shaderc), descriptor layouts from the SPIR-V itself, translated NVN programs, built-in shaders.
 #include <pthread.h>
+#include <stdatomic.h>
 #include <shaderc/shaderc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
 #include "shaders.h"
+#include "../prep_pack.h"
 #include "../screen_filter.h"
 
 static bool enqueue_translation(uint64_t hash, const ShaderInfo *info);
@@ -250,7 +252,13 @@ static SpvMemEnt *spv_find_locked(uint64_t h) {
     return NULL;
 }
 
+static _Atomic unsigned spv_compiles, spv_files, spv_packed;
+void vk_shader_cache_report(void) {
+    LOG("[shader] SPIR-V since launch: %u compiled, %u from files, %u from startup pack\n",
+        atomic_load(&spv_compiles), atomic_load(&spv_files), atomic_load(&spv_packed));
+}
 static uint32_t *spv_compile_uncached(const char *src, int stage, const char *name, size_t *nwords) {
+    spv_compiles++;
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
@@ -311,11 +319,21 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     }
     pthread_mutex_unlock(&spv_mu);
 
-    uint32_t *out = cache_load(h, nwords);
+    size_t bytes;
+    uint32_t *out = prep_pack_get(PACK_SPIRV, h, &bytes, 0);
+    if (out && (bytes <= 20 || bytes % 4 || out[0] != 0x07230203)) { free(out); out = NULL; }
+    if (out) {
+        spv_packed++;
+        *nwords = bytes / 4;
+    } else {
+        out = cache_load(h, nwords);
+        if (out) spv_files++;
+    }
     if (!out) {
         out = spv_compile_uncached(src, stage, name, nwords);
         if (out) cache_store(h, out, *nwords);
     }
+    if (out) prep_pack_put(PACK_SPIRV, h, out, *nwords * 4, NULL, 0);
 
     if (e) {
         pthread_mutex_lock(&spv_mu);
@@ -536,6 +554,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec2 u = (gl_FragCoord.xy - pc.vp.xy) * pc.vp.zw;\n"
                "  if (pc.flags.w > 0.5) u.y = 1.0 - u.y;\n"
                "  vec2 t = pc.crop.xy + u * pc.crop.zw;\n"
+               // Keep the bilinear footprint inside the active image, away from padded rows and columns.
+               "  vec2 inset = 0.5 / vec2(textureSize(t_curr, 0));\n"
+               "  vec2 endUV = pc.crop.xy + pc.crop.zw;\n"
+               "  t = clamp(t, min(pc.crop.xy, endUV) + inset, max(pc.crop.xy, endUV) - inset);\n"
                "  vec3 c_curr = textureLod(t_curr, t, 0.0).rgb;\n"
                "  vec3 c_prev = textureLod(t_prev, t, 0.0).rgb;\n"
                "  if (pc.flags.z > 0.5) {\n"

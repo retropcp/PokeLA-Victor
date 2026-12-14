@@ -3301,7 +3301,24 @@ static uint64_t cache_key(const uint8_t *blob, size_t max_size, int stage, const
     return h ? h : 1;
 }
 
+#ifdef SHADER_TRANSLATOR_ID
+#include "../prep_pack.h"
+#endif
 static ShaderInfo *cache_load(uint64_t h) {
+#ifdef SHADER_TRANSLATOR_ID
+    size_t bytes;
+    ShaderInfo *cached = prep_pack_get(PACK_TRANSLATION, h, &bytes, 1);
+    if (cached && bytes > sizeof *cached && bytes - sizeof *cached < (64u << 20)) {
+        ShaderInfo *result = malloc(sizeof *result);
+        if (result) {
+            memcpy(result, cached, sizeof *result);
+            result->msl = strdup((const char *)(cached + 1));
+            if (result->msl) { free(cached); return result; }
+            free(result);
+        }
+    }
+    free(cached);
+#endif
     char path[64];
     snprintf(path, sizeof path, "cache/maxwell/%016llx.bin", (unsigned long long)h);
     FILE *f = fopen(path, "rb");
@@ -3314,6 +3331,10 @@ static ShaderInfo *cache_load(uint64_t h) {
     fclose(f);
     if (!ok) { free(info); free(src); return NULL; }
     src[len] = 0;
+#ifdef SHADER_TRANSLATOR_ID
+    info->msl = NULL;
+    prep_pack_put(PACK_TRANSLATION, h, info, sizeof *info, src, len);
+#endif
     info->msl = src;
     return info;
 }
@@ -3339,6 +3360,13 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     info = translate(blob, max_size, stage, key);
     if (h && info->msl && (!maxwell_cache_enqueue || !maxwell_cache_enqueue(h, info)))
         maxwell_cache_store_sync(h, info);
+#ifdef SHADER_TRANSLATOR_ID
+    if (h && info && info->msl) {
+        ShaderInfo header = *info;
+        header.msl = NULL;
+        prep_pack_put(PACK_TRANSLATION, h, &header, sizeof header, info->msl, strlen(info->msl));
+    }
+#endif
     return info;
 }
 

@@ -1075,7 +1075,7 @@ static void create_device(void) {
         }
         if (sz) {
             data = malloc(sz);
-            if (fread(data, 1, sz, fp) != sz) sz = 0;
+            if (!data || fread(data, 1, sz, fp) != sz) sz = 0;
         }
         fclose(fp);
     }
@@ -1105,7 +1105,7 @@ void vk_pipeline_cache_save(void) {
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz && sz != pcache_saved) {
         void *data = malloc(sz);
-        if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && shader_cache_write(PCACHE_FILE, data, sz)) {
+        if (data && vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && shader_cache_write(PCACHE_FILE, data, sz)) {
             char tag[512];
             pipeline_cache_tag(tag, sizeof tag);
             if (!shader_cache_tag_ok(PCACHE_TAG, tag)) shader_cache_tag_write(PCACHE_TAG, tag);
@@ -1998,6 +1998,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     if (pp_on) pp_t = SDL_GetTicksNS();
     static uint64_t prev_present_ns;
     uint64_t now_ns = SDL_GetTicksNS();
+    uint64_t fg_start = g_settings.framegen ? plat_now_ns() : 0;
     bool fg_active = false;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -2086,7 +2087,24 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)frame + 1 == win_shot;
 
-        fg_active = g_settings.framegen && !menu_is_open() && g_prev_frame_b && g_prev_frame_b->image && g_prev_frame_b != b;
+        static VkSwapchainKHR prev_chain;
+        static float prev_pv[8];
+        static uint64_t prev_frame;
+        extern bool audout_recovering(uint64_t now);
+        bool history = fg_start && !menu_is_open();
+        uint64_t period = g_settings.fps60 ? 16666667ull : 33333333ull;
+        uint64_t elapsed = now_ns - prev_present_ns;
+        // Never interpolate over a long stall, an output change, or a missed acquire.
+        // Under queue pressure leave this interval to the real frame and mixer.
+        fg_active = history && g_prev_frame_b && g_prev_frame_b != b && g_prev_frame_b->image &&
+                    prev_frame + 1 == frame && prev_chain == g_vk.swapchain && !memcmp(prev_pv, pv, sizeof pv) &&
+                    g_prev_frame_b->width == b->width && g_prev_frame_b->height == b->height &&
+                    g_prev_frame_b->format == b->format && g_prev_frame_b->sx == b->sx && g_prev_frame_b->sy == b->sy &&
+                    g_prev_frame_b->ax == b->ax && g_prev_frame_b->ay == b->ay &&
+                    elapsed < period * 2 && nd < period / 2 && !audout_recovering(now_ns);
+        prev_chain = g_vk.swapchain;
+        prev_frame = frame;
+        memcpy(prev_pv, pv, sizeof pv);
 
         if (fg_active) {
             // Frame Generation (2x: 30 -> 60, 60 -> 120): the in-between frame, with HUD Decoupling
@@ -2097,11 +2115,12 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
             menu_render_repeat((void *)cb);
             vk_frame_end(NULL);
 
-            // Temporal pacing between intermediate and base frame so display scans out both
-            uint64_t dt_half = (prev_present_ns > 0 && now_ns > prev_present_ns) ? (now_ns - prev_present_ns) / 2 : 8333333ull;
-            if (dt_half < 4000000ull) dt_half = 4000000ull;
-            if (dt_half > 16666667ull) dt_half = 16666667ull;
-            plat_sleep_until_ns(SDL_GetTicksNS() + dt_half);
+            // SDL ticks and the platform performance counter have different epochs.
+            // Charge acquire + recording to the half-frame budget. A synchronous
+            // renderer must return immediately to the simulation.
+            uint64_t half = (elapsed < period ? elapsed : period) / 2;
+            if (rq_on() && !audout_recovering(SDL_GetTicksNS()) && half >= 4000000ull)
+                plat_sleep_until_ns(fg_start + half);
 
             // Present base frame to the next swapchain image
             if (vk_frame_begin(black)) {
@@ -2117,10 +2136,11 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
             vk_frame_end(shot ? "build/window.png" : NULL);
         }
-        g_prev_frame_b = b;
+        g_prev_frame_b = history && prev_chain == g_vk.swapchain ? b : NULL;
         pp_mark(PP_OVERLAY);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) exit_after_shot();
     } else {
+        g_prev_frame_b = NULL;
         renderer_submit();
     }
     pp_mark(PP_END);

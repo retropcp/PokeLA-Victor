@@ -39,17 +39,26 @@ static bool xm_try_smaller;
 #define vmaGetHeapBudgets(vma, b) ((b)[0] = (VmaBudget){room_test, 0})
 """ + choose + window + queue + invalidate + r"""
 int main(int argc, char **argv) {
-    if (argc == 4) {
+    if (argc == 6) {
         g_program_id = 0x01001f5010dfa000ull;
-        g_vk.props.vendorID = 0x10de;
+        g_vk.props.vendorID = atoi(argv[4]);
         g_vk.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        g_vk.props.limits.maxStorageBufferRange = 128ull << 20;
+        g_vk.props.limits.maxStorageBufferRange = (uint64_t)atoi(argv[5]) << 20;
         room_test = (uint64_t)atoi(argv[1]) << 20;
         xm_size = (uint64_t)XM_SIZE_MB << 20;
         xm_below = (uint64_t)XM_BELOW_MB << 20;
         xm_window();
         CHECK(xm_size == ((uint64_t)atoi(argv[2]) << 20));
         CHECK(xm_below == ((uint64_t)atoi(argv[3]) << 20));
+        CHECK(xm_try_smaller == (g_vk.props.vendorID == 0x10de && atoi(argv[2]) > 64));
+        if (xm_try_smaller && atoi(argv[2]) == 128) {
+            xm_shrink();
+            CHECK(xm_try_smaller && xm_size == (96ull << 20) && xm_below == (76ull << 20));
+        }
+        if (xm_try_smaller) {
+            xm_shrink();
+            CHECK(!xm_try_smaller && xm_size == (64ull << 20) && xm_below == (16ull << 20));
+        }
         return 0;
     }
     // Three descending streams in a skinned draw. Leave the padding after them alone.
@@ -101,5 +110,10 @@ with tempfile.TemporaryDirectory() as folder:
     src.write_text(harness)
     subprocess.run(shlex.split(os.environ.get("CC", "clang")) + ["-std=c11", "-O2", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
-    for room, size, below in [(512, 64, 16), (4096, 96, 76), (8192, 128, 96)]:
-        subprocess.run([str(exe), str(room), str(size), str(below)], check=True, timeout=10)
+    for case in [
+        (1023, 64, 16, 0x10de, 128), (1024, 96, 76, 0x10de, 128),
+        (2047, 96, 76, 0x10de, 128), (2048, 128, 96, 0x10de, 128),
+        (4096, 96, 76, 0x10de, 96), (4096, 64, 16, 0x10de, 64),
+        (4096, 64, 16, 0x1002, 128), (8192, 128, 96, 0x1002, 128),
+    ]:
+        subprocess.run([str(exe), *map(str, case)], check=True, timeout=10)

@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <SDL3/SDL.h>
+#include <stdatomic.h>
 
 #include "../hle.h"
 #include "../settings.h"
@@ -1194,8 +1195,16 @@ RT_ON_RESET(audio_reset) {
 
 // Buffers are copied into an SDL stream and released once the stream has drained below its target, so the
 // stream plays the role of the hardware queue. Without a device, buffers are released in real time.
+// The renderer can yield the optional extra present to the mixer without
+// taking its lock or reading an SDL stream while the device is closing.
+static _Atomic uint64_t audio_recover_until;
+bool audout_recovering(uint64_t now) {
+    return now < atomic_load_explicit(&audio_recover_until, memory_order_relaxed);
+}
+
 static void *audout_thread(void *arg) {
     AudioOut *a = arg;
+    if (a->stream) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
     uint32_t ch = a->channels ? a->channels : 2;
     const int stream_frame_bytes = (int)(ch * sizeof(float));  // stream src_spec is SDL_AUDIO_F32
     int target = 0;
@@ -1230,7 +1239,10 @@ static void *audout_thread(void *arg) {
         if (a->wav && data) { fwrite((const void *)(uintptr_t)data, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         if (a->stream) {
             if (SDL_GetAudioStreamGain(a->stream) != 1.0f) SDL_SetAudioStreamGain(a->stream, 1.0f);
-            if (a->played && SDL_GetAudioStreamQueued(a->stream) <= 0) {
+            int queued = SDL_GetAudioStreamQueued(a->stream);
+            if (a->played && queued >= 0 && queued < target / 4)
+                atomic_store_explicit(&audio_recover_until, SDL_GetTicksNS() + 150000000ull, memory_order_relaxed);
+            if (a->played && queued <= 0) {
                 starved++, starved_total++;
                 lim.fade_in = 64;  // smooth 1.3 ms ramp-in after an underrun gap so recovery never clicks
             }

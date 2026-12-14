@@ -2,7 +2,7 @@ name: Build PokeLA-Victor (Windows & Linux)
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev-main]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +25,12 @@ jobs:
           persist-credentials: false
       - name: Test release metadata
         run: python3 tools/test_release.py
+      - name: Test shader cache persistence
+        run: |
+          cc -O2 -pthread tools/test_prep_pack.c -o "$RUNNER_TEMP/test-pack"
+          cd "$(mktemp -d)"
+          mkdir cache
+          "$RUNNER_TEMP/test-pack"
       - id: version
         run: echo "tag=$(python3 tools/stamp_release.py)" >> "$GITHUB_OUTPUT"
 
