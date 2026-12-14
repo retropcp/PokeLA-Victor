@@ -106,7 +106,7 @@ static const char *build_version(const uint8_t id[8]) {
 static bool build_is_za(const uint8_t id[8]) { return build_version(id) && memcmp(id, BUILD_ID, 8); }
 // The release tag this build is (also names the release files; Makefile / tools/bundle_macos.sh / make_dmg.sh read
 // it): PokeLA-Victor's v<major>.<minor>.<patch>.
-#define LARECOMP_VERSION "v1.0.0"
+#define LARECOMP_VERSION "v1.1.0"
 extern "C" const char *rt_version(void) { return LARECOMP_VERSION; }  // (runtime/main.c: the log's first line)
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }  // (the shader caches' tag)
 
@@ -3277,12 +3277,12 @@ extern "C" void launcher_run(const char *root) {
                 y += text(dl, F_H1, 40, x, y, C_TEXT, "PokeLA-Victor").y + 4;
                 y += text(dl, F_LABEL, 16, x, y, C_CORAL_HI,
                           (std::string("Version ") + tag_label(LARECOMP_VERSION, false)).c_str()).y + 18;
-                const char *about = "A PC port of Pokémon Legends: Arceus made by static recompilation: the game's code is "
-                                       "turned into native code for your PC, and the Switch's system and graphics are "
-                                       "rebuilt around it. Adapted from fabioschmidt01’s port (0.27.2), built on LAS Recomp by "
-                                       "Peiikai and its contributors, with Ryujinx as a reference.\n\nNo part of the game "
-                                       "is included: you bring your own dump and keys. Pokémon and Nintendo Switch are "
-                                       "trademarks of their owners; this project isn't affiliated with them.";
+                const char *about = "PokeLA-Victor is independently maintained by retropcp. It runs Pokémon Legends: Arceus "
+                                    "on PC by translating the original game code into native PC code.\n\n"
+                                    "This fork is based on the port by fabioschmidt01 (v0.27.2) with selected v0.27.3 fixes. "
+                                    "It builds on LAS Recomp by Peiikai and contributors, with Ryujinx as a reference.\n\n"
+                                    "Game files and keys are not included. Pokémon and Nintendo Switch are trademarks "
+                                    "of their respective owners. This project is not affiliated with the trademark owners.";
                 y += text(dl, F_BODY, 16, x, y, C_SOFT, about, w).y + 26;
                 if (button("##gh", "Project page (GitHub)", x, y, 0, 48, BTN_SECONDARY))
                     SDL_OpenURL(VICTOR_URL);

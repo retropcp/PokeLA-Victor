@@ -2,7 +2,7 @@
 
 <a href="https://github.com/retropcp/PokeLA-Victor"><img src="docs/icon/icon.svg" alt="PokeLA-Victor sunset emblem" width="144" height="144"></a>
 
-# PokeLA-Victor 1.0.0
+# PokeLA-Victor 1.1.0
 
 **Pokémon Legends: Arceus for Windows and Linux**
 
@@ -21,7 +21,7 @@ English edition · 30 and 60 FPS modes · Vulkan graphics
 
 PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC game. The first launch builds the game for your computer. After that, open the launcher to play, manage saves, change mods or adjust settings.
 
-This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) v0.27.2 with selected v0.27.3 fixes. The [credits](#contributions--credits) cover the projects and contributors behind the port.
+[retropcp](https://github.com/retropcp) independently maintains this fork of [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) v0.27.2 with selected v0.27.3 fixes. The [credits](#contributions--credits) cover the projects and contributors behind the port.
 
 > [!IMPORTANT]
 > **Bring your own legally dumped game files.** PokeLA-Victor does not distribute ROMs, game binaries, textures, models, or encryption keys. For standalone setup, provide your own Nintendo Switch dump (base game `.nsp`/`.xci` + **1.1.1** update `v262144`) and `prod.keys` (plus `title.keys` if required by your `.nsp`).
@@ -32,11 +32,14 @@ This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01
 
 - **Jubilife Village.** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
 - **Rain and snow.** The weather fixes address particles that hung in the air or stopped falling.
-- **Battles and new moves.** The game prepares more known effects ahead of time. A new effect can still stutter the first time you see it.
-- **Hard drives.** The game reads some files ahead of time and reuses more cached work to reduce waits on slower disks.
-- **New launcher and settings.** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu.
+- **First movement on Windows.** When enough memory is available, the game loads compiled code into memory before play. This can add a little startup time but reduces pauses when you first walk or turn the camera.
+- **Battles and new moves.** Startup now prepares more field and battle effects. You may still see a pause the first time you use an unfamiliar move.
+- **Shader caching.** The game groups shader files together for faster startup reads. Discovering a new effect no longer invalidates the whole startup cache.
+- **Hard drives.** On Windows, slow reads can trigger background loading of common files and audio during shader preparation. The game also reads ahead when streaming files.
+- **Frame pacing and audio.** The renderer does less work per draw. Frame generation checks previous frames before reusing them and backs off when audio starts running low.
+- **RecompLauncher.** [Easy Setup](#with-recomplauncher) supports installing your own game files, launching directly, managing updates, configuring settings and backing up saves.
+- **New launcher and settings.** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu. Settings now have more space around the controls.
 - **Updates.** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
-
 - **Game speed.** Movement, battle timers and effects account for frame time when switching between 30 and 60 FPS.
 - **Audio.** A fix for the title screen and quiet scenes reduces background hiss.
 - **Visual effects.** Battle callouts and area banners no longer show opaque rectangles where the background should be transparent.
@@ -128,7 +131,7 @@ Let setup finish compiling, then press **Play**. RecompLauncher manages updates 
 
 On Windows, close the game and extract the new ZIP over the previous folder. On Linux, replace the AppImage and make it executable. Keep your saves and settings. Back up your save folder before upgrading.
 
-For maintainers, [publishing a build](docs/releases.md) covers repository links, version numbers and the release workflow.
+Bug fixes for v1.1.0 will ship as v1.1.x releases. For maintainers, [publishing a build](docs/releases.md) covers repository links, version numbers and the release workflow.
 
 ## Contributions & Credits
 
