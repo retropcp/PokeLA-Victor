@@ -1,0 +1,469 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "retropcp/PokeLA-Victor",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your game (.nup, or .xci/.nsp with keys)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nup"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "xci",
+            "nsp"
+          ],
+          "requires": [
+            "prod",
+            "title",
+            "update"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "01001F5010DFA000"
+        ],
+        "nup_build_id": "aee8f150dda1b5a8"
+      },
+      "help": "Use version 1.1.1. A NUP or an extracted folder must already include the update."
+    },
+    {
+      "id": "update",
+      "role": "update",
+      "label": "1.1.1 update for an unpatched XCI or NSP",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prod",
+      "label": "Your Switch's prod.keys",
+      "role": "key",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "title",
+      "label": "Your Switch's title.keys",
+      "role": "key",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "PokeLA-Victor.exe",
+      "PokeLA-Victor-linux-x86_64.AppImage",
+      "AppRun"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--prod-keys={input:prod}",
+      "--title-keys={input:title}"
+    ],
+    "done": [
+      "{data}/extracted/exefs/main",
+      "{data}/extracted/recomp_state.ini"
+    ],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": [
+      "PokeLA-Victor.exe",
+      "PokeLA-Victor-linux-x86_64.AppImage",
+      "AppRun"
+    ],
+    "args": [
+      "--play"
+    ]
+  },
+  "config": [
+    {
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/larecomp.ini"
+        }
+      ],
+      "new": {
+        "aspect": "unlocked",
+        "fullscreen": "0",
+        "volume": "1.00",
+        "reverb": "1",
+        "movie_audio": "1",
+        "show_fps": "0",
+        "fps60": "1",
+        "fps60_lock": "1",
+        "aniso16": "1",
+        "dynamic_res": "off",
+        "tex_hd": "0",
+        "upscaler": "fsr1",
+        "antialias": "off",
+        "resolution": "match",
+        "video_recommended": "done",
+        "inv_keys": "1",
+        "dpad_move": "0",
+        "move_360": "0",
+        "blur_removal": "0",
+        "prompts": "auto",
+        "bind_pad_a": "south",
+        "bind_pad_b": "east",
+        "bind_pad_x": "west",
+        "bind_pad_y": "north",
+        "bind_key_a": "Return",
+        "bind_key_b": "Backspace",
+        "bind_key_plus": "P",
+        "bind_key_minus": "M",
+        "framegen": "0",
+        "hud_decoupling": "1"
+      },
+      "always": {
+        "video_recommended": "done"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "defaults": {
+        "fullscreen": "0"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "fullscreen": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "fullscreen": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "framerate",
+      "label": "Base frame rate",
+      "defaults": {
+        "fps60": "1",
+        "fps60_lock": "1"
+      },
+      "choices": [
+        {
+          "label": "30 FPS",
+          "set": {
+            "fps60": "0",
+            "fps60_lock": "0"
+          }
+        },
+        {
+          "label": "60 FPS with fallback",
+          "set": {
+            "fps60": "1",
+            "fps60_lock": "0"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "fps60": "1",
+            "fps60_lock": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "show_fps",
+      "label": "Show frame rate",
+      "defaults": {
+        "show_fps": "0"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "show_fps": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "show_fps": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "framegen",
+      "label": "Frame generation",
+      "defaults": {
+        "framegen": "0"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "framegen": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "framegen": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "hud_decoupling",
+      "label": "Keep HUD sharp",
+      "defaults": {
+        "hud_decoupling": "1"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "hud_decoupling": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "hud_decoupling": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "aniso16",
+      "label": "16× anisotropic filtering",
+      "defaults": {
+        "aniso16": "1"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "aniso16": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "aniso16": "1"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "antialias",
+      "label": "Anti-aliasing",
+      "defaults": {
+        "antialias": "off"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "antialias": "off"
+          }
+        },
+        {
+          "label": "SMAA",
+          "set": {
+            "antialias": "smaa"
+          }
+        }
+      ],
+      "group": "Video"
+    },
+    {
+      "id": "reverb",
+      "label": "Reverb",
+      "defaults": {
+        "reverb": "1"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "reverb": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "reverb": "1"
+          }
+        }
+      ],
+      "group": "Audio"
+    },
+    {
+      "id": "movie_audio",
+      "label": "Movie audio",
+      "defaults": {
+        "movie_audio": "1"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "movie_audio": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "movie_audio": "1"
+          }
+        }
+      ],
+      "group": "Audio"
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "defaults": {
+        "volume": "1.00"
+      },
+      "choices": [
+        {
+          "label": "0%",
+          "set": {
+            "volume": "0.00"
+          }
+        },
+        {
+          "label": "10%",
+          "set": {
+            "volume": "0.10"
+          }
+        },
+        {
+          "label": "20%",
+          "set": {
+            "volume": "0.20"
+          }
+        },
+        {
+          "label": "30%",
+          "set": {
+            "volume": "0.30"
+          }
+        },
+        {
+          "label": "40%",
+          "set": {
+            "volume": "0.40"
+          }
+        },
+        {
+          "label": "50%",
+          "set": {
+            "volume": "0.50"
+          }
+        },
+        {
+          "label": "60%",
+          "set": {
+            "volume": "0.60"
+          }
+        },
+        {
+          "label": "70%",
+          "set": {
+            "volume": "0.70"
+          }
+        },
+        {
+          "label": "80%",
+          "set": {
+            "volume": "0.80"
+          }
+        },
+        {
+          "label": "90%",
+          "set": {
+            "volume": "0.90"
+          }
+        },
+        {
+          "label": "100%",
+          "set": {
+            "volume": "1.00"
+          }
+        }
+      ],
+      "group": "Audio"
+    }
+  ],
+  "saves": [
+    "{data}/save"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{data}/extracted"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ],
+    "mods": [
+      {
+        "path": "{data}/mods"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "open": "mods"
+    }
+  ]
+}
