@@ -96,7 +96,10 @@
       "{data}/extracted/exefs/main",
       "{data}/extracted/recomp_state.ini"
     ],
-    "keeps_copy": true
+    "keeps_copy": true,
+    "env": {
+      "DOTNET_BUNDLE_EXTRACT_BASE_DIR": "{data}/cache/dotnet"
+    }
   },
   "start": {
     "program": [
@@ -106,7 +109,10 @@
     ],
     "args": [
       "--play"
-    ]
+    ],
+    "env": {
+      "DOTNET_BUNDLE_EXTRACT_BASE_DIR": "{data}/cache/dotnet"
+    }
   },
   "config": [
     {
@@ -175,6 +181,112 @@
         }
       ],
       "group": "Video"
+    },
+    {
+      "id": "resolution",
+      "label": "Render resolution",
+      "group": "Video",
+      "defaults": {
+        "resolution": "match"
+      },
+      "choices": [
+        {
+          "label": "Match window",
+          "set": {
+            "resolution": "match"
+          }
+        },
+        {
+          "label": "720p",
+          "set": {
+            "resolution": "720p"
+          }
+        },
+        {
+          "label": "1×",
+          "set": {
+            "resolution": "1x"
+          }
+        },
+        {
+          "label": "1.5×",
+          "set": {
+            "resolution": "1.5x"
+          }
+        },
+        {
+          "label": "2×",
+          "set": {
+            "resolution": "2x"
+          }
+        },
+        {
+          "label": "3×",
+          "set": {
+            "resolution": "3x"
+          }
+        },
+        {
+          "label": "4×",
+          "set": {
+            "resolution": "4x"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vsync",
+      "label": "Presentation",
+      "group": "Video",
+      "defaults": {
+        "vsync": "0",
+        "present_mode": "mailbox"
+      },
+      "choices": [
+        {
+          "label": "Low latency",
+          "set": {
+            "vsync": "0",
+            "present_mode": "mailbox"
+          }
+        },
+        {
+          "label": "VSync",
+          "set": {
+            "vsync": "1",
+            "present_mode": "fifo"
+          }
+        },
+        {
+          "label": "Immediate",
+          "set": {
+            "vsync": "2",
+            "present_mode": "immediate"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaling",
+      "group": "Video",
+      "defaults": {
+        "upscaler": "fsr1"
+      },
+      "choices": [
+        {
+          "label": "Bilinear",
+          "set": {
+            "upscaler": "bilinear"
+          }
+        },
+        {
+          "label": "AMD FSR 1",
+          "set": {
+            "upscaler": "fsr1"
+          }
+        }
+      ]
     },
     {
       "id": "framerate",
@@ -368,75 +480,14 @@
       "defaults": {
         "volume": "1.00"
       },
-      "choices": [
-        {
-          "label": "0%",
-          "set": {
-            "volume": "0.00"
-          }
-        },
-        {
-          "label": "10%",
-          "set": {
-            "volume": "0.10"
-          }
-        },
-        {
-          "label": "20%",
-          "set": {
-            "volume": "0.20"
-          }
-        },
-        {
-          "label": "30%",
-          "set": {
-            "volume": "0.30"
-          }
-        },
-        {
-          "label": "40%",
-          "set": {
-            "volume": "0.40"
-          }
-        },
-        {
-          "label": "50%",
-          "set": {
-            "volume": "0.50"
-          }
-        },
-        {
-          "label": "60%",
-          "set": {
-            "volume": "0.60"
-          }
-        },
-        {
-          "label": "70%",
-          "set": {
-            "volume": "0.70"
-          }
-        },
-        {
-          "label": "80%",
-          "set": {
-            "volume": "0.80"
-          }
-        },
-        {
-          "label": "90%",
-          "set": {
-            "volume": "0.90"
-          }
-        },
-        {
-          "label": "100%",
-          "set": {
-            "volume": "1.00"
-          }
-        }
-      ],
-      "group": "Audio"
+      "group": "Audio",
+      "slider": {
+        "key": "volume",
+        "min": 0,
+        "max": 3,
+        "step": 0.05,
+        "format": "%.2f"
+      }
     }
   ],
   "saves": [
@@ -465,5 +516,19 @@
       "label": "Open Mods Folder",
       "open": "mods"
     }
-  ]
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "vulkan": "1.2"
+      }
+    },
+    "linux": {
+      "glibc": "2.35",
+      "graphics": {
+        "vulkan": "1.2"
+      }
+    }
+  }
 }
