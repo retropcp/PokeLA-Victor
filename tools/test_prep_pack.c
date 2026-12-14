@@ -47,13 +47,18 @@ int main(void) {
     p = prep_pack_get(PACK_SPIRV, 12, &n, 0);
     assert(p && n == 4 && !memcmp(p, "abcd", 4));
     free(p);
+    // A newly learned effect appends to the pack without dropping previous entries.
+    prep_pack_put(PACK_SPIRV, 99, "new", 3, NULL, 0);
+    pack_end(true);
+    pack_begin(1);
+    assert(pack.count == 4 && pack_find(PACK_SPIRV, 99) && pack_find(PACK_GAME, 12));
     pack_end(true);
     FILE *f = fopen(PACK_PATH, "r+b");
     assert(f && !fseek(f, -1, SEEK_END));
     fputc(0, f);
     fclose(f);
     pack_begin(1);
-    assert(pack.count == 2 && !prep_pack_get(PACK_GAME, 12 + PACK_BUCKETS, &n, 0));
+    assert(pack.count == 3 && !prep_pack_get(PACK_SPIRV, 99, &n, 0));
     pack_end(false);
     remove(PACK_PATH);
     puts("Startup pack round trip, bounds, invalidation and corruption fallback passed.");

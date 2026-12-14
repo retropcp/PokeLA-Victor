@@ -848,12 +848,17 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     for (char *p = list; p && *p; p++) base_total += *p == '\n';
     for (char *p = seen; p && *p; p++) base_total += *p == '\n';
     if (progress) progress(0, base_total + 1);
+    static uint64_t source_game_id;
     if (!idx_n) {
         idx_dir(romfs, 0);
         idx_romfs(progress);
         char main_nso[1100];  // (<game files>/exefs/main, next to romfs/)
         snprintf(main_nso, sizeof main_nso, "%s/../exefs/main", romfs);
         idx_nso(main_nso);
+        // The player learns more effects in every area. They extend the lookup
+        // table, but must not invalidate the pack for the same game on reboot.
+        // Keep the old fallback for titles with no indexable source shaders.
+        source_game_id = idx_n ? idx_game_id() : 0;
         idx_store(SHADER_CODE_FILE);
     }
     if ((!list || !*list) && (!seen || !*seen) && !idx_pn) {
@@ -863,9 +868,9 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         return false;
     }
     double t_idx = ms_now() - t0;
-    pack_begin(idx_game_id());
+    uint64_t game = source_game_id ? source_game_id : idx_game_id();
+    pack_begin(game);
     if (idx_n) {  // (the player's list of other game files - none yet, or an update: only what this game has)
-        uint64_t game = idx_game_id();
         char *keep = NULL;
         if (seen && seen_game != game) {
             size_t n = 0;
