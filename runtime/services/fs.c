@@ -72,10 +72,14 @@ static uint64_t base_size(void) {
 
 #ifdef _WIN32
 // Default.pck interleaves thousands of short sound clips. On a slow drive
-// scattered 16 KiB reads can stall gameplay for several frames. After two slow
-// reads, cache the pack in RAM in order, on a separate low-priority handle.
+// scattered 16 KiB reads can stall gameplay for several frames. After slow
+// audio reads or a slow shader scan, warm it on a low-priority handle.
 // The game still reads the normal RomFS path, including patches and overlays.
+typedef struct { uint64_t start, end; } MoveSpan;
 static struct {
+    MoveSpan boot[128];
+    int count;
+    volatile LONG started;
     uint64_t start, size;
     uint8_t *data;
     volatile LONG slow_reads, stop, ready;  // published prefix in bytes, capped at 768 MiB
@@ -88,15 +92,38 @@ static bool sound_cache_room(void) {
     return GlobalMemoryStatusEx(&m) && m.ullAvailPhys > (2ull << 30) + sound_pack.size;
 }
 
+// Use the same low-priority reader for both jobs so they don't seek against
+// each other. These ranges only populate the OS cache. Overlays still win.
+static void warm_boot_files(HANDLE h) {
+    const DWORD block = 1u << 20;
+    void *buf = malloc(block);
+    if (!buf) return;
+    for (int i = 0; i < sound_pack.count; i++) {
+        MoveSpan span = sound_pack.boot[i];
+        LARGE_INTEGER at = {.QuadPart = (LONGLONG)span.start};
+        if (!SetFilePointerEx(h, at, NULL, FILE_BEGIN)) break;
+        while (span.start < span.end) {
+            if (InterlockedCompareExchange(&sound_pack.stop, 0, 0) || !sound_cache_room()) goto done;
+            uint64_t left = span.end - span.start;
+            DWORD want = left < block ? (DWORD)left : block, got;
+            if (!ReadFile(h, buf, want, &got, NULL) || got != want) goto done;
+            span.start += got;
+        }
+    }
+done:
+    free(buf);
+}
+
 static void *sound_cache_worker(void *arg) {
     HANDLE h = ReOpenFile((HANDLE)arg, GENERIC_READ,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     bool low = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    if (low && sound_pack.count) warm_boot_files(h);
     LARGE_INTEGER at = {.QuadPart = (LONGLONG)sound_pack.start};
     uint64_t left = sound_pack.size;
     const DWORD block = 1u << 20;
-    sound_pack.data = low ? malloc((size_t)left) : NULL;
+    sound_pack.data = low && sound_cache_room() ? malloc((size_t)left) : NULL;
     if (sound_pack.data && SetFilePointerEx(h, at, NULL, FILE_BEGIN)) {
         while (left && !InterlockedCompareExchange(&sound_pack.stop, 0, 0)) {
             if (!sound_cache_room()) break;
@@ -126,16 +153,12 @@ static bool sound_cache_read(void *dst, uint64_t n, uint64_t off) {
     return true;
 }
 
+static void sound_cache_start(bool cold);
+
 static void sound_cache_check(uint64_t off, uint64_t ns) {
     if (ns < 8000000 || off < sound_pack.start || off - sound_pack.start >= sound_pack.size ||
         InterlockedIncrement(&sound_pack.slow_reads) != 2) return;
-    const char *e = getenv("LARECOMP_AUDIO_PREFETCH");
-    if ((e && !atoi(e)) || !sound_cache_room()) return;
-    HANDLE base = (HANDLE)_get_osfhandle(g_base_fd);  // base_close joins before closing it
-    if (pthread_create(&sound_pack.thread, NULL, sound_cache_worker, base)) return;
-    sound_pack.running = true;
-    LOG("[fs] %.1f ms audio read, warming %llu MiB in the background\n", ns / 1e6,
-        (unsigned long long)(sound_pack.size >> 20));
+    sound_cache_start(false);
 }
 #endif
 
@@ -231,10 +254,63 @@ static RomFile *rom_files;
 static int rom_nfiles;
 static uint64_t rom_data_off;
 #ifdef _WIN32
+// Only snapshot offsets. The mount can release the path table before it joins
+// the reader. RomFS entries are already in disk order. Include short gaps to
+// avoid seeking once per small table, with a hard cap including those gaps.
+static uint64_t boot_ranges(void) {
+    static const char *const paths[] = {
+        "bin/archive/appli/system_resident.gfpak", "bin/archive/chara/data/cc/cc.gfpak",
+        "bin/archive/chara/data/pc.gfpak", "bin/archive/chara/data/pc/dressup_motion.gfpak",
+        "bin/archive/field/model/pack/collision.gfpak", "bin/archive/field/resident_release.gfpak",
+        "bin/archive/field/ride_pokemon.gfpak", "bin/chara/table/", "bin/chara/cc_value_list/",
+        "bin/event/", "bin/field/camera/", "bin/field/character/", "bin/field/search_item/",
+        "bin/field/env/demo/sd_standard/", "bin/haxe/release/battle/", "bin/haxe/release/event/simple",
+        "bin/message/English/common/", "bin/pml/", "bin/pokemon/data/"
+    };
+    uint64_t limit = base_size(), total = 0;
+    MoveSpan *last = NULL;
+    for (int i = 0; i < rom_nfiles; i++) {
+        const RomFile *f = &rom_files[i];
+        if (!f->size || f->off > limit || f->size > limit - f->off) continue;
+        size_t k = 0;
+        while (k < sizeof paths / sizeof *paths && strncmp(f->path, paths[k], strlen(paths[k]))) k++;
+        if (k == sizeof paths / sizeof *paths) continue;
+        bool merge = last && f->off >= last->end && f->off - last->end <= (64u << 10);
+        uint64_t end = f->off + f->size, bytes = end - (merge ? last->end : f->off);
+        if (bytes > (128u << 20) - total) continue;
+        if (!merge) {
+            if (sound_pack.count == sizeof sound_pack.boot / sizeof *sound_pack.boot) break;
+            last = &sound_pack.boot[sound_pack.count++];
+            last->start = f->off;
+        }
+        last->end = end;
+        total += bytes;
+    }
+    return total;
+}
+
+static void sound_cache_start(bool cold) {
+    const char *e = getenv("LARECOMP_AUDIO_PREFETCH");
+    if (g_base_fd < 0 || !sound_pack.size || (e && !atoi(e)) || !sound_cache_room() ||
+        InterlockedCompareExchange(&sound_pack.started, 1, 0)) return;
+    uint64_t bytes = cold ? boot_ranges() : 0;
+    HANDLE base = (HANDLE)_get_osfhandle(g_base_fd);
+    if (pthread_create(&sound_pack.thread, NULL, sound_cache_worker, base)) {
+        sound_pack.count = 0;
+        InterlockedExchange(&sound_pack.started, 0);
+        return;
+    }
+    sound_pack.running = true;
+    LOG("[fs] slow %s reads, warming %llu MiB startup files and %llu MiB audio in the background\n",
+        cold ? "shader scan" : "audio", (unsigned long long)(bytes >> 20),
+        (unsigned long long)(sound_pack.size >> 20));
+}
+
+void fs_warm_startup(void) { sound_cache_start(true); }
+
 // A battle sequence (ewNNN.wbin) precedes reads from the corresponding
 // particle directory. Give the HDD a head start without holding up IStorage.
 // Only the Windows file cache is warmed: all game reads still use romfs_read.
-typedef struct { uint64_t start, end; } MoveSpan;
 static MoveSpan move_spans[1000];
 static volatile LONG move_busy;
 typedef struct { HANDLE base; MoveSpan span; volatile LONG *busy; } MoveRead;
@@ -1376,7 +1452,12 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
             const char *path = entry ? entry->path : NULL;
             if (t1 - t0 >= 16000000) {
                 static unsigned slow;
-                if (__atomic_fetch_add(&slow, 1, __ATOMIC_RELAXED) < 40)
+                static uint64_t next_log;
+                // Keep sampling after the initial burst, including first-use actions.
+                uint64_t due = __atomic_load_n(&next_log, __ATOMIC_RELAXED);
+                if (__atomic_fetch_add(&slow, 1, __ATOMIC_RELAXED) < 40 ||
+                    (t1 >= due && __atomic_compare_exchange_n(&next_log, &due, t1 + 500000000,
+                                                              false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)))
                     LOG("[fs] slow read %.1f ms (%llu KiB) %s\n", (t1 - t0) / 1e6,
                         (unsigned long long)(size >> 10), path ? path : "RomFS metadata");
             }

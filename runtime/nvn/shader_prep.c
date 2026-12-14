@@ -551,6 +551,10 @@ static void idx_store(const char *path) {
 extern int fs_romfs_list(void (*cb)(const char *path, uint64_t off, uint64_t size, void *ud), void *ud);
 extern long long fs_romfs_pread(void *dst, uint64_t size, uint64_t off);
 static int idx_rom_read;
+#ifdef _WIN32
+extern void fs_warm_startup(void);
+#endif
+static double ms_now(void);
 static void (*idx_rom_prog)(int done, int total);
 static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *ud) {
     (void)ud;
@@ -561,7 +565,13 @@ static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *
     if (!want || size < 0x40 || size > (512u << 20)) return;
     uint8_t *d = malloc((size_t)size);
     if (!d) return;
+#ifdef _WIN32
+    double start = ms_now();
+#endif
     if (fs_romfs_pread(d, size, off) == (long long)size) {
+#ifdef _WIN32
+        if (size <= (1u << 20) && ms_now() - start >= 8.0) (*(int *)ud)++;
+#endif
         idx_rom_read++;
         if (idx_rom_prog && (idx_rom_read & 31) == 0) idx_rom_prog(0, 100);
         uint32_t file = (uint32_t)idx_nfiles;
@@ -579,7 +589,6 @@ static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *
 // Reading those ~2000 files out of the package takes ~30 s (first test, 2026-11-19), so what they hold is kept in
 // cache/shader_romfs_index.bin: which shaders, in which file, where - checked against the image's file table (every
 // file's place and size, mods included), and made again when that changes. Later starts read it in milliseconds.
-static double ms_now(void);
 #define ROM_INDEX_FILE "cache/shader_romfs_index.bin"
 #define ROM_INDEX_MAGIC "PLASIDX2"
 static uint64_t rom_key;
@@ -661,7 +670,12 @@ static void idx_romfs(void (*progress)(int done, int total)) {
     int first_file = idx_nfiles;
     double t0 = ms_now();
     idx_rom_prog = progress;
-    fs_romfs_list(idx_romfs_file, NULL);
+    int slow_reads = 0;
+    fs_romfs_list(idx_romfs_file, &slow_reads);
+#ifdef _WIN32
+    // Wait for the sequential scan to finish before sharing the disk.
+    if (slow_reads >= 8) fs_warm_startup();
+#endif
     idx_rom_prog = NULL;
     LOG("[shader] index: %zu shaders in %d of the game's %d files (%.0f ms, kept in " ROM_INDEX_FILE ")\n", idx_n - before,
         idx_rom_read, n, ms_now() - t0);

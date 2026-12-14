@@ -1255,8 +1255,11 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 if (t.id != g_shown_tab) g_shown_tab = t.id, g_page_fresh = true, g_page_focus_next = false;
                 g_tab = t.id;
                 ImGui::Spacing();
-                ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None,  // (the rest of the window: no hint line)
+                // Borderless children drop the style padding unless explicitly requested.
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24 * scale, 18 * scale));
+                ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
                                   ImGuiWindowFlags_NavFlattened);
+                ImGui::PopStyleVar();
                 if (g_page_focus_next) {  // (a page without option rows: its first control)
                     g_page_focus_next = false;
                     ImGui::SetKeyboardFocusHere();

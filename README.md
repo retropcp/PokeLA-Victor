@@ -8,7 +8,7 @@
 
 English edition · 30 and 60 FPS modes · Vulkan graphics
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://recomplauncher.com"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></a>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ·
 [![Latest release](https://img.shields.io/github/v/release/retropcp/PokeLA-Victor?label=release)](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
@@ -16,13 +16,6 @@ English edition · 30 and 60 FPS modes · Vulkan graphics
 [Report an Issue](https://github.com/retropcp/PokeLA-Victor/issues)
 
 </div>
-
-## Play with RecompLauncher
-
-Use a build that includes `recomplauncher.json`. For a development build, extract it and select **Add a build** in RecompLauncher’s developer tools. In Easy Setup, select your own **Pokémon Legends: Arceus 1.1.1** copy. Choose a .nup with the update included, an extracted folder containing exefs and romfs with the update applied, or a .xci/.nsp plus your prod.keys, title.keys and the update NSP if needed.
-
-Let setup finish compiling, then press **Play**. RecompLauncher manages updates and keeps your settings, saves, mods and logs in `recompdata/` inside the installation. Your standalone saves stay separate. Use **Open Mods Folder** for mods or **F1** in game for additional settings.
-
 
 ---
 
@@ -97,12 +90,20 @@ In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went f
 
 ## Quick Start
 
+### Standalone
+
 1. Download the latest build from [Releases](https://github.com/retropcp/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
 2. Extract it into a writable folder (outside protected system directories).
 3. Have your legal game dump ready: base `.nsp`/`.xci`, **1.1.1** update `.nsp`, and `prod.keys` (plus `title.keys` if needed).
 4. Launch `PokeLA-Victor.exe` (or the Linux `.AppImage`).
 5. Select your game files / keys in the launcher and let the **one-time** native AOT build complete.
 6. Click **Play game**. Press **F1** (or **Esc** / **Minus+Plus**) anytime to configure Video, Controls, Audio, and Cheats.
+
+### With RecompLauncher
+
+Use a build that includes `recomplauncher.json`. For a development build, extract it and select **Add a build** in RecompLauncher’s developer tools. In Easy Setup, select your own **Pokémon Legends: Arceus 1.1.1** copy. Choose a .nup with the update included, an extracted folder containing exefs and romfs with the update applied, or a .xci/.nsp plus your prod.keys, title.keys and the update NSP if needed.
+
+Let setup finish compiling, then press **Play**. RecompLauncher manages updates and keeps your settings, saves, mods and logs in `recompdata/` inside the installation. Your standalone saves stay separate. Use **Open Mods Folder** for mods or **F1** in game for additional settings.
 
 ---
 
