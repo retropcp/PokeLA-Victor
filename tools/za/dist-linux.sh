@@ -91,6 +91,8 @@ mkdir -p "$D/docs" && cp docs/XBOX-ATTACK-LAYOUT.md "$D/docs/"
 # sync_bundled_prompts), where the game reads them; missing before, so Linux showed the Switch's letters
 [ -d textures/prompts ] && mkdir -p "$D/textures" && cp -R textures/prompts "$D/textures/"
 cp tools/za/za-default.ini "$D/za-default.ini"  # (not larecomp.ini: the data folder holds the player's own)
+cp recomplauncher.json "$APPDIR/"
+cp docs/ZstdSharp-LICENSE.txt "$D/"
 cp tools/linux/AppRun "$APPDIR/" && chmod +x "$APPDIR/AppRun"
 cat > "$APPDIR/pokelrecomp.desktop" <<EOF
 [Desktop Entry]
@@ -145,3 +147,5 @@ rm -f "$OUT"
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$ARCH build/linux/src/appimagetool-x86_64.AppImage --no-appstream \
     --runtime-file build/linux/src/runtime-x86_64 "$APPDIR" "$OUT"
 ls -la "$OUT"
+# The same portable AppDir, for launchers that install a plain folder.
+tar -C "$APPDIR" -czf "${OUT%.AppImage}.tar.gz" .
