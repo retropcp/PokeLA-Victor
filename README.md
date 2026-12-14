@@ -8,12 +8,21 @@
 
 English edition · 30 and 60 FPS modes · Vulkan graphics
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ·
 [![Latest release](https://img.shields.io/github/v/release/retropcp/PokeLA-Victor?label=release)](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
 [Download](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
 [Report an Issue](https://github.com/retropcp/PokeLA-Victor/issues)
 
 </div>
+
+## Play with RecompLauncher
+
+Use a build that includes `recomplauncher.json`. For a development build, extract it and select **Add a build** in RecompLauncher’s developer tools. In Easy Setup, select your own **Pokémon Legends: Arceus 1.1.1** copy. Choose a .nup with the update included, an extracted folder containing exefs and romfs with the update applied, or a .xci/.nsp plus your prod.keys, title.keys and the update NSP if needed.
+
+Let setup finish compiling, then press **Play**. RecompLauncher manages updates and keeps your settings, saves, mods and logs in `recompdata/` inside the installation. Your standalone saves stay separate. Use **Open Mods Folder** for mods or **F1** in game for additional settings.
+
 
 ---
 
@@ -22,7 +31,7 @@ PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC
 This is an independent fork of [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) v0.27.2 with selected v0.27.3 fixes. The [credits](#contributions--credits) cover the projects and contributors behind the port.
 
 > [!IMPORTANT]
-> **Bring your own legally dumped game files.** PokeLA-Victor does not distribute ROMs, game binaries, textures, models, or encryption keys. You must provide your own Nintendo Switch dump (base game `.nsp`/`.xci` + **1.1.1** update `v262144`) and `prod.keys` (plus `title.keys` if required by your `.nsp`).
+> **Bring your own legally dumped game files.** PokeLA-Victor does not distribute ROMs, game binaries, textures, models, or encryption keys. For standalone setup, provide your own Nintendo Switch dump (base game `.nsp`/`.xci` + **1.1.1** update `v262144`) and `prod.keys` (plus `title.keys` if required by your `.nsp`).
 
 ---
 
@@ -135,13 +144,13 @@ PokeLA-Victor builds on work from the static recompilation and Pokémon emulatio
   - **[yande111](https://github.com/yande111)** — Device-local `gfast` buffer copy architecture, transform feedback mirroring, and GPU profiling improvements.
   - **[witcliff-byte](https://github.com/witcliff-byte)** — NVN alpha-test comparison follow-ups (`#26` / `#52`).
   - All upstream contributors to **LAS Recomp**, **PokeZ-ARecomp**, and **PokeL-ARecomp** (including `huangjianqin`, `Primož Ocepek`, `Felipe Dias`, `Atterax`, and community testers).
-- **Dependencies & References**: **[LibHac](https://github.com/Thealexbarney/LibHac)** (Thealexbarney), **[Ryujinx](https://github.com/Ryujinx/Ryujinx)** (hardware & HLE reference), SDL3, FFmpeg, Dear ImGui, Vulkan Memory Allocator (VMA), Shaderc, XeGTAO, AMD FidelityFX, Intel XeSS, Zig, and LLVM/Clang.
+- **Dependencies & References**: **[ZstdSharp](https://github.com/oleg-st/ZstdSharp)** (NUP decompression), **[LibHac](https://github.com/Thealexbarney/LibHac)** (Thealexbarney), **[Ryujinx](https://github.com/Ryujinx/Ryujinx)** (hardware & HLE reference), SDL3, FFmpeg, Dear ImGui, Vulkan Memory Allocator (VMA), Shaderc, XeGTAO, AMD FidelityFX, Intel XeSS, Zig, and LLVM/Clang.
 
 ---
 
 ## License
 
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file as-is for full terms (`Copyright (c) 2026 Peiikai`).
+PokeLA-Victor is available under the [MIT License](LICENSE). RetroPCP maintains this fork. The license preserves Peiikai’s original copyright notice.
 
 > [!NOTE]
 > The MIT License covers this project's own source code. It does not cover *Pokémon Legends: Arceus* or any Nintendo / Game Freak / The Pokémon Company intellectual property, nor third-party libraries in `third_party/`, which retain their respective licenses. This fan-made preservation and research project is not affiliated with or endorsed by Nintendo, Game Freak, Creatures Inc., or The Pokémon Company.
