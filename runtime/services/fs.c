@@ -237,7 +237,7 @@ static uint64_t rom_data_off;
 typedef struct { uint64_t start, end; } MoveSpan;
 static MoveSpan move_spans[1000];
 static volatile LONG move_busy;
-typedef struct { HANDLE base; MoveSpan span; } MoveRead;
+typedef struct { HANDLE base; MoveSpan span; volatile LONG *busy; } MoveRead;
 
 static int move_number(const char *p) {
     if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return -1;
@@ -260,7 +260,7 @@ static void move_index(uint64_t end) {
     }
 }
 
-static DWORD WINAPI move_worker(void *arg) {
+static DWORD WINAPI warm_read_worker(void *arg) {
     MoveRead *job = arg;
     HANDLE h = ReOpenFile(job->base, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
     CloseHandle(job->base);
@@ -280,9 +280,24 @@ static DWORD WINAPI move_worker(void *arg) {
         free(buf);
         CloseHandle(h);
     }
+    InterlockedExchange(job->busy, 0);
     free(job);
-    InterlockedExchange(&move_busy, 0);
     return 0;
+}
+
+static void queue_warm_read(MoveSpan span, volatile LONG *busy) {
+    if (InterlockedCompareExchange(busy, 1, 0)) return;
+    // Own the handle and offsets independently of the mount, even on reboot.
+    MoveRead *job = malloc(sizeof *job);
+    HANDLE self = GetCurrentProcess();
+    if (job && DuplicateHandle(self, (HANDLE)_get_osfhandle(g_base_fd), self, &job->base, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        job->span = span;
+        job->busy = busy;
+        if (QueueUserWorkItem(warm_read_worker, job, WT_EXECUTEDEFAULT)) return;
+        CloseHandle(job->base);
+    }
+    free(job);
+    InterlockedExchange(busy, 0);
 }
 
 static void move_prefetch(const char *path) {
@@ -292,17 +307,8 @@ static void move_prefetch(const char *path) {
     int k = move_number(p);
     if (k < 0 || strcmp(p + 3, ".wbin") || !move_spans[k].end) return;
     const char *opt = getenv("LARECOMP_MOVE_PREFETCH");
-    if ((opt && !atoi(opt)) || InterlockedCompareExchange(&move_busy, 1, 0)) return;
-    // Own the handle and offsets independently of the mount, even on reboot.
-    MoveRead *job = malloc(sizeof *job);
-    HANDLE self = GetCurrentProcess();
-    if (job && DuplicateHandle(self, (HANDLE)_get_osfhandle(g_base_fd), self, &job->base, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        job->span = move_spans[k];
-        if (QueueUserWorkItem(move_worker, job, WT_EXECUTEDEFAULT)) return;
-        CloseHandle(job->base);
-    }
-    free(job);
-    InterlockedExchange(&move_busy, 0);
+    if (opt && !atoi(opt)) return;
+    queue_warm_read(move_spans[k], &move_busy);
 }
 #endif
 
@@ -1291,17 +1297,44 @@ static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
 
 // Path of the RomFS file containing image offset `off` (NULL if none).
 // the RomFS file holding image offset `off` (NULL: none), *base its start (optional)
-static const char *romfs_file_base(uint64_t off, uint64_t *base) {
+static const RomFile *romfs_entry(uint64_t off) {
     int lo = 0, hi = rom_nfiles - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
         if (off < rom_files[mid].off) hi = mid - 1;
         else if (off >= rom_files[mid].off + rom_files[mid].size) lo = mid + 1;
-        else { if (base) *base = rom_files[mid].off; return rom_files[mid].path; }
+        else return &rom_files[mid];
     }
     return NULL;
 }
+static const char *romfs_file_base(uint64_t off, uint64_t *base) {
+    const RomFile *file = romfs_entry(off);
+    if (file && base) *base = file->off;
+    return file ? file->path : NULL;
+}
 const char *romfs_file_at(uint64_t off) { return romfs_file_base(off, NULL); }
+
+#ifdef _WIN32
+// Only speculate on an observed sequential stream with a slow read. Stay
+// inside one base file, leave battle effects and the sound bank to their
+// own prefetchers, and never replace a game read or bypass an overlay.
+static void stream_ahead(const RomFile *file, uint64_t off, uint64_t n, uint64_t ns) {
+    static __thread uint64_t previous_end;
+    static volatile LONG busy;
+    uint64_t previous = previous_end;
+    previous_end = off + n;
+    if (!file || g_base_fd < 0 || previous != off || off == file->off || ns < 4000000 ||
+        n < 16384 || n > (1u << 20) || off - file->off >= file->size ||
+        n >= file->size - (off - file->off) || file->off == sound_pack.start ||
+        (ov_n && file->off >= ov[0].start) || !strncmp(file->path, "bin/effect/battle/", 18) ||
+        InterlockedCompareExchange(&move_busy, 0, 0)) return;
+    const char *opt = getenv("LARECOMP_STREAM_AHEAD");
+    if (opt && !atoi(opt)) return;
+    uint64_t left = file->size - (off - file->off) - n;
+    if (left > (512u << 10)) left = 512u << 10;
+    queue_warm_read((MoveSpan){off + n, off + n + left}, &busy);
+}
+#endif
 
 void romfs_file_read_hook(const char *path);
 
@@ -1339,7 +1372,17 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
             }
         }
         {
-            const char *path = romfs_file_at(off);
+            const RomFile *entry = romfs_entry(off);
+            const char *path = entry ? entry->path : NULL;
+            if (t1 - t0 >= 16000000) {
+                static unsigned slow;
+                if (__atomic_fetch_add(&slow, 1, __ATOMIC_RELAXED) < 40)
+                    LOG("[fs] slow read %.1f ms (%llu KiB) %s\n", (t1 - t0) / 1e6,
+                        (unsigned long long)(size >> 10), path ? path : "RomFS metadata");
+            }
+#ifdef _WIN32
+            if (n > 0) stream_ahead(entry, off, (uint64_t)n, t1 - t0);
+#endif
             static const char *last;
             if (path && path != last) {
                 last = path;
@@ -1348,8 +1391,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
                 move_prefetch(path);
                 static const char particle[] = "bin/effect/battle/particle/";
                 if (n > 0 && !strncmp(path, particle, sizeof particle - 1)) {
-                    uint64_t base;
-                    if (romfs_file_base(off, &base) && base == off)
+                    if (entry->off == off)
                         shader_stream_effect((const uint8_t *)(uintptr_t)b->addr, (size_t)n);
                 }
 #endif
