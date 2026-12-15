@@ -30,21 +30,21 @@ PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC
 
 ## Improvements
 
-- **Jubilife Village.** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
-- **Rain and snow.** The weather fixes address particles that hung in the air or stopped falling.
-- **First movement on Windows.** When enough memory is available, the game loads compiled code into memory before play. This can add a little startup time but reduces pauses when you first walk or turn the camera.
-- **Battles and new moves.** Startup now prepares more field and battle effects. You may still see a pause the first time you use an unfamiliar move.
-- **Shader caching.** The game groups shader files together for faster startup reads. Discovering a new effect no longer invalidates the whole startup cache.
-- **Hard drives.** On Windows, slow reads can trigger background loading of common files and audio during shader preparation. The game also reads ahead when streaming files.
-- **Frame pacing and audio.** The renderer does less work per draw. Frame generation checks previous frames before reusing them and backs off when audio starts running low.
-- **RecompLauncher.** [Easy Setup](#with-recomplauncher) supports installing your own game files, launching directly, managing updates, configuring settings and backing up saves.
-- **New launcher and settings.** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu. Settings now have more space around the controls.
-- **Updates.** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
-- **Game speed.** Movement, battle timers and effects account for frame time when switching between 30 and 60 FPS.
-- **Audio.** A fix for the title screen and quiet scenes reduces background hiss.
-- **Visual effects.** Battle callouts and area banners no longer show opaque rectangles where the background should be transparent.
-- **Full screen.** Windows is less likely to reset the display during full-screen play.
-- **Draw distance.** Choose Low, Standard, High or Ultra in the video settings.
+- **Jubilife Village:** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
+- **Rain and snow:** The weather fixes address particles that hung in the air or stopped falling.
+- **First movement on Windows:** When enough memory is available, the game loads compiled code into memory before play. This can add a little startup time but reduces pauses when you first walk or turn the camera.
+- **Delta-time game speed:** Movement, battle timers and effects account for frame time when switching between 30 and 60 FPS.
+- **Shader caching:** The game groups shader files together for faster startup reads. Discovering a new effect no longer invalidates the whole startup cache.
+- **Hard drives:** On Windows, slow reads can trigger background loading of common files and audio during shader preparation. The game also reads ahead when streaming files.
+- **Frame pacing and audio:** The renderer does less work per draw. Frame generation checks previous frames before reusing them and backs off when audio starts running low.
+- **RecompLauncher:** [Easy Setup](#with-recomplauncher) supports installing your own game files, launching directly, managing updates, configuring settings and backing up saves.
+- **New launcher and settings:** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu. Settings now have more space around the controls.
+- **Updates:** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
+- **Battles and new move effects:** Startup now prepares more field and battle effects. You may still see a pause the first time you use an unfamiliar move.
+- **Audio:** A fix for the title screen and quiet scenes reduces background hiss.
+- **Visual effects:** Battle callouts and area banners no longer show opaque rectangles where the background should be transparent.
+- **Full screen:** Windows is less likely to reset the display during full-screen play.
+- **Draw distance:** Choose Low, Standard, High or Ultra in the video settings.
 
 In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went from about 46 to 60 FPS after the animation buffer change. This compares two buffer settings in the same build. Results depend on hardware, camera angle and location. Busy scenes can still dip below 60 FPS.
 
@@ -154,7 +154,7 @@ PokeLA-Victor builds on work from the static recompilation and Pokémon emulatio
 
 ## License
 
-PokeLA-Victor is available under the [MIT License](LICENSE). RetroPCP maintains this fork. The license preserves Peiikai’s original copyright notice.
+PokeLA-Victor is available under the [MIT License](LICENSE). The license preserves Peiikai’s original copyright notice.
 
 > [!NOTE]
 > The MIT License covers this project's own source code. It does not cover *Pokémon Legends: Arceus* or any Nintendo / Game Freak / The Pokémon Company intellectual property, nor third-party libraries in `third_party/`, which retain their respective licenses. This fan-made preservation and research project is not affiliated with or endorsed by Nintendo, Game Freak, Creatures Inc., or The Pokémon Company.
