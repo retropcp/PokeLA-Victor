@@ -261,7 +261,8 @@ static uint64_t boot_ranges(void) {
     static const char *const paths[] = {
         "bin/archive/appli/system_resident.gfpak", "bin/archive/chara/data/cc/cc.gfpak",
         "bin/archive/chara/data/pc.gfpak", "bin/archive/chara/data/pc/dressup_motion.gfpak",
-        "bin/archive/field/model/pack/collision.gfpak", "bin/archive/field/resident_release.gfpak",
+        "bin/archive/field/model/pack/collision.gfpak", "bin/archive/field/model/pack/resident_bg_parts_model.gfpak",
+        "bin/archive/field/resident_release.gfpak",
         "bin/archive/field/ride_pokemon.gfpak", "bin/chara/table/", "bin/chara/cc_value_list/",
         "bin/event/", "bin/field/camera/", "bin/field/character/", "bin/field/search_item/",
         "bin/field/env/demo/sd_standard/", "bin/haxe/release/battle/", "bin/haxe/release/event/simple",

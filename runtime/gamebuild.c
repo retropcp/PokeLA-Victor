@@ -217,7 +217,9 @@ static PlatProc gen_spawn(const Tools *tl, Gen *g, const char *base, const char 
 static char g_blog[BLOG_LINES][200];
 static int g_blog_n, g_blog_head;  // (lines kept, the oldest one's slot)
 static uint64_t g_blog_t0;
+static _Atomic int g_build_eta_s = -1;
 static pthread_mutex_t g_blog_lock = PTHREAD_MUTEX_INITIALIZER;
+int gamebuild_eta_seconds(void) { return g_build_eta_s; }
 static void blog_reset(void) {
     pthread_mutex_lock(&g_blog_lock);
     g_blog_n = g_blog_head = 0;
@@ -366,6 +368,11 @@ typedef struct {
     char src[1100], obj[1100], tmp[1100], log[1100], stem[64], source_hash[65];
     unsigned long long bytes;
     uint64_t started;  // (plat_now_ns at its compile's start: the live log's time per file)
+    int kind;          // -1: unchecked, 0: normal, 1: cold giant (-O0), 2: hot giant (-O1)
+    bool dispatched;   // true once reused from cache or started compiling
+    bool is_entry;     // true for gamelib_entry (always compiled)
+    bool is_hot_var;   // cached from unit_variant (first function in HOT_GIANTS)
+    bool var_checked;
 } Unit;
 
 typedef struct {
@@ -379,6 +386,8 @@ static void add_unit(Units *us, const char *src, const char *work, const char *s
         us->u = (Unit *)realloc(us->u, sizeof *us->u * us->cap);
     }
     Unit *u = &us->u[us->n++];
+    memset(u, 0, sizeof *u);
+    u->kind = -1;
     snprintf(u->src, sizeof u->src, "%s", src);
     snprintf(u->obj, sizeof u->obj, "%s" SEP "%s.o", work, stem);
     snprintf(u->tmp, sizeof u->tmp, "%s" SEP "%s.o.tmp", work, stem);
@@ -430,7 +439,6 @@ static int giant_kind(const char *src) {
         if (!strcmp(name, HOT_GIANTS[i])) return 2;  // (also just under the limit: it can move with the code cheats)
     return defs == 1 && labels > limit ? 1 : 0;
 }
-static bool cold_giant(const char *src) { return giant_kind(src) == 1; }
 // The cache receipt's variant for a unit (build_cache_object): a hot giant's object compiled at -O0 by an older build
 // (before it was listed) doesn't validate and is compiled again at -O1.
 // Only the file's first function is looked at (a giant has its file to itself), so the cached files of a build aren't
@@ -470,10 +478,11 @@ static void add_cflags(Args *a, const Tools *t, bool giant) {
 
 static char g_full_id[GAMELIB_FULL_ID_SIZE];  // this build's library id (gamelib_full_id): GAMELIB_ID-<build ID>
 
-static PlatProc start_compile(const Tools *t, const Unit *u) {
+static PlatProc start_compile(const Tools *t, Unit *u) {
     Args a = {0};
     compiler(&a, t);
-    bool giant = cold_giant(u->src);
+    if (u->kind < 0) u->kind = giant_kind(u->src);
+    bool giant = u->kind == 1;
     add_cflags(&a, t, giant);
     // no debug info (zig cc adds it by default: a fifth of the compile time, and nothing reads it); -O0 in zig cc
     // also turns on its undefined-behaviour checks, whose runtime the game library doesn't link
@@ -497,6 +506,7 @@ static PlatProc start_compile(const Tools *t, const Unit *u) {
 // ------------------------------------------------------------------ the build
 bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size_t why_size) {
     uint64_t t0 = plat_now_ns();
+    g_build_eta_s = -1;
     blog_reset();
     blog_add("Build started");
     static bool registered;
@@ -620,12 +630,16 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
     bool tables[4] = {false};
     int next = 0, jobs = o->jobs < 1 ? 1 : o->jobs > 64 ? 64 : o->jobs;
     struct { PlatProc p; int unit; } run[64];
-    int nrun = 0;
+    int nrun = 0, hot_running = 0, dispatched = 0;
     int reused = 0, compiled = 0;
-    unsigned long long done_bytes = 0;
+    unsigned long long done_bytes = 0, reused_bytes = 0, comp_bytes = 0;
+    uint64_t comp_t0 = 0, eta_last_t = 0;
+    unsigned long long eta_last_b = 0;
+    double bps_ema = 0;
     double shown = 0;
     {
         add_unit(&units, t.entry, work, "gamelib_entry");
+        units.u[0].is_entry = true;
     }
     while (ok) {
         if (o->cancelled && o->cancelled()) {
@@ -714,23 +728,61 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         if (!ok) break;
         for (int k = 0; k < units.n; k++) written += units.u[k].bytes;
 
-        // compiles
-        while (nrun < jobs && next < units.n) {
-            Unit *u = &units.u[next];
-            int cached = build_cache_object(cache, u->stem, u->src, unit_variant(u->src), u->source_hash);
-            if (cached < 0) { snprintf(why, why_size, "A generated source file is missing or unreadable."); ok = false; break; }
-            if (cached && next != 0) { done_bytes += u->bytes; ++reused; ++next; continue; }
-            PlatProc p = start_compile(&t, &units.u[next]);
+        // Check newly queued units against cache once, and pick the largest waiting units first (LPT) so slow
+        // giants run early alongside smaller files instead of stalling alone at the end. Cap concurrent hot giants
+        // (-O1) at 2 to keep peak RAM safe on 12-16 GB machines running 10+ parallel jobs.
+        while (nrun < jobs && dispatched < units.n) {
+            int pick = -1, pick_fallback = -1;
+            for (int k = 0; k < units.n; k++) {
+                Unit *u = &units.u[k];
+                if (u->dispatched) continue;
+                if (!u->var_checked) {
+                    u->is_hot_var = unit_variant(u->src)[0] != 0;
+                    u->var_checked = true;
+                    int cached = build_cache_object(cache, u->stem, u->src, u->is_hot_var ? "+hot" : "", u->source_hash);
+                    if (cached < 0) { snprintf(why, why_size, "A generated source file is missing or unreadable."); ok = false; break; }
+                    if (cached && !u->is_entry) {
+                        u->dispatched = true;
+                        dispatched++;
+                        done_bytes += u->bytes;
+                        reused_bytes += u->bytes;
+                        ++reused;
+                        continue;
+                    }
+                }
+                if (u->is_hot_var && hot_running >= 2) {
+                    if (pick_fallback < 0 || u->bytes > units.u[pick_fallback].bytes) pick_fallback = k;
+                    continue;
+                }
+                if (pick < 0) pick = k;
+                else {
+                    bool u_prio = u->is_hot_var || u->is_entry;
+                    bool p_prio = units.u[pick].is_hot_var || units.u[pick].is_entry;
+                    if ((u_prio && !p_prio) || (u_prio == p_prio && u->bytes > units.u[pick].bytes)) pick = k;
+                }
+            }
+            if (!ok) break;
+            if (pick < 0) pick = (nrun == 0 ? pick_fallback : -1);
+            if (pick < 0) break;
+            Unit *u = &units.u[pick];
+            if (u->kind < 0) u->kind = giant_kind(u->src);
+            PlatProc p = start_compile(&t, u);
             if (!p) { snprintf(why, why_size, "the compiler didn't start"); ok = false; break; }
             u->started = plat_now_ns();
-            blog_add("compiling %s (%llu KB)%s", u->stem, u->bytes / 1024, cold_giant(u->src) ? " - big function, -O0" : *unit_variant(u->src) ? " - big hot function, optimised" : "");
-            run[nrun].p = p, run[nrun].unit = next++;
+            if (!comp_t0) comp_t0 = u->started;
+            u->dispatched = true;
+            dispatched++;
+            if (u->kind == 2) hot_running++;
+            blog_add("compiling %s (%llu KB)%s", u->stem, u->bytes / 1024, u->kind == 1 ? " - big function, -O0" : u->kind == 2 ? " - big hot function, optimised" : "");
+            run[nrun].p = p, run[nrun].unit = pick;
             nrun++;
         }
+        (void)next;
         for (int k = 0; k < nrun; k++) {
             int r = finished(run[k].p);
             if (r < 0) continue;
             Unit *u = &units.u[run[k].unit];
+            if (u->kind == 2 && hot_running > 0) hot_running--;
             if (r != 0 && g_quitting) { ok = false; break; }  // (quitting mid-build ended the compilers: not a failure)
             if (r != 0) {
                 char what[1200];
@@ -738,10 +790,11 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
                 snprintf(why, why_size, "the game code didn't compile");
                 helper_failed(what, r, u->log, why, why_size);
                 ok = false;
-            } else if (!build_cache_save_object(cache, u->stem, u->src, unit_variant(u->src), u->source_hash, why, why_size)) {
+            } else if (!build_cache_save_object(cache, u->stem, u->src, u->is_hot_var ? "+hot" : "", u->source_hash, why, why_size)) {
                 ok = false;
             } else {
                 ++compiled;
+                comp_bytes += u->bytes;
                 double el = (double)(plat_now_ns() - u->started) / 1e9;
                 if (el >= 20) blog_add("  %s done in %.0f s", u->stem, el);  // (the slow ones: the rest would flood it)
             }
@@ -749,13 +802,37 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
             run[k--] = run[--nrun];
         }
         if (!ok) break;
-        if (gens_done && next == units.n && nrun == 0) break;
+        if (gens_done && dispatched == units.n && nrun == 0) break;
 
         // progress: the generator's share (its functions written), the compiler's (bytes of C compiled, of an
         // estimate of all of it while the generator still writes)
         double est_total = gens_done ? (double)written : gen_frac > 0.02 ? (double)written / gen_frac : 0;
         double comp_frac = est_total > 0 ? (double)done_bytes / est_total : 0;
         if (comp_frac > 1) comp_frac = 1;
+        // ETA from actual compiled bytes (excluding reused cache hits and extraction time), blending overall
+        // compile throughput with a recent window so slow files push the estimate up accurately.
+        if (comp_t0 && compiled >= 6) {
+            uint64_t now_ns = plat_now_ns();
+            double comp_s = (double)(now_ns - comp_t0) / 1e9;
+            double rem_b = est_total > (double)done_bytes ? est_total - (double)done_bytes : 0;
+            if (comp_s >= 25.0 && comp_bytes > 0 && est_total > (double)reused_bytes) {
+                double avg_bps = (double)comp_bytes / comp_s;
+                if (!eta_last_t) { eta_last_t = now_ns; eta_last_b = comp_bytes; bps_ema = avg_bps; }
+                else if (now_ns - eta_last_t >= 15000000000ull) {
+                    double dt_w = (double)(now_ns - eta_last_t) / 1e9;
+                    double win_bps = (double)(comp_bytes - eta_last_b) / dt_w;
+                    if (win_bps > 0) bps_ema = bps_ema > 0 ? 0.65 * bps_ema + 0.35 * win_bps : win_bps;
+                    eta_last_t = now_ns;
+                    eta_last_b = comp_bytes;
+                }
+                double eff_bps = bps_ema > 0 ? 0.5 * avg_bps + 0.5 * bps_ema : avg_bps;
+                if (eff_bps > 1.0) {
+                    double eta = rem_b / eff_bps + (gens_done ? 0.0 : 20.0 * (1.0 - gen_frac)) + 15.0;  // (+ link margin)
+                    if (eta < 0) eta = 0;
+                    g_build_eta_s = (int)eta;
+                }
+            }
+        }
         // (an update that keeps the last build's pieces compiles little: generating the C is most of its time)
         double f = update ? 0.85 * gen_frac + 0.1 * comp_frac : 0.2 * gen_frac + 0.75 * comp_frac;
         double secs = (double)(plat_now_ns() - t0) / 1e9;
@@ -837,6 +914,7 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
     if (!ok && !cancelled) build_cache_failed(cache);
     free(units.u);
     build_cache_close(cache);
+    g_build_eta_s = -1;
     NOTE("reused %d objects, compiled %d objects\n", reused, compiled);
     NOTE("%s in %.0fs\n", ok ? "done" : cancelled ? "cancelled" : "failed", (double)(plat_now_ns() - t0) / 1e9);
     if (ok && o->progress) o->progress(1, "Finishing...");

@@ -22,6 +22,8 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *opts, char *why, s
 // The live build log (the start screen's "Show log"): the last lines of what the build is doing, oldest first, one per
 // line with the time since it started. Safe from any thread while gamebuild_run runs; returns the length written.
 size_t gamebuild_log_text(char *out, size_t cap);
+// Estimated seconds remaining during compilation (-1 while unknown / not yet reliable). Safe from any thread.
+int gamebuild_eta_seconds(void);
 // After a failed gamebuild_run: a helper was killed by a signal (e.g. out of memory); why then says so, for the player.
 bool gamebuild_killed(void);
 // The generator and the compiler are there (shipped builds; a source checkout with tools/venv and clang).

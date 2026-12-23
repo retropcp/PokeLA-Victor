@@ -817,11 +817,12 @@ static float extract_progress(void) {
 // Builds the game code from the copied files (a few minutes); false = failed (the job line says so)
 static bool build_game_code(void) {
     int cores = SDL_GetNumLogicalCPUCores(), ram_gb = SDL_GetSystemRAM() / 1024;
-    // Each compiler job needs ~2 GB RAM. Limit parallel jobs to prevent OOM termination:
-    int ram_jobs = ram_gb >= 4 ? (ram_gb - 2) / 2 : 1;
+    // Normal chunks use far less than 2 GB each; concurrent hot-giant (-O1) compiles are capped at 2 in gamebuild.c,
+    // so 16 GB / 12-thread CPUs can safely run 10 parallel jobs instead of idling 5 threads at 7.
+    int ram_jobs = ram_gb >= 6 ? (ram_gb * 2) / 3 : 1;
     int jobs = cores < ram_jobs ? cores : ram_jobs;
     if (jobs < 1) jobs = 1;
-    if (jobs > 10) jobs = 10;
+    if (jobs > 12) jobs = 12;
     GameBuildOpts o = {build_progress, jobs, build_cancelled};
     char why[256] = "";
     g_build_frac = 0;
@@ -2824,11 +2825,12 @@ extern "C" void launcher_run(const char *root) {
                     {   // the time since the click, and the button that opens the live log below
                         int el = (int)(ImGui::GetTime() - build_t0);
                         char tm[96];
-                        int n = snprintf(tm, sizeof tm, "%s %02d:%02d:%02d", "Time", el / 3600, el / 60 % 60, el % 60);
-                        // (the time left, from the bar's pace once it has moved a little: a rough guide, never shown below 1 min)
-                        if (f > 0.05f && f < 0.99f && el > 30) {
-                            int left = (int)(el * (1 - f) / f / 60) + 1;
-                            snprintf(tm + n, sizeof tm - n, "  ·  ~%d min left", left);
+                        int n = snprintf(tm, sizeof tm, "Time: %02d:%02d:%02d", el / 3600, el / 60 % 60, el % 60);
+                        int eta_s = (step == 1) ? gamebuild_eta_seconds() : -1;
+                        if (eta_s >= 60) {
+                            snprintf(tm + n, sizeof tm - n, "  ·  ~%d min left", (eta_s + 30) / 60);
+                        } else if (eta_s >= 0) {
+                            snprintf(tm + n, sizeof tm - n, "  ·  <1 min left");
                         }
                         ImVec2 ts = text_size(F_LABEL, 17, tm);
                         text(dl, F_LABEL, 17, x + w - 24 - ts.x, cy + 22, C_TEXT, tm);

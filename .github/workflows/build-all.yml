@@ -181,13 +181,18 @@ jobs:
           install -m 0644 "${src%.AppImage}.tar.gz" "${dst%.AppImage}.tar.gz"
           tar -xOzf "${dst%.AppImage}.tar.gz" ./recomplauncher.json | cmp - recomplauncher.json
 
-      - name: Upload Linux Artifact
+      - name: Upload Linux AppImage Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PokeLA-Victor-linux-x86_64
-          path: |
-            ${{ runner.temp }}/PokeLA-Victor-linux-x86_64.AppImage
-            ${{ runner.temp }}/PokeLA-Victor-linux-x86_64.tar.gz
+          name: PokeLA-Victor-linux-x86_64-AppImage
+          path: ${{ runner.temp }}/PokeLA-Victor-linux-x86_64.AppImage
+          if-no-files-found: error
+
+      - name: Upload Linux Tarball Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PokeLA-Victor-linux-x86_64-tarball
+          path: ${{ runner.temp }}/PokeLA-Victor-linux-x86_64.tar.gz
           if-no-files-found: error
 
   release:
@@ -208,10 +213,16 @@ jobs:
           name: PokeLA-Victor-windows-x64
           path: dist-release
 
-      - name: Download Linux Artifact
+      - name: Download Linux AppImage Artifact
         uses: actions/download-artifact@v4
         with:
-          name: PokeLA-Victor-linux-x86_64
+          name: PokeLA-Victor-linux-x86_64-AppImage
+          path: dist-release
+
+      - name: Download Linux Tarball Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PokeLA-Victor-linux-x86_64-tarball
           path: dist-release
 
       - name: Publish the Windows and Linux packages together

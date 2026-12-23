@@ -13,6 +13,8 @@ All notable user-facing changes in PokeLA-Victor v1.1.1 are listed here.
 ### Performance
 - **Narrowed per-frame Vulkan barriers** — Replaced full `ALL_COMMANDS` barriers in `post_pass_ex`, `post_process`, and `hdr_snapshot` with stage/access-scoped barriers so passes can overlap safely.
 - **Cached `LARECOMP_FPS` env lookup** — Avoids repeated `getenv()` calls inside `rt_pla_is_60fps()`.
+- **Faster first-time compilation** — Cached `giant_kind()` per file (avoids reading each `.c` file up to 4×), added largest-first (LPT) scheduling to eliminate idle tail cores, raised safe parallel jobs on 16 GB / 12-thread CPUs (7 → 10) while capping concurrent hot-giant `-O1` compiles at 2, and added `resident_bg_parts_model.gfpak` to HDD startup warm-up.
 
 ### Changed
 - **Discord Rich Presence branding** — Updated `DISCORD_APP_ID` to the PokeLA-Victor application ID alongside the existing **Get PokeLA-Victor** GitHub button (`https://github.com/retropcp/PokeLA-Victor`).
+- **Build timer & ETA** — Added colon to `Time: xx:xx:xx` and switched ETA to actual compiled-byte throughput with EWMA smoothing so remaining minutes stay realistic instead of staying artificially low.
