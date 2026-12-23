@@ -159,6 +159,18 @@ static bool font_has(const uint8_t *f, size_t len, uint32_t cp) {
 // lacked it (issue #45). A substitute without them is passed over for the next one.
 static bool font_usable(const uint8_t *f, size_t len) { return font_has(f, len, 0x20) && font_has(f, len, 0x25A1); }
 
+// TrueType outline check (Linux): the game's font engine crashes on CFF/OTF outlines ('OTTO'), so skip any font
+// that isn't a TrueType sfnt with a 'glyf' table.
+static bool font_is_truetype(const uint8_t *f, size_t len) {
+    if (len < 12) return false;
+    uint32_t ver = be32(f);
+    if (ver != 0x00010000u && ver != 0x74727565u) return false;  // TrueType / 'true'
+    uint32_t nt = (uint32_t)f[4] << 8 | f[5];
+    for (uint32_t i = 0; i < nt && 12 + 16 * (i + 1) <= len; i++)
+        if (!memcmp(f + 12 + 16 * i, "glyf", 4)) return true;
+    return false;
+}
+
 // The game's font engine sizes a font by its OS/2 usWinAscent + usWinDescent: 1.5 em for the console's UD Shin Go
 // (1158 + 378 of 1024 units) against the usual 1.0 em, so a substitute draws about 1.5x too large. Give it the console
 // font's values; its text then matches the console's size (checked against the real font on the file select screen).
@@ -183,9 +195,10 @@ static void match_switch_metrics(uint8_t *d, size_t len) {
     os2[76] = (uint8_t)(desc >> 8), os2[77] = (uint8_t)desc;  // usWinDescent
 }
 
-static int load_one_checked(const char *path, Font *ft, bool check);
-static int load_one(const char *path, Font *ft) { return load_one_checked(path, ft, false); }
-static int load_one_checked(const char *path, Font *ft, bool check) {
+static int load_one_req(const char *path, Font *ft, bool check, uint32_t req_cp);
+static int load_one_checked(const char *path, Font *ft, bool check) { return load_one_req(path, ft, check, 0); }
+static int load_one(const char *path, Font *ft) { return load_one_req(path, ft, false, 0); }
+static int load_one_req(const char *path, Font *ft, bool check, uint32_t req_cp) {
     size_t len;
     uint8_t *d = read_file(path, &len);
     if (!d) return 0;
@@ -202,9 +215,21 @@ static int load_one_checked(const char *path, Font *ft, bool check) {
         d = f0;
         len = l2;
     }
-    if (!console_font && !OS_FONTS_KNOWN) match_switch_metrics(d, len);  // (a .ttf of the console's own: already so)
+    if (!console_font && !OS_FONTS_KNOWN) {
+        if (check && !font_is_truetype(d, len)) {
+            LOG("[pl] %s: not a TrueType (glyf) font - skipped\n", path);
+            free(d);
+            return 0;
+        }
+        match_switch_metrics(d, len);  // (a .ttf of the console's own: already so)
+    }
     if (check && !font_usable(d, len)) {
         LOG("[pl] %s: no glyph for a space or \"\u25A1\" (U+25A1) - skipped\n", path);
+        free(d);
+        return 0;
+    }
+    if (check && req_cp && !font_has(d, len, req_cp)) {
+        LOG("[pl] %s: missing required glyph U+%04X - skipped\n", path, req_cp);
         free(d);
         return 0;
     }
@@ -216,6 +241,27 @@ static int load_one_checked(const char *path, Font *ft, bool check) {
     LOG("[pl] system font %s (%zu bytes)\n", path, len);
     return 1;
 }
+
+#if !OS_FONTS_KNOWN && !defined(_WIN32)
+// Linux fallback: query fontconfig for any installed TrueType font covering req_cp (e.g. SteamOS, Fedora, Arch,
+// openSUSE, NixOS where fonts live outside Debian's /usr/share/fonts/truetype/ paths).
+static int load_via_fontconfig(Font *ft, uint32_t req_cp) {
+    char cmd[128];
+    snprintf(cmd, sizeof cmd, "fc-list -f '%%{file}\\n' ':charset=%x:fontformat=TrueType' 2>/dev/null", req_cp);
+    FILE *p = popen(cmd, "r");
+    if (!p) return 0;
+    char line[1024];
+    int ok = 0;
+    while (!ok && fgets(line, sizeof line, p)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+        if (!l) continue;
+        ok = load_one_req(line, ft, true, req_cp);
+    }
+    pclose(p);
+    return ok;
+}
+#endif
 
 static int g_fonts_loaded;
 RT_ON_RESET(pl_reset) { g_fonts_loaded = 0; memset(fonts, 0, sizeof fonts); }  // (they were in the HLE heap)
@@ -243,7 +289,15 @@ static void load_fonts(void) {
                                         "/System/Library/Fonts/Supplemental/Hiragino Sans GB.ttc",
                                         "C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf",
                                         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                                        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", NULL};
+                                        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                                        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+                                        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                                        "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+                                        "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+                                        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                                        "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+                                        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                                        "/usr/share/fonts/noto/NotoSansSC-Regular.ttf", NULL};
     static const char *const zh_cn_ext[] = {"fonts/nintendo_udsg-r_ext_zh-cn_003.bfttf",
                                             "fonts/nintendo_udsg-r_ext_zh-cn_003.ttf", NULL};
     static const char *const zh_tw[] = {"fonts/nintendo_udjxh-db_zh-tw_003.bfttf",
@@ -251,13 +305,33 @@ static void load_fonts(void) {
                                         // (PingFang carries both, but a collection copies only face 0 out: Simplified)
                                         "/System/Library/Fonts/PingFang.ttc",
                                         "/System/Library/Fonts/Supplemental/Songti.ttc",
-                                        "/usr/share/fonts/truetype/arphic/uming.ttc", NULL};
+                                        "/usr/share/fonts/truetype/arphic/uming.ttc",
+                                        "/usr/share/fonts/truetype/arphic/ukai.ttc",
+                                        "/usr/share/fonts/arphic-uming/uming.ttc",
+                                        "/usr/share/fonts/TTF/uming.ttc",
+                                        "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
+                                        "/usr/share/fonts/noto/NotoSansTC-Regular.ttf",
+                                        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                                        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+                                        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                                        "/usr/share/fonts/droid/DroidSansFallbackFull.ttf", NULL};
     static const char *const ko[] = {"fonts/nintendo_udsg-r_ko_003.bfttf", "fonts/nintendo_udsg-r_ko_003.ttf",
                                      "/System/Library/Fonts/AppleSDGothicNeo.ttc", "C:/Windows/Fonts/malgun.ttf",
                                      "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-                                     "/usr/share/fonts/nanum/NanumGothic.ttf", NULL};
+                                     "/usr/share/fonts/nanum/NanumGothic.ttf",
+                                     "/usr/share/fonts/nanum-gothic-fonts/NanumGothic.ttf",
+                                     "/usr/share/fonts/TTF/NanumGothic.ttf",
+                                     "/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf",
+                                     "/usr/share/fonts/truetype/unfonts-core/UnBatang.ttf",
+                                     "/usr/share/fonts/unfonts/UnDotum.ttf",
+                                     "/usr/share/fonts/truetype/baekmuk/gulim.ttf",
+                                     "/usr/share/fonts/truetype/baekmuk/dotum.ttf",
+                                     "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+                                     "/usr/share/fonts/noto/NotoSansKR-Regular.ttf", NULL};
     static const char *const ext[] = {"fonts/nintendo_ext_003.bfttf", "fonts/nintendo_ext_003.ttf", NULL};
     static const char *const *const chains[N_FONT_TYPES] = {std, zh_cn, zh_cn_ext, zh_tw, ko, ext};
+    // Representative script codepoint checked on Linux substitutes so the right face/script is picked
+    static const uint32_t req_cps[N_FONT_TYPES] = {0, 0x7B80 /* 简 */, 0, 0x7E41 /* 繁 */, 0xD55C /* 한 */, 0};
     extern const char *settings_language(void);
     bool cyrillic = !strcmp(settings_language(), "ru");
     char bundled[1100];
@@ -282,8 +356,14 @@ static void load_fonts(void) {
                 load_one_checked(bundled, &fonts[t], true))
                 break;
             if (t == F_STD && cyrillic && (strstr(f, "/System/Library/Fonts/ヒラギノ") || strstr(f, "YuGoth"))) continue;
-            load_one_checked(f, &fonts[t], !own);
+            load_one_req(f, &fonts[t], !own, (!own && !OS_FONTS_KNOWN) ? req_cps[t] : 0);
         }
+#if !OS_FONTS_KNOWN && !defined(_WIN32)
+        if (!fonts[t].addr && req_cps[t]) load_via_fontconfig(&fonts[t], req_cps[t]);
+        if (!fonts[t].addr && req_cps[t])
+            LOG("[pl] warning: no TrueType font found for slot %d (U+%04X) - install a CJK/Korean TrueType font (e.g. fonts-nanum, fonts-wqy-zenhei, fonts-arphic-uming)\n",
+                t, req_cps[t]);
+#endif
     }
     if (!fonts[F_STD].addr && rt_resource("DejaVuSans.ttf", "third_party/fonts/DejaVu/DejaVuSans.ttf", bundled, sizeof bundled))
         load_one_checked(bundled, &fonts[F_STD], true);
@@ -317,6 +397,7 @@ const char *pl_prompt_set(void) {
 // SharedFontType: 0 Standard, 1 ChineseSimple, 2 ChineseSimpleExt, 3 ChineseTraditional, 4 Korean, 5 NintendoExt
 static const Font *font_for(uint64_t type) {
     load_fonts();
+    if (type == F_ZH_CN_EXT && !fonts[F_ZH_CN_EXT].addr && fonts[F_ZH_CN].addr) return &fonts[F_ZH_CN];
     // a type this OS gave us no font for (a Linux without a CJK font, say): Standard, as a missing dump does too
     if (type >= N_FONT_TYPES || !fonts[type].addr) return &fonts[F_STD];
     return &fonts[type];

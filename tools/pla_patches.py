@@ -188,10 +188,10 @@ def _pla_msg_typewriter_pace(gen, a):
     assert w == 0xb9409c08, hex(w)       # ldr w8, [x0, #0x9c]
     assert w_prev == 0x540000e1, hex(w_prev)  # b.ne #0x70024853c4
     target = a + 0x18  # 0x70024853c4
-    return ('{ extern uint32_t rt_pla_step30_slot(uint32_t); '
-            f'if (rt_pla_step30_slot(0) == 0) {{ goto L_{target:x}; }} '
+    return ('{ extern uint32_t rt_pla_step30_key(uint64_t); '
+            f'if (rt_pla_step30_key(c->x[0]) == 0) {{ goto L_{target:x}; }} '
             'c->x[8] = (uint32_t)LD32(c->x[0] + 0x9c); }'
-            f'  /* {a:#x}: FieldMessageWindow typewriter countdown paced to 30Hz */')
+            f'  /* {a:#x}: FieldMessageWindow typewriter countdown paced to 30Hz (per-window) */')
 
 
 # Hardcoded 1/30.0f (0x3d088889) fixed-step sites converted to dynamic dt in PLA 1.1.1:

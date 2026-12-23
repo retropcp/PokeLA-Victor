@@ -29,9 +29,7 @@
 #include "hle.h"
 #include "settings.h"
 
-// The Discord application (discord.com/developers/applications): its name is what profiles show after "Playing",
-// and its Rich Presence art holds the "logo" image named below. Empty: presence off (logged once).
-#define DISCORD_APP_ID "1576262169253908781"
+#define DISCORD_APP_ID "1320704627058016337"
 #define DISCORD_IMAGE "logo"
 #define PROJECT_URL VICTOR_URL
 

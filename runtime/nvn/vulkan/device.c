@@ -769,6 +769,10 @@ static void create_device(void) {
     // Whether the window really shows the frames presented (present_watch). LARECOMP_NO_PRESENT_WATCH=1: not checked
     bool x_pw = !ENV("LARECOMP_NO_PRESENT_WATCH") && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                 has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+#ifdef VK_EXT_hdr_metadata
+    bool x_hdr_meta = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (x_hdr_meta) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+#endif
     free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
@@ -1028,6 +1032,10 @@ static void create_device(void) {
     LOG("[vk] robust buffer / image access 2: %s%s%s\n", x_rb2 ? "yes (" : "no: ", x_rb2 ? rb2_name : rb2_why, x_rb2 ? ")" : "");
     g_present_wait = x_pw ? (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(g_vk.dev, "vkWaitForPresentKHR") : NULL;
     LOG("[vk] present watch: %s\n", g_present_wait ? "yes" : "no (no VK_KHR_present_wait)");
+#ifdef VK_EXT_hdr_metadata
+    extern PFN_vkSetHdrMetadataEXT g_set_hdr_metadata;
+    g_set_hdr_metadata = x_hdr_meta ? (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(g_vk.dev, "vkSetHdrMetadataEXT") : NULL;
+#endif
 
     // (VMA's commands from the driver too, as above)
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
@@ -1155,6 +1163,29 @@ static VkPresentModeKHR present_mode(void) {
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+#ifdef VK_EXT_hdr_metadata
+PFN_vkSetHdrMetadataEXT g_set_hdr_metadata;
+static int hdr_meta_peak, hdr_meta_paper;
+static void apply_hdr_metadata(void) {
+    if (!g_vk.hdr || !g_set_hdr_metadata || !g_vk.swapchain) return;
+    if (g_vk.hdr_space != VK_COLOR_SPACE_HDR10_ST2084_EXT) return;
+    VkHdrMetadataEXT md = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = (float)g_settings.hdr_peak,
+        .minLuminance = 0.001f,
+        .maxContentLightLevel = (float)g_settings.hdr_peak,
+        .maxFrameAverageLightLevel = (float)g_settings.hdr_paper,
+    };
+    g_set_hdr_metadata(g_vk.dev, 1, &g_vk.swapchain, &md);
+    hdr_meta_peak = g_settings.hdr_peak;
+    hdr_meta_paper = g_settings.hdr_paper;
+}
+#endif
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
@@ -1246,6 +1277,9 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.hdr_base_view));
     }
+#ifdef VK_EXT_hdr_metadata
+    apply_hdr_metadata();
+#endif
 }
 
 static void recreate_swapchain(void) {
@@ -1312,6 +1346,9 @@ bool vk_frame_begin(const float clear[4]) {
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
     else if (g_vk.hdr != (g_vk.hdr_capable && g_settings.hdr && !ENV("LARECOMP_NO_HDR"))) recreate_swapchain();  // (HDR switched)
     else if (present_mode_made != present_mode()) recreate_swapchain();  // (Present mode / VSync / FrameGen switched)
+#ifdef VK_EXT_hdr_metadata
+    else if (g_vk.hdr && (hdr_meta_peak != g_settings.hdr_peak || hdr_meta_paper != g_settings.hdr_paper)) apply_hdr_metadata();
+#endif
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = ENV("LARECOMP_VK_TRACE") != NULL;

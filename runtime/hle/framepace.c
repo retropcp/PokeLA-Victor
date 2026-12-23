@@ -201,6 +201,39 @@ uint32_t rt_pla_step30_slot(uint32_t slot) {
     return steps;
 }
 
+// Per-object 30Hz stepper (e.g. FieldMessageWindow): independent accumulator per pointer so
+// multiple simultaneous windows never steal steps from each other.
+uint32_t rt_pla_step30_key(uint64_t key) {
+    enum { N = 256, PROBE = 8 };
+    static int lock;
+    static uint32_t use_seq;
+    static struct { uint64_t key; uint32_t last_use; double acc; } tab[N];
+    float dt = rt_pla_dt_sec();
+    double inc = (double)dt * 30.0;
+    if (fabs(inc - 1.0) < 1e-4) inc = 1.0;
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 56);
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    uint32_t seq = ++use_seq;
+    int slot = -1, oldest = (int)h;
+    for (uint32_t i = 0; i < PROBE; i++) {
+        uint32_t j = (h + i) & (N - 1);
+        if (tab[j].key == key) { slot = (int)j; break; }
+        if (tab[j].key == 0 && slot < 0) slot = (int)j;
+        if ((int32_t)(tab[j].last_use - tab[oldest].last_use) < 0) oldest = (int)j;
+    }
+    if (slot < 0) slot = oldest;
+    if (tab[slot].key != key) { tab[slot].key = key; tab[slot].acc = 0.0; }
+    tab[slot].last_use = seq;
+    tab[slot].acc += inc;
+    uint32_t steps = (uint32_t)(tab[slot].acc + 1e-5);
+    if (steps > 0) {
+        tab[slot].acc -= (double)steps;
+        if (tab[slot].acc < 0.0) tab[slot].acc = 0.0;
+    }
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return steps;
+}
+
 // Convert PLA's AI/BT per-entity +1 frame step (0x7001051868, [entity + 0x88]) into 30Hz ticks.
 // [entity + 0x84] and [entity + 0x88] are reset every active BT tick, so fractional 1/30s remainder
 // is tracked per entity pointer across frames to keep wait/cooldown timers at exact 1.0x speed.
@@ -366,30 +399,34 @@ float rt_pla_dt30_scale(void) {
 }
 
 uint32_t rt_pla_30hz_step_for(uint64_t key, uint32_t val, int dir) {
-    enum { N = 512 };
+    enum { N = 2048, PROBE = 16 };
     typedef struct {
         uint64_t key;
         uint32_t last_val;
+        uint32_t last_use;
         float acc;
     } StepEntry;
     static StepEntry tbl[N];
     static volatile int lock = 0;
+    static uint32_t use_seq = 0;
 
     float inc = rt_pla_dt30_scale();
-    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 55);
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 53);
     uint32_t step = 0;
 
     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
-    int slot = -1;
-    for (uint32_t i = 0; i < N; i++) {
+    uint32_t seq = ++use_seq;
+    int slot = -1, oldest = (int)h;
+    for (uint32_t i = 0; i < PROBE; i++) {
         uint32_t j = (h + i) & (N - 1);
         if (tbl[j].key == key) {
             slot = (int)j;
             break;
         }
         if (tbl[j].key == 0 && slot < 0) slot = (int)j;
+        if ((int32_t)(tbl[j].last_use - tbl[oldest].last_use) < 0) oldest = (int)j;
     }
-    if (slot < 0) slot = (int)h;
+    if (slot < 0) slot = oldest;
 
     StepEntry *e = &tbl[slot];
     bool fresh = (e->key != key) ||
@@ -398,6 +435,7 @@ uint32_t rt_pla_30hz_step_for(uint64_t key, uint32_t val, int dir) {
         e->key = key;
         e->acc = 0.0f;
     }
+    e->last_use = seq;
     e->acc += inc;
     if (e->acc >= 1.0f) {
         step = (uint32_t)e->acc;
@@ -409,6 +447,7 @@ uint32_t rt_pla_30hz_step_for(uint64_t key, uint32_t val, int dir) {
         if (next == 0) {
             e->key = 0;
             e->last_val = 0;
+            e->last_use = 0;
             e->acc = 0.0f;
         } else {
             e->last_val = next;

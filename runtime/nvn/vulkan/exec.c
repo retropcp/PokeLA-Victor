@@ -7848,18 +7848,20 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) rt_fmt[i] = st.rt.color[i] ? st.rt.color[i]->format : 0;
     const PipeIn in = {st.attrib, st.nattrib, (const uint32_t (*)[2])st.stream, st.nstream, rt_fmt, st.channel_mask,
                        st.color_state[0], (const uint8_t (*)[8])st.blend, st.ms[0xC] != 0, cls, st.poly[2] != 1};
-    // the key's parts draw_ adds to pipe_key_fill's: the depth clamp (in depth-only passes - shadow maps: the casters past
-    // the light's planes - and in passes without depth - the UI: its quads ask for it, and some lie outside the depth
-    // range, the item-count window after using a candy stayed hidden; not in colour passes with depth: Vulkan's clamp
-    // also turns off near clipping, and a big mesh with triangles behind the camera spread across the screen as huge
-    // dark sheets; but in colour passes onto a square depth target - Pokémon Z-A's sun shadow maps, 1024x1024 x 3
-    // cascades drawn with an 8-bit colour target beside: unclamped, the buildings past the nearest cascade's light planes
-    // were clipped from it and their shadows cut off at a line that moved with the player, #43), primitive restart and
-    // the depth / stencil state in the pipeline on Vulkan 1.2 drivers
+    // the key's parts draw_ adds to pipe_key_fill's: the depth clamp (in passes without depth - the UI: its quads ask
+    // for it, and some lie outside the depth range, the item-count window after using a candy stayed hidden; and in
+    // passes onto a square depth target - shadow maps, depth-only or with an 8-bit colour target beside such as Pokémon
+    // Z-A's 1024x1024 x 3 sun cascades and PLA's 1024x1024 x 2 cascades: unclamped, casters past the light's planes
+    // were clipped and their shadows cut off at a line moving with the player, #43; NOT in non-square scene passes
+    // with depth, including depth-only pre-passes: Vulkan's clamp also turns off near clipping, so clamping a depth-only
+    // terrain pre-pass while clipping the matching colour+depth G-buffer pass made triangles crossing the near plane
+    // disagree and fail GREATER_OR_EQUAL in PLA, leaving diagonal stripes and unwritten mirror patches on the ground,
+    // and in colour passes a big mesh with triangles behind the camera spread across the screen as huge dark sheets),
+    // primitive restart and the depth / stencil state in the pipeline on Vulkan 1.2 drivers
     static int noclamp = -1, clamp_color = -1;  // LARECOMP_VK_NO_DEPTH_CLAMP=1: ignored; LARECOMP_VK_CLAMP_COLOR=1: in every pass
     if (noclamp < 0) noclamp = ENV("LARECOMP_VK_NO_DEPTH_CLAMP") != NULL, clamp_color = ENV("LARECOMP_VK_CLAMP_COLOR") != NULL;
     bool square_depth = st.rt.depth && st.rt.depth->width == st.rt.depth->height;
-    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_ncolor || !pass_depth || square_depth || clamp_color);
+    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_depth || square_depth || clamp_color);
     uint8_t restart = g_vkc.no_eds2 && st.prim_restart && native && (mode == 3 || mode == 5);  // (as SS_PRE below)
     FixedState fx;
     fixed_state(&fx, vkey.flip_x, vkey.flip_y, native, topo);
@@ -10281,8 +10283,8 @@ void vk_hdr_encode(VkCommandBuffer cb, VkImageView sdr, VkImageView base, VkImag
     TexBackend *sb = game ? hdr_snap_of(game) : NULL;
     VkImageView shown_v = sb ? raw_view(game) : VK_NULL_HANDLE, scene_v = shown_v ? post_view(sb) : VK_NULL_HANDLE;
     static float knee = -1;
-    if (knee < 0) knee = ENV("LARECOMP_HDR_KNEE") ? (float)atof(ENV("LARECOMP_HDR_KNEE")) : 0.45f;
-    if (knee < 0 || knee > 0.95f) knee = 0.45f;
+    if (knee < 0) knee = ENV("LARECOMP_HDR_KNEE") ? (float)atof(ENV("LARECOMP_HDR_KNEE")) : 0.65f;
+    if (knee < 0 || knee > 0.95f) knee = 0.65f;
     float paper = (float)g_settings.hdr_paper, peak = (float)g_settings.hdr_peak;
     float pc[16];
     memcpy(pc, hdr_place, 8 * sizeof(float));
