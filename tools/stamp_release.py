@@ -40,7 +40,7 @@ def stamp(root, tag):
             raise RuntimeError(f"Unexpected {path} format ({n} matches)")
         p.write_bytes(data.encode("utf-8"))
 
-    replace("README.md", r'^# PokeLA-Victor [0-9.]+$', f'# PokeLA-Victor {v}')
+    replace("README.md", r'^# PokeLA-Victor v?[0-9.]+$', f'# PokeLA-Victor {v}')
     replace("runtime/ui/launcher.mm", r'^#define LARECOMP_VERSION ".*"$', f'#define LARECOMP_VERSION "{tag}"')
     replace("runtime/platform/windows.rc", r'^(FILEVERSION|PRODUCTVERSION) [0-9,]+$', r'\1 ' + v.replace(".", ",") + ",0", 2)
     replace("runtime/platform/windows.rc", r'(VALUE "(?:File|Product)Version", )"[\d.]+"', r'\1"' + v + '.0"', 2)
