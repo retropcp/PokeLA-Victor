@@ -4,13 +4,9 @@ The launcher and settings are in English. The port requests English from the gam
 
 If you used an earlier build from another repository, download this version manually once. Future update notices point to [RetroPCP releases](https://github.com/retropcp/PokeLA-Victor/releases).
 
-## New in v1.1.0
+## New in v1.1.1
 
-- Windows loads game code before play to reduce first-movement stutters. Slow drives can also preload common files and audio during shader preparation.
-- More field and battle effects are prepared ahead of time. The startup shader cache stays valid as you encounter new effects.
-- The renderer does less work per draw. Frame generation checks for invalid frames and backs off when the audio buffer runs low.
-- RecompLauncher now supports Easy Setup, direct launch, settings, save backups and updates.
-- Settings have more breathing room, and About now identifies retropcp as the independent maintainer.
+See [CHANGELOG.md](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v111) for the full list of changes in v1.1.1.
 
 ## Downloads
 

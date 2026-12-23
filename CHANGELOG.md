@@ -2,7 +2,7 @@
 
 All notable user-facing changes in PokeLA-Victor v1.1.1 are listed here.
 
-## Unreleased
+## v1.1.1
 
 ### Fixed
 - **Terrain visual glitches** — Fixed diagonal stripes, bottom-edge ticks, and mirror-like patches on the ground caused by a depth-clamp mismatch between depth pre-passes and G-buffer passes.
