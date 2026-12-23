@@ -108,8 +108,12 @@ int32_t rt_za_frame_cfg(int32_t cfg) {
 
 bool rt_pla_is_60fps(void) {
     g_za_frame_hook = true;
-    const char *e = ENV("LARECOMP_FPS");
-    if (e) return atoi(e) >= 60;
+    static int env_fps = -2;
+    if (env_fps == -2) {
+        const char *e = ENV("LARECOMP_FPS");
+        env_fps = e ? (atoi(e) >= 60 ? 1 : 0) : -1;
+    }
+    if (env_fps >= 0) return env_fps != 0;
     // Frame generation no longer forces the 60 fps clock: it doubles whatever the game runs at. Pokémon Legends: Arceus
     // counts frames in some of its systems (thrown food lasts half as long at 60 - wild Pokémon can't reach it, #9;
     // menus, dialogue and some effects run fast; the reason FPSLocker never made it a 60 fps patch), so 30 fps with
