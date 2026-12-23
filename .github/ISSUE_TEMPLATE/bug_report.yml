@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: PokeLA-Victor version
-      description: Shown at the top of the start screen (e.g. v1.0.0).
-      placeholder: v1.0.0
+      description: Shown at the top of the start screen (e.g. v1.1.1).
+      placeholder: v1.1.1
     validations:
       required: true
   - type: dropdown
@@ -60,6 +60,6 @@ body:
     attributes:
       label: Logs
       description: |
-        Drag in `larecomp.ini` and the newest **`PokeLA-Victor.log`** from the **`logs`** folder next to `PokeLA-Victor.exe` (Linux AppImage: `~/.local/share/plarecomp/logs`). If `PokeLA-Victor.log` is only a few lines, attach the newest `PokeLA-Victor-<date>.log` instead. A screenshot (F12) helps a lot.
+        Drag in `larecomp.ini` after converting it to a text file and the newest **`PokeLA-Victor.log`** from the **`logs`** folder next to `PokeLA-Victor.exe` (Linux AppImage: `~/.local/share/plarecomp/logs`). If `PokeLA-Victor.log` is only a few lines, attach the newest `PokeLA-Victor-<date>.log` instead. A screenshot (F12) helps a lot.
     validations:
       required: true
