@@ -1544,7 +1544,9 @@ static void panel(ImDrawList *dl, float x, float y, float w, float h, ImU32 fill
 
 // line icons, drawn (the fonts have none): size = the box's side in units, centred on cx, cy
 enum Icon { IC_NONE, IC_PLAY, IC_FOLDER, IC_UP_ARROW, IC_DOWN_ARROW, IC_CHECK, IC_CHEV_UP, IC_CHEV_DOWN, IC_TRASH,
-            IC_LAYERS, IC_SAVE, IC_RESTORE, IC_GLOBE, IC_GAMEPAD };
+            IC_LAYERS, IC_SAVE, IC_RESTORE, IC_GLOBE, IC_GAMEPAD,
+            IC_PLUS, IC_REFRESH, IC_FILTER, IC_USERS, IC_LOCK, IC_JOIN, IC_FLAG, IC_CHEV_LEFT, IC_CHEV_RIGHT,
+            IC_COPY, IC_BLOCK, IC_EXIT, IC_KICK };
 static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 col) {
     float u = size / 24, t = 2.0f * u * g_s;
     auto Q = [&](float x, float y) { return P(cx + (x - 12) * u, cy + (y - 12) * u); };
@@ -1593,6 +1595,61 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         dl->AddCircleFilled(Q(18, 12), 1.2f * u * g_s, col);
         break;
     }
+    case IC_PLUS:
+        L(12, 5, 12, 19); L(5, 12, 19, 12);
+        break;
+    case IC_REFRESH:
+        dl->PathArcTo(Q(12, 12), 7.5f * u * g_s, 0.35f, 3.14159f * 1.78f, 20);
+        dl->PathStroke(col, 0, t);
+        L(17.5f, 4, 18.2f, 8.8f); L(13.5f, 8.2f, 18.2f, 8.8f);
+        break;
+    case IC_FILTER: {
+        ImVec2 p[] = {Q(3, 5), Q(21, 5), Q(14, 13), Q(14, 19.5f), Q(10, 17.5f), Q(10, 13)};
+        dl->AddPolyline(p, 6, col, ImDrawFlags_Closed, t);
+        break;
+    }
+    case IC_USERS:
+        dl->AddCircle(Q(9.5f, 8.5f), 3.3f * u * g_s, col, 18, t);
+        dl->PathArcTo(Q(9.5f, 20.5f), 6.2f * u * g_s, 3.14159f * 1.12f, 3.14159f * 1.88f, 16);
+        dl->PathStroke(col, 0, t);
+        dl->AddCircle(Q(16.5f, 9.5f), 2.5f * u * g_s, col, 16, t);
+        dl->PathArcTo(Q(16.5f, 19.5f), 4.6f * u * g_s, 3.14159f * 1.25f, 3.14159f * 1.88f, 12);
+        dl->PathStroke(col, 0, t);
+        break;
+    case IC_LOCK:
+        dl->AddRect(Q(5.5f, 11), Q(18.5f, 20.5f), col, 2.2f * u * g_s, 0, t);
+        dl->PathArcTo(Q(12, 11), 4.0f * u * g_s, 3.14159f, 3.14159f * 2.0f, 16);
+        dl->PathStroke(col, 0, t);
+        dl->AddCircleFilled(Q(12, 15.6f), 1.3f * u * g_s, col);
+        break;
+    case IC_JOIN:
+        L(14, 4, 20, 4); L(20, 4, 20, 20); L(20, 20, 14, 20);
+        L(4, 12, 15, 12); L(11, 8, 15, 12); L(11, 16, 15, 12);
+        break;
+    case IC_FLAG:
+        L(6, 4, 6, 20.5f);
+        L(6, 5, 18.5f, 5); L(18.5f, 5, 15.5f, 9.2f); L(15.5f, 9.2f, 18.5f, 13.5f); L(18.5f, 13.5f, 6, 13.5f);
+        break;
+    case IC_CHEV_LEFT: L(15, 6, 9, 12); L(9, 12, 15, 18); break;
+    case IC_CHEV_RIGHT: L(9, 6, 15, 12); L(15, 12, 9, 18); break;
+    case IC_COPY:
+        dl->AddRect(Q(9, 9), Q(19.5f, 19.5f), col, 2.0f * u * g_s, 0, t);
+        L(15, 9, 15, 5); L(15, 5, 5, 5); L(5, 5, 5, 15); L(5, 15, 9, 15);
+        break;
+    case IC_BLOCK:
+        dl->AddCircle(Q(12, 12), 8.2f * u * g_s, col, 24, t);
+        L(6.2f, 6.2f, 17.8f, 17.8f);
+        break;
+    case IC_EXIT:
+        L(10, 4, 4, 4); L(4, 4, 4, 20); L(4, 20, 10, 20);
+        L(9, 12, 20, 12); L(16, 8, 20, 12); L(16, 16, 20, 12);
+        break;
+    case IC_KICK:
+        dl->AddCircle(Q(9.5f, 8.5f), 3.3f * u * g_s, col, 18, t);
+        dl->PathArcTo(Q(9.5f, 20.5f), 6.2f * u * g_s, 3.14159f * 1.12f, 3.14159f * 1.88f, 16);
+        dl->PathStroke(col, 0, t);
+        L(16, 12, 21, 12);
+        break;
     }
 }
 // Shared Victor mark for the launcher and F1 menu.
@@ -1605,7 +1662,7 @@ enum { BTN_PRIMARY, BTN_SECONDARY, BTN_GHOST, BTN_DANGER };
 static bool button(const char *id, const char *label, float x, float y, float w, float h, int kind, bool enabled = true,
                    int ic = IC_NONE, ImFont *f = NULL, float fs = 15, bool default_focus = false) {
     if (!f) f = F_LABEL;
-    float isz = fs * 1.15f, pad = h * 0.42f, tw = text_size(f, fs, label).x, gap = ic ? isz * 0.55f : 0;
+    float isz = fs * 1.15f, pad = h * 0.42f, tw = text_size(f, fs, label).x, gap = (ic && label && *label) ? isz * 0.55f : 0;
     if (w <= 0) w = tw + 2 * pad + (ic ? isz + gap : 0);
     ImGui::SetCursorScreenPos(P(x, y));
     ImGui::BeginDisabled(!enabled);
@@ -2127,7 +2184,7 @@ static void prelaunch_tab(float sc) {
 }
 
 // ---- the pages
-enum Tab { TAB_PLAY, TAB_MODS, TAB_SAVES, TAB_SETTINGS, TAB_ABOUT, N_TABS };
+enum Tab { TAB_PLAY, TAB_MODS, TAB_ONLINE, TAB_SAVES, TAB_SETTINGS, TAB_ABOUT, N_TABS };
 static int g_tab = TAB_PLAY;
 static bool g_changing_folder;  // Play page: "Change game folder" pressed on a set-up copy
 static bool g_focus_play;       // put the controller's cursor on PLAY (opening, back from a page)
@@ -2456,6 +2513,171 @@ static float party_panel(ImDrawList *dl, float x, float y, float w) {
     return 26 + ch;
 }
 
+// ------------------------------------------------------------------ Online Multiplayer (placeholder UI)
+// Local placeholder lobby browser shown on the Online tab until networking is wired up.
+enum LobbyType { LOBBY_CASUAL = 0, LOBBY_PVP = 1, LOBBY_TRADE = 2 };
+struct LobbyEntry {
+    std::string id;        // unique 6-char alphanumeric ID
+    std::string name;      // 5..15 chars
+    std::string host;      // 5..15 chars (shown censored as first 2 chars + "....")
+    std::string password;  // non-empty for private lobbies created locally
+    LobbyType type;
+    int current_players;
+    int max_players;       // 2..5
+    bool is_private;
+};
+struct LobbyPlayer {
+    std::string name;
+    bool is_host;
+    bool is_self;
+};
+static std::vector<LobbyEntry> g_lobbies;
+static bool g_online_seeded = false;
+static int g_online_page = 0;
+static const int ONLINE_PAGE_SIZE = 10;
+static int g_online_filter_type = -1;  // -1 = All, else LobbyType
+static int g_online_filter_vis = -1;   // -1 = All, 0 = Public, 1 = Private
+static char g_online_filter_id[8] = "";
+static std::vector<std::string> g_online_blocked_ids;
+static std::string g_online_copied_id;
+static double g_online_copied_until = 0.0;
+static std::string g_active_lobby_id;  // non-empty while inside a lobby (only one at a time)
+static bool g_active_is_host = false;
+static std::vector<LobbyPlayer> g_active_players;
+static std::string g_online_msg;
+static bool g_online_msg_err = false;
+static uint32_t g_online_rng = 0x5A17C93Du;
+
+static bool online_is_blocked(const std::string &id) {
+    return std::find(g_online_blocked_ids.begin(), g_online_blocked_ids.end(), id) != g_online_blocked_ids.end();
+}
+static int online_find_lobby(const std::string &id) {
+    for (int i = 0; i < (int)g_lobbies.size(); i++)
+        if (g_lobbies[i].id == id) return i;
+    return -1;
+}
+static void online_enter_lobby(const LobbyEntry &l, bool as_host) {
+    static const char *const fillers[] = {"Rei", "Akari", "Volo", "Adaman", "Irida", "Cyllene"};
+    g_active_lobby_id = l.id;
+    g_active_is_host = as_host;
+    g_active_players.clear();
+    if (as_host) {
+        g_active_players.push_back({"You", true, true});
+    } else {
+        // Once joined (even a private lobby), show the full host name while in the lobby.
+        std::string host_display = l.host;
+        g_active_players.push_back({host_display, true, false});
+        int others = l.current_players - 1;
+        if (others < 0) others = 0;
+        for (int i = 0; i < 6 && others > 0 && (int)g_active_players.size() < l.max_players - 1; i++) {
+            if (host_display == fillers[i]) continue;
+            g_active_players.push_back({fillers[i], false, false});
+            others--;
+        }
+        g_active_players.push_back({"You", false, true});
+    }
+}
+
+static std::string online_censor_host(const std::string &name) {
+    if (name.size() <= 2) return name + "....";
+    return name.substr(0, 2) + "....";
+}
+static const char *lobby_type_label(LobbyType t) {
+    return t == LOBBY_PVP ? "PvP" : t == LOBBY_TRADE ? "Trade" : "Casual";
+}
+static ImU32 lobby_type_fg(LobbyType t) {
+    return t == LOBBY_PVP ? C_CORAL_HI : t == LOBBY_TRADE ? IM_COL32(127, 230, 224, 255) : C_LILAC;
+}
+static ImU32 lobby_type_bg(LobbyType t) {
+    return t == LOBBY_PVP ? IM_COL32(255, 137, 111, 42)
+         : t == LOBBY_TRADE ? IM_COL32(127, 230, 224, 34)
+         : IM_COL32(189, 174, 255, 38);
+}
+static bool lobby_id_taken(const std::string &id) {
+    for (const auto &l : g_lobbies)
+        if (l.id == id) return true;
+    return false;
+}
+static std::string online_new_lobby_id(void) {
+    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const size_t n = sizeof(alpha) - 1;
+    std::string id(6, 'A');
+    for (int attempt = 0; attempt < 200; attempt++) {
+        for (int i = 0; i < 6; i++) {
+            g_online_rng = g_online_rng * 1664525u + 1013904223u;
+            id[i] = alpha[(g_online_rng >> 16) % n];
+        }
+        if (!lobby_id_taken(id)) return id;
+    }
+    return "X9K2M4";
+}
+static std::string online_trim(const char *raw) {
+    if (!raw) return "";
+    std::string s = raw;
+    while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    return s;
+}
+static void online_seed_lobbies(void) {
+    if (g_online_seeded) return;
+    g_online_seeded = true;
+    g_lobbies = {
+        {"H7K2P9", "Hisui Hangout",   "Akari",     "", LOBBY_CASUAL, 3, 5, false},
+        {"Q4M8R2", "Apex Arena",      "Volo99",    "", LOBBY_PVP,    2, 4, true},
+        {"T6N3W5", "Alpha Trades",    "Laventon",  "", LOBBY_TRADE,  1, 2, false},
+        {"J9C4B7", "Mireland Patrol", "Cyllene",   "", LOBBY_CASUAL, 4, 5, false},
+        {"V2D8F6", "Ranked Duels",    "Irida77",   "", LOBBY_PVP,    3, 4, true},
+        {"K5G9L3", "Shiny Swap",      "Adaman",    "", LOBBY_TRADE,  2, 3, false},
+        {"M8H2S4", "Coastline Chill", "Rei2026",   "", LOBBY_CASUAL, 2, 5, true},
+        {"P3J7V9", "Champion Cup",    "Beni123",   "", LOBBY_PVP,    5, 5, false},
+        {"R6K4X2", "Dex Finishers",   "MaiHisui",  "", LOBBY_TRADE,  1, 4, false},
+        {"W9L5Z8", "Field Survey",    "ZisuPro",   "", LOBBY_CASUAL, 1, 3, false},
+        {"B2M6C4", "Night Battles",   "IngoTrain", "", LOBBY_PVP,    2, 2, true},
+        {"D5N9E7", "Space Distortion","Kamado",    "", LOBBY_CASUAL, 3, 4, false},
+        {"F8P3H2", "Eevee Exchange",  "Melli01",   "", LOBBY_TRADE,  2, 5, true},
+        {"G4Q7J5", "Coronet Climb",   "SabiSight", "", LOBBY_CASUAL, 2, 4, false},
+        {"L7R2K9", "Ice Duelists",    "Gaeric",    "", LOBBY_PVP,    1, 4, false},
+        {"N3S6M8", "Rare Fossils",    "Calaba",    "", LOBBY_TRADE,  3, 3, false},
+        {"S6T4N2", "Cobalt Breeze",   "Arezu7",    "", LOBBY_CASUAL, 4, 5, true},
+        {"X9V8P5", "Swift Style",     "LianClay",  "", LOBBY_PVP,    2, 4, false},
+        {"Z2W5Q7", "Origin Swaps",    "Palina",    "", LOBBY_TRADE,  1, 2, true},
+        {"C5X9R3", "Jubilife Tour",   "Iscan",     "", LOBBY_CASUAL, 2, 5, false},
+        {"E8Y3S6", "Strong Style",    "WardenK",   "", LOBBY_PVP,    3, 5, false},
+        {"Y4Z7T9", "Starter Trades",  "Pesselle",  "", LOBBY_TRADE,  2, 4, false},
+        {"A6B2V4", "Icelands Camp",   "Charm9",    "", LOBBY_CASUAL, 1, 4, true},
+        {"U9C5W8", "Final Showdown",  "Clover",    "", LOBBY_PVP,    4, 5, true},
+    };
+}
+static bool begin_online_modal(const char *id, float s, float width_units = 520.0f) {
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.88f, width_units * s), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * s, 8 * s));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.090f, 0.078f, 0.155f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.42f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.145f, 0.125f, 0.230f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.180f, 0.155f, 0.280f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.200f, 0.172f, 0.310f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.07f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+    bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
+    if (open) ImGui::SetWindowFontScale(1.0f);
+    else { ImGui::PopStyleColor(8); ImGui::PopStyleVar(6); }
+    return open;
+}
+static void end_online_modal(void) {
+    ImGui::EndPopup();
+    ImGui::PopStyleColor(8);
+    ImGui::PopStyleVar(6);
+}
+
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
@@ -2551,6 +2773,7 @@ extern "C" void launcher_run(const char *root) {
 #endif
         const char *spec = getenv("LARECOMP_LAUNCHER_SHOT"), *pg = strchr(spec, ':');
         if (pg && !strncmp(pg + 1, "mods", 4)) g_tab = TAB_MODS;
+        if (pg && !strncmp(pg + 1, "online", 6)) g_tab = TAB_ONLINE;
         if (pg && !strncmp(pg + 1, "saves", 5)) g_tab = TAB_SAVES;
         if (pg && !strncmp(pg + 1, "about", 5)) g_tab = TAB_ABOUT;
         if (pg && (!strncmp(pg + 1, "settings", 8) || !strcmp(pg + 1, "askdelete"))) g_tab = TAB_SETTINGS, menu_tabs_focus(true);
@@ -2724,9 +2947,11 @@ extern "C" void launcher_run(const char *root) {
             logo(dl, 26, 17, 30);
             float lx = 64 + text(dl, F_H2, 20, 64, 32 - text_size(F_H2, 20, "PokeLA-Victor").y / 2, C_TEXT, "PokeLA-Victor").x;
             text(dl, F_SMALL, 13, lx + 8, 32 - text_size(F_SMALL, 13, "v").y / 2 + 1, C_MUTED, LARECOMP_VERSION);
-            const char *tab_names[N_TABS] = {"Home", "Mods", "Saves",
+            const char *tab_names[N_TABS] = {"Home", "Mods", "Online", "Saves",
                                              "Settings", "About"};
-            float tx = fmaxf(lx + 108, W_ - 480);
+            float tabs_w = 0;
+            for (int i = 0; i < N_TABS; i++) tabs_w += text_size(F_LABEL, 15, tab_names[i]).x + 32 + 4;
+            float tx = fmaxf(lx + 48, W_ - tabs_w - 22);
             int prev_tab = g_tab;
             for (int i = 0; i < N_TABS; i++) {
                 float tw = text_size(F_LABEL, 15, tab_names[i]).x + 32;
@@ -3151,6 +3376,705 @@ extern "C" void launcher_run(const char *root) {
                     : !mm.empty() ? Status{mf ? C_RED : C_GREEN, mm}
                     : Status{C_LILAC, "Changes apply from the next game start"};
                 if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
+            }
+
+            // ================= Online Multiplayer (placeholder)
+            if (g_tab == TAB_ONLINE) {
+                online_seed_lobbies();
+                std::vector<int> filtered;
+                std::string fid_q = online_trim(g_online_filter_id);
+                for (char &ch : fid_q) ch = (char)toupper((unsigned char)ch);
+                for (int i = 0; i < (int)g_lobbies.size(); i++) {
+                    const LobbyEntry &l = g_lobbies[i];
+                    if (online_is_blocked(l.id)) continue;
+                    if (g_online_filter_type >= 0 && (int)l.type != g_online_filter_type) continue;
+                    if (g_online_filter_vis == 0 && l.is_private) continue;
+                    if (g_online_filter_vis == 1 && !l.is_private) continue;
+                    if (!fid_q.empty() && l.id.find(fid_q) == std::string::npos) continue;
+                    filtered.push_back(i);
+                }
+                int total = (int)filtered.size();
+                int total_pages = (total + ONLINE_PAGE_SIZE - 1) / ONLINE_PAGE_SIZE;
+                if (total_pages < 1) total_pages = 1;
+                if (g_online_page >= total_pages) g_online_page = total_pages - 1;
+                if (g_online_page < 0) g_online_page = 0;
+
+                // Modal state
+                static bool open_create = false, open_filter = false, open_join = false, open_report = false, open_exit = false;
+                static char cr_name[16] = "", cr_pass[32] = "";
+                static int cr_max_players = 4, cr_type = LOBBY_CASUAL;
+                static bool cr_private = false;
+                static std::string cr_err;
+                static int join_idx = -1;
+                static char join_pass[32] = "";
+                static std::string join_err;
+                static int rep_idx = -1;
+                static int rep_reason = -1;
+                static char rep_desc[256] = "";
+                static std::string rep_err;
+
+                int active_idx = g_active_lobby_id.empty() ? -1 : online_find_lobby(g_active_lobby_id);
+                if (active_idx >= 0) {
+                    // ---- Active Lobby Details View (only one lobby can be joined at a time)
+                    LobbyEntry &al = g_lobbies[active_idx];
+                    float x = 56, w = W_ - 112, y = 80;
+                    ImVec2 ts = text(dl, F_H1, 34, x, y + 2, C_TEXT, al.name.c_str());
+                    const char *tl = lobby_type_label(al.type);
+                    float tl_w = text_size(F_LABEL, 13, tl).x + 26;
+                    dl->AddRectFilled(P(x + ts.x + 14, y + ts.y / 2 - 11), P(x + ts.x + 14 + tl_w, y + ts.y / 2 + 15),
+                                      lobby_type_bg(al.type), 13 * g_s);
+                    text(dl, F_LABEL, 13, x + ts.x + 27, y + ts.y / 2 + 2 - text_size(F_LABEL, 13, tl).y / 2,
+                         lobby_type_fg(al.type), tl);
+
+                    auto abtn_w = [&](const char *lbl, float fs, float h) {
+                        float isz = fs * 1.15f, pad = h * 0.42f, gap = isz * 0.55f;
+                        return text_size(F_LABEL, fs, lbl).x + 2 * pad + isz + gap + 6;
+                    };
+                    float bw_report = fmaxf(112, abtn_w("Report", 14, 40));
+                    float bw_exit = fmaxf(98, abtn_w("Exit", 14, 40));
+                    float rx = x + w - bw_report;
+                    if (button("##al_report", "Report", rx, y + 3, bw_report, 40, BTN_SECONDARY, true, IC_FLAG, F_LABEL, 14)) {
+                        rep_idx = active_idx;
+                        rep_reason = -1;
+                        rep_desc[0] = 0;
+                        rep_err.clear();
+                        open_report = true;
+                    }
+                    rx -= bw_exit + 8;
+                    if (button("##al_exit", "Exit", rx, y + 3, bw_exit, 40, BTN_DANGER, true, IC_EXIT, F_LABEL, 14))
+                        open_exit = true;
+
+                    // Two-column layout: players list (left) + Lobby ID card (right)
+                    float body_y = y + 66;
+                    float id_card_w = fminf(300.0f, w * 0.28f);
+                    float gap_col = 20.0f;
+                    float players_w = w - id_card_w - gap_col;
+                    float body_h = H_ - 48 - 22 - body_y;
+
+                    // Players panel
+                    panel(dl, x, body_y, players_w, body_h, C_PANEL, C_LINE, 14);
+                    ImVec2 ph = text(dl, F_H2, 22, x + 24, body_y + 20, C_TEXT, "Players");
+                    char pcnt[32];
+                    snprintf(pcnt, sizeof pcnt, "%d/%d", (int)g_active_players.size(), al.max_players);
+                    float picon_x = x + 24 + ph.x + 16;
+                    float picon_y = body_y + 20 + ph.y / 2;
+                    icon(dl, IC_USERS, picon_x + 8, picon_y, 18, C_LILAC);
+                    text(dl, F_LABEL, 15, picon_x + 24, picon_y - text_size(F_LABEL, 15, "A").y / 2, C_SOFT, pcnt);
+
+                    float py = body_y + 66;
+                    int kick_idx = -1, ban_idx = -1;
+                    for (int pi = 0; pi < (int)g_active_players.size(); pi++) {
+                        const LobbyPlayer &pl = g_active_players[pi];
+                        float prh = 48;
+                        panel(dl, x + 20, py, players_w - 40, prh, IM_COL32(255, 255, 255, 13), C_LINE, 10);
+                        ImVec2 nsz = text(dl, F_LABEL, 15, x + 38, py + (prh - text_size(F_LABEL, 15, "A").y) / 2,
+                                          C_TEXT, pl.name.c_str());
+                        if (pl.is_host) {
+                            float hx = x + 38 + nsz.x + 10;
+                            float hbw = text_size(F_LABEL, 12, "Host").x + 18;
+                            dl->AddRectFilled(P(hx, py + (prh - 22) / 2), P(hx + hbw, py + (prh + 22) / 2),
+                                              IM_COL32(255, 137, 111, 44), 11 * g_s);
+                            text(dl, F_LABEL, 12, hx + 9, py + (prh - text_size(F_LABEL, 12, "Host").y) / 2,
+                                 C_CORAL_HI, "Host");
+                        }
+                        if (g_active_is_host && !pl.is_self) {
+                            ImGui::PushID(1000 + pi);
+                            float b_ban_w = 72, b_kick_w = 72;
+                            float b_ban_x = x + players_w - 30 - b_ban_w;
+                            float b_kick_x = b_ban_x - 8 - b_kick_w;
+                            if (button("##kick", "Kick", b_kick_x, py + (prh - 32) / 2, b_kick_w, 32, BTN_SECONDARY, true, IC_KICK, F_LABEL, 13))
+                                kick_idx = pi;
+                            if (button("##ban", "Ban", b_ban_x, py + (prh - 32) / 2, b_ban_w, 32, BTN_DANGER, true, IC_BLOCK, F_LABEL, 13))
+                                ban_idx = pi;
+                            ImGui::PopID();
+                        }
+                        py += prh + 8;
+                    }
+                    if (kick_idx >= 0) {
+                        g_online_msg = "Kicked " + g_active_players[kick_idx].name + " (placeholder)";
+                        g_online_msg_err = false;
+                        g_active_players.erase(g_active_players.begin() + kick_idx);
+                        al.current_players = (int)g_active_players.size();
+                    } else if (ban_idx >= 0) {
+                        g_online_msg = "Banned " + g_active_players[ban_idx].name + " (placeholder)";
+                        g_online_msg_err = false;
+                        g_active_players.erase(g_active_players.begin() + ban_idx);
+                        al.current_players = (int)g_active_players.size();
+                    }
+
+                    // Separate Lobby ID card on the right
+                    float ix = x + players_w + gap_col;
+                    float id_card_h = al.is_private ? 176.0f : 148.0f;
+                    panel(dl, ix, body_y, id_card_w, id_card_h, C_PANEL, C_LINE, 14);
+                    text(dl, F_SMALL, 12, ix + 24, body_y + 22, C_LILAC, "LOBBY ID");
+                    bool id_copied = !g_online_copied_id.empty() && g_online_copied_id == al.id && ImGui::GetTime() < g_online_copied_until;
+                    text(dl, F_H2, 28, ix + 24, body_y + 46, C_TEXT, al.id.c_str());
+                    if (button("##al_copy_id", "", ix + id_card_w - 24 - 40, body_y + 44, 40, 40, BTN_SECONDARY, true,
+                               id_copied ? IC_CHECK : IC_COPY, F_LABEL, 15)) {
+                        SDL_SetClipboardText(al.id.c_str());
+                        g_online_copied_id = al.id;
+                        g_online_copied_until = ImGui::GetTime() + 2.0;
+                    }
+                    if (al.is_private) {
+                        icon(dl, IC_LOCK, ix + 32, body_y + 132, 16, C_CORAL_HI);
+                        text(dl, F_BODY, 14, ix + 48, body_y + 132 - text_size(F_BODY, 14, "A").y / 2, C_SOFT, "Private lobby");
+                    }
+
+                    if (open_exit) ImGui::OpenPopup("##online_exit"), open_exit = false;
+                    if (open_report) ImGui::OpenPopup("##online_report"), open_report = false;
+                    if (begin_online_modal("##online_exit", s, 420.0f)) {
+                        ImGui::PushFont(F_H2);
+                        ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Leave Lobby?");
+                        ImGui::PopFont();
+                        ImGui::Dummy(ImVec2(0, 6 * s));
+                        ImGui::PushFont(F_BODY);
+                        ImGui::TextWrapped("Are you sure you want to leave \"%s\"?", al.name.c_str());
+                        ImGui::PopFont();
+                        ImGui::Dummy(ImVec2(0, 14 * s));
+                        float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                        if (ImGui::Button("Leave", ImVec2(abw, 40 * s))) {
+                            g_online_msg = "Left lobby \"" + al.name + "\" (" + al.id + ")";
+                            g_online_msg_err = false;
+                            g_active_lobby_id.clear();
+                            g_active_players.clear();
+                            g_active_is_host = false;
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::PopStyleColor(2);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel##ex_cancel", ImVec2(abw, 40 * s)) ||
+                            ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+                            ImGui::CloseCurrentPopup();
+                        end_online_modal();
+                    }
+                    // Shared Report modal
+                    if (begin_online_modal("##online_report", s, 470.0f)) {
+                        static const char *const reasons[] = {
+                            "Inappropriate lobby name", "Inappropriate host name", "Spam or fake lobby",
+                            "Harassment or toxic behavior", "Cheating or exploiting", "Other"
+                        };
+                        ImGui::PushFont(F_H2);
+                        ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Report Lobby");
+                        ImGui::PopFont();
+                        ImGui::PushFont(F_BODY);
+                        ImGui::TextDisabled("%s  (%s)", al.name.c_str(), al.id.c_str());
+                        ImGui::PopFont();
+                        ImGui::Dummy(ImVec2(0, 8 * s));
+                        for (int r = 0; r < 6; r++) {
+                            bool sel = rep_reason == r;
+                            if (sel) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.24f));
+                                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.90f));
+                            }
+                            if (ImGui::Button(reasons[r], ImVec2(-1, 32 * s))) { rep_reason = r; rep_err.clear(); }
+                            if (sel) ImGui::PopStyleColor(2);
+                        }
+                        ImGui::Dummy(ImVec2(0, 8 * s));
+                        ImGui::InputTextMultiline("##rep_desc_al", rep_desc, sizeof rep_desc, ImVec2(-1, 74 * s));
+                        if (!rep_err.empty()) ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", rep_err.c_str());
+                        ImGui::Dummy(ImVec2(0, 10 * s));
+                        float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                        if (ImGui::Button("Submit Report##al_rp_sub", ImVec2(abw, 40 * s))) {
+                            if (rep_reason < 0) rep_err = "Please select a reason.";
+                            else {
+                                g_online_msg = "Report submitted for \"" + al.name + "\" (" + al.id + ") — placeholder";
+                                g_online_msg_err = false;
+                                ImGui::CloseCurrentPopup();
+                            }
+                        }
+                        ImGui::PopStyleColor(2);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel##al_rp_cancel", ImVec2(abw, 40 * s)) ||
+                            (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                                 ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
+                            ImGui::CloseCurrentPopup();
+                        end_online_modal();
+                    }
+
+                    bar = g_online_msg.empty() ? Status{C_GREEN, "In lobby: " + al.name + " (" + al.id + ")"}
+                                               : Status{g_online_msg_err ? C_RED : C_GREEN, g_online_msg};
+                    if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
+                } else {
+
+                // Heading row: title on the left, 3 action buttons on the right (space-between)
+                float x = 56, w = W_ - 112, y = 80;
+                ImVec2 ts = text(dl, F_H1, 34, x, y + 2, C_TEXT, "Online Multiplayer");
+                char cnt[64];
+                snprintf(cnt, sizeof cnt, total == 1 ? "1 lobby" : "%d lobbies", total);
+                float cnt_w = text_size(F_LABEL, 13, cnt).x + 24;
+                dl->AddRectFilled(P(x + ts.x + 14, y + ts.y / 2 - 11), P(x + ts.x + 14 + cnt_w, y + ts.y / 2 + 15),
+                                  IM_COL32(189, 174, 255, 40), 13 * g_s);
+                text(dl, F_LABEL, 13, x + ts.x + 26, y + ts.y / 2 + 2 - text_size(F_LABEL, 13, cnt).y / 2,
+                     IM_COL32(127, 230, 224, 255), cnt);
+
+                bool filter_active = g_online_filter_type >= 0 || g_online_filter_vis >= 0 || fid_q.size() > 0;
+                auto btn_w = [&](const char *lbl, float fs, float h) {
+                    float isz = fs * 1.15f, pad = h * 0.42f, gap = isz * 0.55f;
+                    return text_size(F_LABEL, fs, lbl).x + 2 * pad + isz + gap + 6;
+                };
+                float bw_filter = fmaxf(104, btn_w("Filter", 14, 40));
+                float bw_refresh = fmaxf(116, btn_w("Refresh", 14, 40));
+                float bw_create = fmaxf(112, btn_w("Create", 14, 40));
+                float bgap = 8;
+                float rx = x + w - bw_filter;
+                if (button("##ol_filter", "Filter", rx, y + 3, bw_filter, 40, BTN_SECONDARY, true, IC_FILTER, F_LABEL, 14))
+                    open_filter = true;
+                if (filter_active) dl->AddCircleFilled(P(rx + bw_filter - 10, y + 11), 4 * g_s, C_CORAL);
+                rx -= bw_refresh + bgap;
+                if (button("##ol_refresh", "Refresh", rx, y + 3, bw_refresh, 40, BTN_SECONDARY, true, IC_REFRESH, F_LABEL, 14)) {
+                    g_online_msg = "Lobby list refreshed (placeholder)";
+                    g_online_msg_err = false;
+                }
+                rx -= bw_create + bgap;
+                if (button("##ol_create", "Create", rx, y + 3, bw_create, 40, BTN_PRIMARY, true, IC_PLUS, F_LABEL, 14)) {
+                    cr_name[0] = 0;
+                    cr_pass[0] = 0;
+                    cr_max_players = 4;
+                    cr_type = LOBBY_CASUAL;
+                    cr_private = false;
+                    cr_err.clear();
+                    open_create = true;
+                }
+
+                // Column labels bar
+                y += 52;
+                float col_lock = 14, col_name = 40, col_type = w * 0.34f, col_host = w * 0.48f;
+                float col_id = w * 0.64f, col_players = w * 0.77f;
+                text(dl, F_SMALL, 11, x + col_name, y, C_MUTED, "LOBBY");
+                text(dl, F_SMALL, 11, x + col_type, y, C_MUTED, "TYPE");
+                text(dl, F_SMALL, 11, x + col_host, y, C_MUTED, "HOST");
+                text(dl, F_SMALL, 11, x + col_id, y, C_MUTED, "LOBBY ID");
+                text(dl, F_SMALL, 11, x + col_players, y, C_MUTED, "PLAYERS");
+                float act_lbl_w = text_size(F_SMALL, 11, "ACTIONS").x;
+                text(dl, F_SMALL, 11, x + w - 16 - act_lbl_w, y, C_MUTED, "ACTIONS");
+                y += 20;
+
+                // Listing (10 entries per page)
+                float footer_h = 44;
+                float list_h = H_ - 48 - 10 - footer_h - 8 - y;
+                int start = g_online_page * ONLINE_PAGE_SIZE;
+                int end = start + ONLINE_PAGE_SIZE;
+                if (end > total) end = total;
+
+                ImGui::SetCursorScreenPos(P(x, y));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                ImGui::BeginChild("##online_list", S(w, list_h), 0, ImGuiWindowFlags_NavFlattened);
+                ImDrawList *cl = ImGui::GetWindowDrawList();
+                if (total == 0) {
+                    ImVec2 o = ImGui::GetCursorScreenPos();
+                    cl->AddText(F_BODY, 15 * g_fb * g_s, ImVec2(o.x + 12 * g_s, o.y + 18 * g_s), C_MUTED,
+                                "No lobbies match your current filter.");
+                }
+                float rh = 42, rgap = 4;
+                for (int row = start; row < end; row++) {
+                    int idx = filtered[row];
+                    const LobbyEntry &l = g_lobbies[idx];
+                    ImVec2 o = ImGui::GetCursorScreenPos();
+                    ImVec2 save_o = g_o;
+                    g_o = o;
+                    float rw = total > 0 && (end - start) * (rh + rgap) > list_h ? w - 14 : w;
+
+                    cl->AddRectFilled(P(0, 0), P(rw, rh), C_PANEL, 10 * g_s);
+                    cl->AddRect(P(0, 0), P(rw, rh), C_LINE, 10 * g_s, 0, 1.0f * g_s);
+
+                    // Lock icon only for private lobbies
+                    if (l.is_private)
+                        icon(cl, IC_LOCK, col_lock + 10, rh / 2, 16, C_CORAL_HI);
+
+                    // Lobby name
+                    float name_max = col_type - col_name - 12;
+                    cl->PushClipRect(P(col_name, 0), P(col_name + name_max, rh), true);
+                    text(cl, F_LABEL, 14, col_name, (rh - text_size(F_LABEL, 14, "A").y) / 2, C_TEXT, l.name.c_str());
+                    cl->PopClipRect();
+
+                    // Type pill
+                    const char *tl = lobby_type_label(l.type);
+                    ImVec2 tsz = text_size(F_LABEL, 12, tl);
+                    float pw = tsz.x + 20, ph = 22, py = (rh - ph) / 2;
+                    cl->AddRectFilled(P(col_type, py), P(col_type + pw, py + ph), lobby_type_bg(l.type), 11 * g_s);
+                    text(cl, F_LABEL, 12, col_type + 10, py + (ph - tsz.y) / 2, lobby_type_fg(l.type), tl);
+
+                    // Host name (censored as first 2 letters + "...." for private lobbies only; full name for public)
+                    std::string ch = l.is_private ? online_censor_host(l.host) : l.host;
+                    text(cl, F_BODY, 14, col_host, (rh - text_size(F_BODY, 14, "A").y) / 2, C_SOFT, ch.c_str());
+
+                    // Unique 6-char lobby ID + copy icon (changes to check mark upon copying, nothing else)
+                    ImVec2 id_sz = text(cl, F_LABEL, 13, col_id, (rh - text_size(F_LABEL, 13, "A").y) / 2, C_LILAC, l.id.c_str());
+                    ImGui::PushID(idx);
+                    bool is_copied = !g_online_copied_id.empty() && g_online_copied_id == l.id && ImGui::GetTime() < g_online_copied_until;
+                    if (button("##copy_id", "", col_id + id_sz.x + 6, (rh - 24) / 2, 24, 24, BTN_GHOST, true,
+                               is_copied ? IC_CHECK : IC_COPY, F_LABEL, 12)) {
+                        SDL_SetClipboardText(l.id.c_str());
+                        g_online_copied_id = l.id;
+                        g_online_copied_until = ImGui::GetTime() + 2.0;
+                    }
+
+                    // current/total players with people icon
+                    char pc[24];
+                    snprintf(pc, sizeof pc, "%d/%d", l.current_players, l.max_players);
+                    icon(cl, IC_USERS, col_players + 9, rh / 2, 16, C_MUTED);
+                    text(cl, F_BODY, 14, col_players + 24, (rh - text_size(F_BODY, 14, "A").y) / 2, C_TEXT, pc);
+
+                    // Space-between -> icon-only Join, Report, and Block buttons (no visible labels, no tooltips)
+                    float bx_block = rw - 10 - 34;
+                    float bx_report = bx_block - 6 - 34;
+                    float bx_join = bx_report - 6 - 34;
+                    if (button("##join", "", bx_join, (rh - 30) / 2, 34, 30, BTN_SECONDARY, true, IC_JOIN, F_LABEL, 14)) {
+                        if (l.is_private) {
+                            join_idx = idx;
+                            join_pass[0] = 0;
+                            join_err.clear();
+                            open_join = true;
+                        } else {
+                            online_enter_lobby(l, false);
+                            g_online_msg = "Joined lobby \"" + l.name + "\" (" + l.id + ")";
+                            g_online_msg_err = false;
+                        }
+                    }
+                    if (button("##report", "", bx_report, (rh - 30) / 2, 34, 30, BTN_DANGER, true, IC_FLAG, F_LABEL, 14)) {
+                        rep_idx = idx;
+                        rep_reason = -1;
+                        rep_desc[0] = 0;
+                        rep_err.clear();
+                        open_report = true;
+                    }
+                    if (button("##block", "", bx_block, (rh - 30) / 2, 34, 30, BTN_DANGER, true, IC_BLOCK, F_LABEL, 14)) {
+                        g_online_blocked_ids.push_back(l.id);
+                        g_online_msg = "Blocked lobby \"" + l.name + "\" (" + l.id + ") — placeholder";
+                        g_online_msg_err = false;
+                    }
+                    ImGui::PopID();
+
+                    g_o = save_o;
+                    ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + (rh + rgap) * g_s));
+                    ImGui::Dummy(ImVec2(1, 0));
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+
+                // Pagination bar
+                float fy = H_ - 48 - 10 - footer_h;
+                panel(dl, x, fy, w, footer_h, IM_COL32(37, 32, 57, 175), C_LINE, 10);
+                char range_t[64];
+                if (total == 0) snprintf(range_t, sizeof range_t, "Showing 0 of 0");
+                else snprintf(range_t, sizeof range_t, "Showing %d\xE2\x80\x93%d of %d", start + 1, end, total);
+                text(dl, F_BODY, 13, x + 16, fy + (footer_h - text_size(F_BODY, 13, "A").y) / 2, C_MUTED, range_t);
+
+                float pbtn_w = 88, pbtn_h = 30, pby = fy + (footer_h - pbtn_h) / 2;
+                float prx = x + w - 12 - pbtn_w;
+                if (button("##ol_next", "Next", prx, pby, pbtn_w, pbtn_h, BTN_SECONDARY, g_online_page + 1 < total_pages,
+                           IC_CHEV_RIGHT, F_LABEL, 13))
+                    g_online_page++;
+                char pg_t[48];
+                snprintf(pg_t, sizeof pg_t, "Page %d / %d", g_online_page + 1, total_pages);
+                ImVec2 pgsz = text_size(F_LABEL, 13, pg_t);
+                prx -= pgsz.x + 22;
+                text(dl, F_LABEL, 13, prx + 4, fy + (footer_h - pgsz.y) / 2, C_TEXT, pg_t);
+                prx -= pbtn_w + 12;
+                if (button("##ol_prev", "Prev", prx, pby, pbtn_w, pbtn_h, BTN_SECONDARY, g_online_page > 0,
+                           IC_CHEV_LEFT, F_LABEL, 13))
+                    g_online_page--;
+
+                // Open queued popups outside the child window
+                if (open_create) ImGui::OpenPopup("##online_create"), open_create = false;
+                if (open_filter) ImGui::OpenPopup("##online_filter"), open_filter = false;
+                if (open_join) ImGui::OpenPopup("##online_join"), open_join = false;
+                if (open_report) ImGui::OpenPopup("##online_report"), open_report = false;
+
+                // ---- Create Lobby Modal
+                if (begin_online_modal("##online_create", s, 500.0f)) {
+                    ImGui::PushFont(F_H2);
+                    ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Create Lobby");
+                    ImGui::PopFont();
+                    ImGui::PushFont(F_SMALL);
+                    ImGui::TextDisabled("%s", "Placeholder — no lobby is broadcast yet.");
+                    ImGui::PopFont();
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Lobby name (5-15 characters)");
+                    ImGui::PopFont();
+                    ImGui::SetNextItemWidth(-1);
+                    ui_input_text("##cr_name", cr_name, sizeof cr_name, 0, "e.g. Hisui Hangout", "Lobby name");
+                    ImGui::Dummy(ImVec2(0, 6 * s));
+
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Max players (2-5)");
+                    ImGui::PopFont();
+                    if (ImGui::Button("-##cr_dec", ImVec2(40 * s, 32 * s)) && cr_max_players > 2) cr_max_players--;
+                    ImGui::SameLine();
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::Text("  %d players  ", cr_max_players);
+                    ImGui::PopFont();
+                    ImGui::SameLine();
+                    if (ImGui::Button("+##cr_inc", ImVec2(40 * s, 32 * s)) && cr_max_players < 5) cr_max_players++;
+                    ImGui::Dummy(ImVec2(0, 6 * s));
+
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Type");
+                    ImGui::PopFont();
+                    float tw3 = (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) / 3.0f;
+                    const char *t_opts[3] = {"Casual", "PvP", "Trade"};
+                    for (int t = 0; t < 3; t++) {
+                        if (t > 0) ImGui::SameLine();
+                        bool sel = cr_type == t;
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.85f));
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                        if (ImGui::Button(t_opts[t], ImVec2(tw3, 34 * s))) cr_type = t;
+                        if (sel) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Dummy(ImVec2(0, 6 * s));
+
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Visibility");
+                    ImGui::PopFont();
+                    float vw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    if (!cr_private) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.85f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                    }
+                    if (ImGui::Button("Public", ImVec2(vw2, 34 * s))) { cr_private = false; cr_pass[0] = 0; }
+                    if (!cr_private) ImGui::PopStyleColor(2);
+                    ImGui::SameLine();
+                    if (cr_private) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.85f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                    }
+                    if (ImGui::Button("Private", ImVec2(vw2, 34 * s))) cr_private = true;
+                    if (cr_private) ImGui::PopStyleColor(2);
+
+                    if (cr_private) {
+                        ImGui::Dummy(ImVec2(0, 6 * s));
+                        ImGui::PushFont(F_LABEL);
+                        ImGui::TextUnformatted("Password (required)");
+                        ImGui::PopFont();
+                        ImGui::SetNextItemWidth(-1);
+                        ui_input_text("##cr_pass", cr_pass, sizeof cr_pass, ImGuiInputTextFlags_Password,
+                                      "Enter lobby password", "Password");
+                    }
+
+                    if (!cr_err.empty()) {
+                        ImGui::Dummy(ImVec2(0, 6 * s));
+                        ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", cr_err.c_str());
+                    }
+
+                    ImGui::Dummy(ImVec2(0, 12 * s));
+                    float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                    if (ImGui::Button("Create Lobby", ImVec2(abw, 40 * s))) {
+                        std::string nm = online_trim(cr_name), pw = online_trim(cr_pass);
+                        if (nm.size() < 5 || nm.size() > 15) cr_err = "Lobby name must be 5 to 15 characters.";
+                        else if (cr_private && pw.empty()) cr_err = "Password is required for private lobbies.";
+                        else {
+                            LobbyEntry nl;
+                            nl.id = online_new_lobby_id();
+                            nl.name = nm;
+                            nl.host = "You";
+                            nl.password = cr_private ? pw : "";
+                            nl.type = (LobbyType)cr_type;
+                            nl.current_players = 1;
+                            nl.max_players = cr_max_players;
+                            nl.is_private = cr_private;
+                            g_lobbies.insert(g_lobbies.begin(), nl);
+                            g_online_page = 0;
+                            online_enter_lobby(nl, true);
+                            g_online_msg = "Created lobby \"" + nl.name + "\" (" + nl.id + ")";
+                            g_online_msg_err = false;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::PopStyleColor(2);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel##cr_cancel", ImVec2(abw, 40 * s)) ||
+                        (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
+                        ImGui::CloseCurrentPopup();
+                    end_online_modal();
+                }
+
+                // ---- Join Private Lobby Modal
+                if (begin_online_modal("##online_join", s, 440.0f)) {
+                    bool valid_idx = join_idx >= 0 && join_idx < (int)g_lobbies.size();
+                    ImGui::PushFont(F_H2);
+                    ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Private Lobby");
+                    ImGui::PopFont();
+                    if (valid_idx) {
+                        const LobbyEntry &jl = g_lobbies[join_idx];
+                        ImGui::PushFont(F_BODY);
+                        ImGui::Text("%s  (%s)", jl.name.c_str(), jl.id.c_str());
+                        ImGui::TextDisabled("Host: %s  ·  %d/%d players", online_censor_host(jl.host).c_str(),
+                                            jl.current_players, jl.max_players);
+                        ImGui::PopFont();
+                    }
+                    ImGui::Dummy(ImVec2(0, 10 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Enter password");
+                    ImGui::PopFont();
+                    ImGui::SetNextItemWidth(-1);
+                    bool enter = ui_input_text("##join_pass", join_pass, sizeof join_pass,
+                                               ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue,
+                                               "Lobby password", "Password");
+                    if (!join_err.empty()) {
+                        ImGui::Dummy(ImVec2(0, 6 * s));
+                        ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", join_err.c_str());
+                    }
+                    ImGui::Dummy(ImVec2(0, 12 * s));
+                    float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                    bool do_join = ImGui::Button("Join", ImVec2(abw, 40 * s)) || enter;
+                    ImGui::PopStyleColor(2);
+                    if (do_join && valid_idx) {
+                        const LobbyEntry &jl = g_lobbies[join_idx];
+                        std::string pw = online_trim(join_pass);
+                        if (pw.empty()) join_err = "Please enter the password.";
+                        else if (!jl.password.empty() && pw != jl.password) join_err = "Incorrect password.";
+                        else {
+                            online_enter_lobby(jl, false);
+                            g_online_msg = "Joined private lobby \"" + jl.name + "\" (" + jl.id + ")";
+                            g_online_msg_err = false;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel##jn_cancel", ImVec2(abw, 40 * s)) ||
+                        (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
+                        ImGui::CloseCurrentPopup();
+                    end_online_modal();
+                }
+
+                // ---- Report Lobby Modal
+                if (begin_online_modal("##online_report", s, 470.0f)) {
+                    static const char *const reasons[] = {
+                        "Inappropriate lobby name",
+                        "Inappropriate host name",
+                        "Spam or fake lobby",
+                        "Harassment or toxic behavior",
+                        "Cheating or exploiting",
+                        "Other"
+                    };
+                    bool valid_idx = rep_idx >= 0 && rep_idx < (int)g_lobbies.size();
+                    ImGui::PushFont(F_H2);
+                    ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Report Lobby");
+                    ImGui::PopFont();
+                    if (valid_idx) {
+                        const LobbyEntry &rl = g_lobbies[rep_idx];
+                        ImGui::PushFont(F_BODY);
+                        ImGui::TextDisabled("%s  (%s)", rl.name.c_str(), rl.id.c_str());
+                        ImGui::PopFont();
+                    }
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Select a reason");
+                    ImGui::PopFont();
+                    for (int r = 0; r < 6; r++) {
+                        bool sel = rep_reason == r;
+                        if (sel) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.24f));
+                            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.90f));
+                        }
+                        if (ImGui::Button(reasons[r], ImVec2(-1, 32 * s))) { rep_reason = r; rep_err.clear(); }
+                        if (sel) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Describe the issue (optional)");
+                    ImGui::PopFont();
+                    ImGui::InputTextMultiline("##rep_desc", rep_desc, sizeof rep_desc, ImVec2(-1, 74 * s));
+                    if (!rep_err.empty()) {
+                        ImGui::Dummy(ImVec2(0, 4 * s));
+                        ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", rep_err.c_str());
+                    }
+                    ImGui::Dummy(ImVec2(0, 10 * s));
+                    float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                    if (ImGui::Button("Submit Report", ImVec2(abw, 40 * s)) && valid_idx) {
+                        if (rep_reason < 0) rep_err = "Please select a reason.";
+                        else {
+                            const LobbyEntry &rl = g_lobbies[rep_idx];
+                            g_online_msg = "Report submitted for \"" + rl.name + "\" (" + rl.id + ") — placeholder";
+                            g_online_msg_err = false;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::PopStyleColor(2);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel##rp_cancel", ImVec2(abw, 40 * s)) ||
+                        (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                                             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
+                        ImGui::CloseCurrentPopup();
+                    end_online_modal();
+                }
+
+                // ---- Filter Modal
+                if (begin_online_modal("##online_filter", s, 440.0f)) {
+                    ImGui::PushFont(F_H2);
+                    ImGui::TextColored(ImVec4(1, 0.776f, 0.56f, 1), "%s", "Filter Lobbies");
+                    ImGui::PopFont();
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Type");
+                    ImGui::PopFont();
+                    const char *ft[4] = {"All##ft", "Casual##ft", "PvP##ft", "Trade##ft"};
+                    float fw4 = (ImGui::GetContentRegionAvail().x - 3 * ImGui::GetStyle().ItemSpacing.x) / 4.0f;
+                    for (int i = 0; i < 4; i++) {
+                        if (i > 0) ImGui::SameLine();
+                        bool sel = g_online_filter_type == i - 1;
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.85f));
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                        if (ImGui::Button(ft[i], ImVec2(fw4, 34 * s))) { g_online_filter_type = i - 1; g_online_page = 0; }
+                        if (sel) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Visibility");
+                    ImGui::PopFont();
+                    const char *fv[3] = {"All##fv", "Public##fv", "Private##fv"};
+                    float fw3 = (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) / 3.0f;
+                    for (int i = 0; i < 3; i++) {
+                        if (i > 0) ImGui::SameLine();
+                        bool sel = g_online_filter_vis == i - 1;
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.54f, 0.44f, 0.85f));
+                        if (sel) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.15f, 0.08f, 0.14f, 1.0f));
+                        if (ImGui::Button(fv[i], ImVec2(fw3, 34 * s))) { g_online_filter_vis = i - 1; g_online_page = 0; }
+                        if (sel) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Dummy(ImVec2(0, 8 * s));
+                    ImGui::PushFont(F_LABEL);
+                    ImGui::TextUnformatted("Lobby ID");
+                    ImGui::PopFont();
+                    ImGui::SetNextItemWidth(-1);
+                    if (ui_input_text("##ol_fid", g_online_filter_id, sizeof g_online_filter_id,
+                                      ImGuiInputTextFlags_CharsUppercase, "e.g. H7K2P9", "Lobby ID"))
+                        g_online_page = 0;
+                    ImGui::Dummy(ImVec2(0, 12 * s));
+                    float abw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    if (ImGui::Button("Clear", ImVec2(abw, 38 * s))) {
+                        g_online_filter_type = -1;
+                        g_online_filter_vis = -1;
+                        g_online_filter_id[0] = 0;
+                        g_online_page = 0;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Done", ImVec2(abw, 38 * s)) ||
+                        ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+                        ImGui::CloseCurrentPopup();
+                    end_online_modal();
+                }
+
+                bar = g_online_msg.empty() ? Status{C_LILAC, "Online Multiplayer preview — placeholder lobbies"}
+                                           : Status{g_online_msg_err ? C_RED : C_GREEN, g_online_msg};
+                if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
+                }  // end else (listing view)
             }
 
             // ================= Saves
