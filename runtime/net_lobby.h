@@ -92,6 +92,7 @@ bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_
                     uint8_t mission_num, uint8_t max_pkmn_level, uint8_t star_rank,
                     bool save_valid, const uint8_t *party_check, uint8_t party_check_count);
 bool net_lobby_has_joined(const char *lobby_id);
+bool net_lobby_has_reported(const char *lobby_id);
 bool net_lobby_report(const char *lobby_id, uint8_t reason_idx);
 void net_lobby_leave(void);
 

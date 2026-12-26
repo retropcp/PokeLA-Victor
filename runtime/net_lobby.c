@@ -388,7 +388,10 @@ static bool host_is_banned(uint32_t ip) {
     return false;
 }
 
+static void apply_reports_to_lobby(NetLobbyInfo *info);
+
 static void host_broadcast_beacon(void) {
+    apply_reports_to_lobby(&g.active);
     uint8_t p[72];
     memset(p, 0, sizeof p);
     put_u64(p + 0, g.instance_id);
@@ -412,18 +415,20 @@ static void host_broadcast_beacon(void) {
     p[61] = g.active.star_req;
     p[62] = g.active.locked_for_edit ? 1 : 0;
     p[63] = g.active.chat_enabled ? 1 : 0;
+    p[64] = g.active.report_count > 5 ? 5 : (uint8_t)g.active.report_count;
+    for (int i = 0; i < 5; i++) p[65 + i] = g.active.report_reasons[i];
 
     struct sockaddr_in bcast = {0};
     bcast.sin_family = AF_INET;
     bcast.sin_port = htons(NET_LOBBY_PORT);
     bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 64);
+    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 70);
 
     struct sockaddr_in mcast = {0};
     mcast.sin_family = AF_INET;
     mcast.sin_port = htons(NET_LOBBY_PORT);
     inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
-    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 64);
+    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 70);
 }
 
 static void write_lobby_meta(uint8_t out[12]) {
@@ -694,6 +699,14 @@ static void handle_beacon(const struct sockaddr_in *from, const uint8_t *p, uint
     }
     info.chat_enabled = (len >= 64) ? (p[63] != 0) : true;
     apply_reports_to_lobby(&info);
+    if (len >= 70) {
+        uint16_t b_cnt = p[64] > 5 ? 5 : p[64];
+        if (b_cnt > info.report_count) info.report_count = b_cnt;
+        for (int i = 0; i < 5; i++) {
+            if (p[65 + i] > info.report_reasons[i])
+                info.report_reasons[i] = p[65 + i] > 5 ? 5 : p[65 + i];
+        }
+    }
     info.last_seen_ms = t;
 
     for (int i = 0; i < g.discovered_count; i++) {
@@ -1175,6 +1188,24 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
     uint64_t t = now_ms();
 
     if (g.state == NET_STATE_HOSTING) {
+        if (type == MSG_REPORT && len >= 48) {
+            char raw_rid[7], rid[7];
+            memcpy(raw_rid, p, 6); raw_rid[6] = 0;
+            sanitize_alnum(raw_rid, rid, 6);
+            if (strlen(rid) == 6 && !strcmp(rid, g.active.id)) {
+                uint64_t ruid = get_u64(p + 7);
+                uint8_t rsn = p[15];
+                const uint8_t *rcpt = p + 16;
+                uint8_t exp[32];
+                compute_join_receipt(exp, g.host_report_secret, rid, ruid);
+                if (host_has_joined_uid(ruid) && crypto_verify32(exp, rcpt) == 0) {
+                    record_report(rid, ruid, rsn);
+                    apply_reports_to_lobby(&g.active);
+                    host_broadcast_beacon();
+                }
+            }
+            return;
+        }
         if (type == MSG_JOIN_REQ && len >= 67) {
             if (strncmp((const char *)p, g.active.id, 6) != 0) {
                 uint8_t e = ERR_NOTFOUND;
@@ -1419,7 +1450,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             g.last_hb_ms = t;
             g.last_hb_sent_ms = t;
             g.chat_count = 0;
-            push_chat("", 0, "Joined lobby. Chat is end-to-end encrypted (XChaCha20-Poly1305).", false, true);
+            push_chat("", 0, "Joined lobby. Chat is encrypted.", false, true);
             set_status("Joined lobby.", false);
             crypto_wipe(plain, sizeof plain);
             return;
@@ -1634,8 +1665,12 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
                     uint8_t exp[32];
                     compute_join_receipt(exp, g.host_report_secret, rid, ruid);
                     if (!host_has_joined_uid(ruid) || crypto_verify32(exp, rcpt) != 0) continue;
+                    record_report(rid, ruid, rsn);
+                    apply_reports_to_lobby(&g.active);
+                    host_broadcast_beacon();
+                } else {
+                    record_report(rid, ruid, rsn);
                 }
-                record_report(rid, ruid, rsn);
             }
         } else {
             handle_direct_pkt(&from, type, buf + 8, plen);
@@ -1871,7 +1906,7 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
     host_rebuild_players();
     host_broadcast_beacon();
     g.last_beacon_ms = now_ms();
-    push_chat("", 0, "Lobby created. Broadcasting on LAN port 47900 (chat is E2EE).", false, true);
+    push_chat("", 0, "Lobby created. Chat is encrypted.", false, true);
     set_status("Hosting lobby on LAN.", false);
     return true;
 }
@@ -1925,11 +1960,24 @@ bool net_lobby_has_joined(const char *lobby_id) {
     return lobby_id && *lobby_id && get_join_receipt(lobby_id, NULL);
 }
 
+bool net_lobby_has_reported(const char *lobby_id) {
+    if (!lobby_id || !lobby_id[0]) return false;
+    for (int i = 0; i < g.report_entry_count; i++) {
+        if (!strcmp(g.reports[i].id, lobby_id) && g.reports[i].uid == g.instance_id)
+            return true;
+    }
+    return false;
+}
+
 bool net_lobby_report(const char *lobby_id, uint8_t reason_idx) {
     if (!lobby_id || !lobby_id[0] || reason_idx >= 5) return false;
     uint8_t rcpt[32];
     if (!get_join_receipt(lobby_id, rcpt)) {
         set_status("You can only report a lobby you have joined.", true);
+        return false;
+    }
+    if (net_lobby_has_reported(lobby_id)) {
+        set_status("You have already reported this lobby.", true);
         return false;
     }
     uint64_t t = now_ms();
@@ -1945,12 +1993,27 @@ bool net_lobby_report(const char *lobby_id, uint8_t reason_idx) {
     put_u64(rp + 7, g.instance_id);
     rp[15] = reason_idx;
     memcpy(rp + 16, rcpt, 32);
+    // Deliver via broadcast, multicast, AND directly to the host so reports never drop on multi-adapter Windows PCs
     struct sockaddr_in bcast = {0};
     bcast.sin_family = AF_INET; bcast.sin_port = htons(NET_LOBBY_PORT); bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     send_pkt(g.direct_sock, &bcast, MSG_REPORT, rp, sizeof rp);
     struct sockaddr_in mcast = {0};
     mcast.sin_family = AF_INET; mcast.sin_port = htons(NET_LOBBY_PORT); inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
     send_pkt(g.direct_sock, &mcast, MSG_REPORT, rp, sizeof rp);
+    if (g.state == NET_STATE_JOINED && !strcmp(g.active.id, lobby_id)) {
+        send_pkt(g.direct_sock, &g.host_addr, MSG_REPORT, rp, sizeof rp);
+    } else {
+        for (int i = 0; i < g.discovered_count; i++) {
+            if (!strcmp(g.discovered[i].id, lobby_id) && g.discovered[i].direct_port > 0) {
+                struct sockaddr_in dst = {0};
+                dst.sin_family = AF_INET;
+                dst.sin_addr.s_addr = g.discovered[i].addr_ip;
+                dst.sin_port = htons(g.discovered[i].direct_port);
+                send_pkt(g.direct_sock, &dst, MSG_REPORT, rp, sizeof rp);
+                break;
+            }
+        }
+    }
     return true;
 }
 

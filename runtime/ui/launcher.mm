@@ -1668,11 +1668,18 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         L(4, 20.5f, 20, 20.5f);
         break;
     }
-    case IC_INFO:
-        dl->AddCircle(Q(12, 12), 8.8f * u * g_s, col, 24, t);
-        dl->AddCircleFilled(Q(12, 8.0f), 1.15f * u * g_s, col);
-        L(12, 11.2f, 12, 16.5f);
+    case IC_INFO: {
+        ImVec2 p0 = P(cx, cy);
+        ImVec2 ic = ImVec2(floorf(p0.x) + 0.5f, floorf(p0.y) + 0.5f);
+        float r = floorf(size * 0.43f * g_s) + 0.5f;
+        float sw = fmaxf(1.3f, size * 0.09f * g_s);
+        float hw = fmaxf(0.85f, r * 0.145f);
+        dl->AddCircle(ic, r, col, 32, sw);
+        dl->AddCircleFilled(ImVec2(ic.x, ic.y - r * 0.42f), fmaxf(1.1f, r * 0.165f), col, 16);
+        dl->AddRectFilled(ImVec2(ic.x - hw, ic.y - r * 0.12f),
+                          ImVec2(ic.x + hw, ic.y + r * 0.55f), col, hw);
         break;
+    }
     case IC_EDIT: {
         ImVec2 p[] = {Q(16.5f, 4), Q(20, 7.5f), Q(8.5f, 19), Q(4.5f, 19.5f), Q(5, 15.5f)};
         dl->AddPolyline(p, 5, col, ImDrawFlags_Closed, t);
@@ -3180,12 +3187,12 @@ static bool online_dropdown(const char *id, const char *const *items, int count,
     ImGui::PopID();
     return changed;
 }
-static void online_tooltip(const char *title, const char *sub1, const char *sub2, float s) {
+static void online_tooltip(const char *title, const char *sub1, const char *sub2, float s, const char *sub3 = NULL) {
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.094f, 0.078f, 0.157f, 0.98f)); // #181428
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.60f));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10 * s);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.3f * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(13 * s, 10 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16 * s, 10 * s));
     ImGui::BeginTooltip();
     ImGui::SetWindowFontScale(4.0f / 3.0f);
     ImGui::PushFont(F_LABEL);
@@ -3194,6 +3201,7 @@ static void online_tooltip(const char *title, const char *sub1, const char *sub2
     ImGui::PushFont(F_SMALL);
     if (sub1 && *sub1) ImGui::TextColored(ImVec4(0.878f, 0.843f, 0.910f, 1.0f), "%s", sub1);
     if (sub2 && *sub2) ImGui::TextColored(ImVec4(0.741f, 0.682f, 1.0f, 1.0f), "%s", sub2);
+    if (sub3 && *sub3) ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "%s", sub3);
     ImGui::PopFont();
     ImGui::EndTooltip();
     ImGui::PopStyleVar(3);
@@ -4087,7 +4095,7 @@ extern "C" void launcher_run(const char *root) {
                     if (!begin_online_modal(popup_id, s, 468.0f)) return;
                     const char *m_title = is_edit ? (edit_from_promote ? "You are now Host \xE2\x80\x94 Review Settings" : "Edit Lobby") : "Create Lobby";
                     const char *m_sub = is_edit ? (edit_from_promote ? "Joins are paused until you save or cancel." : "Update lobby rules for incoming players.")
-                                                : "Broadcasts on local / private virtual LAN (UDP 47900).";
+                                                : "Visible to players on your local or virtual LAN.";
                     bool x_closed = online_modal_header(m_title, C_CORAL_HI, m_sub, s, (is_edit && edit_from_promote) ? 19.5f : 25.0f);
                     float cw = ImGui::GetContentRegionAvail().x;
 
@@ -4226,9 +4234,16 @@ extern "C" void launcher_run(const char *root) {
                     if (online_modal_btn("##rp_sub", "Submit Report", abw, 42 * s, true, s)) {
                         if (rep_reason < 0) rep_err = "Please select a reason.";
                         else {
-                            net_lobby_report(rep_target_id, (uint8_t)rep_reason);
-                            g_online_msg = std::string("Report submitted for \"") + rep_target_name + "\" (" + rep_target_id + ")";
-                            g_online_msg_err = false;
+                            if (net_lobby_report(rep_target_id, (uint8_t)rep_reason)) {
+                                g_online_msg = std::string("Report submitted for \"") + rep_target_name + "\" (" + rep_target_id + ")";
+                                g_online_msg_err = false;
+                            } else {
+                                bool rerr = true;
+                                const char *rs = net_lobby_status(&rerr);
+                                g_online_msg = (rs && *rs) ? rs : "Could not submit report.";
+                                g_online_msg_err = true;
+                                net_lobby_clear_status();
+                            }
                             ImGui::CloseCurrentPopup();
                         }
                     }
@@ -4267,7 +4282,7 @@ extern "C" void launcher_run(const char *root) {
                     float bw_exit = fmaxf(98, abtn_w("Exit", 14, 40));
                     float bw_edit = fmaxf(96, abtn_w("Edit", 14, 40));
                     float rx = x + w;
-                    if (!net_lobby_is_host()) {
+                    if (!net_lobby_is_host() && !net_lobby_has_reported(al->id)) {
                         rx -= bw_report;
                         if (button("##al_report", "Report", rx, y + 3, bw_report, 40, BTN_SECONDARY, true, IC_FLAG, F_LABEL, 14)) {
                             snprintf(rep_target_name, sizeof rep_target_name, "%s", al->name);
@@ -4422,7 +4437,7 @@ extern "C" void launcher_run(const char *root) {
                     ImVec2 ch_t = text(dl, F_H2, 18, ix + 20, chat_y + 14, C_TEXT, "Chat");
                     float lock_x = ix + 20 + ch_t.x + 12;
                     icon(dl, IC_LOCK, lock_x + 6, chat_y + 14 + ch_t.y / 2, 13, C_GREEN);
-                    text(dl, F_SMALL, 11, lock_x + 18, chat_y + 14 + ch_t.y / 2 - text_size(F_SMALL, 11, "E").y / 2, C_GREEN, "E2EE");
+                    text(dl, F_SMALL, 11, lock_x + 18, chat_y + 14 + ch_t.y / 2 - text_size(F_SMALL, 11, "E").y / 2, C_GREEN, "Encrypted");
                     dl->AddLine(P(ix + 16, chat_y + 46), P(ix + right_w - 16, chat_y + 46), C_LINE, 1.0f * g_s);
 
                     // Scrollable messages list
@@ -4511,7 +4526,7 @@ extern "C" void launcher_run(const char *root) {
                     }
                     render_report_modal("##online_report");
 
-                    bar = g_online_msg.empty() ? Status{C_GREEN, std::string("In lobby: ") + al->name + " (" + al->id + ") · E2EE chat"}
+                    bar = g_online_msg.empty() ? Status{C_GREEN, std::string("In lobby: ") + al->name + " (" + al->id + ") \xC2\xB7 Encrypted chat"}
                                                : Status{g_online_msg_err ? C_RED : C_GREEN, g_online_msg};
                     if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
                 } else {
@@ -4674,22 +4689,23 @@ extern "C" void launcher_run(const char *root) {
                         if (l.is_private)
                             icon(cl, IC_LOCK, col_lock + 10, rh / 2, 16, C_CORAL_HI);
 
-                        float name_max = col_type - col_name - (l.report_count > 2 ? 60 : 12);
+                        float name_max = col_type - col_name - (l.report_count > 2 ? 52 : 12);
                         cl->PushClipRect(P(col_name, 0), P(col_name + name_max, rh), true);
                         ImVec2 lnm_sz = text(cl, F_LABEL, 14, col_name, (rh - text_size(F_LABEL, 14, "A").y) / 2, C_TEXT, l.name);
                         cl->PopClipRect();
                         if (l.report_count > 2) {
+                            char rlbl[8];
+                            snprintf(rlbl, sizeof rlbl, l.report_count >= 5 ? "5+" : "%u", l.report_count);
+                            ImVec2 rlsz = text_size(F_SMALL, 11, rlbl);
                             float wrx = col_name + fminf(lnm_sz.x, name_max) + 8;
-                            float wrw = l.report_count >= 5 ? 46.0f : 40.0f;
+                            float wrw = 20.0f + rlsz.x + 8.0f;
                             float wry = (rh - 22) / 2;
                             ImVec2 mp = ImGui::GetIO().MousePos;
                             ImVec2 wp0 = P(wrx, wry), wp1 = P(wrx + wrw, wry + 22);
                             bool whot = (mp.x >= wp0.x && mp.x <= wp1.x && mp.y >= wp0.y && mp.y <= wp1.y);
                             cl->AddRectFilled(wp0, wp1, whot ? IM_COL32(255, 116, 120, 80) : IM_COL32(255, 116, 120, 42), 9 * g_s);
-                            icon(cl, IC_WARN, wrx + 11, rh / 2, 12.5f, C_RED);
-                            char rlbl[8];
-                            snprintf(rlbl, sizeof rlbl, l.report_count >= 5 ? "5+" : "%u", l.report_count);
-                            text(cl, F_SMALL, 11, wrx + 21, (rh - text_size(F_SMALL, 11, rlbl).y) / 2, C_RED, rlbl);
+                            icon(cl, IC_WARN, wrx + 10.5f, rh / 2, 12.0f, C_RED);
+                            text(cl, F_SMALL, 11, wrx + 20.0f, (rh - rlsz.y) / 2, C_RED, rlbl);
                             if (whot) {
                                 char rt[48], s1[192] = "", s2[192] = "";
                                 snprintf(rt, sizeof rt, l.report_count >= 5 ? "5+ reports on this lobby" : "%u reports on this lobby", l.report_count);
@@ -4702,8 +4718,8 @@ extern "C" void launcher_run(const char *root) {
                                     added++;
                                 }
                                 if (!o1) snprintf(s1, sizeof s1, "\xE2\x80\xA2 Reported by multiple players");
-                                if (l.report_count >= 5) snprintf(s2 + o2, sizeof s2 - o2, "%sand more...", o2 ? "   " : "");
-                                online_tooltip(rt, s1, s2[0] ? s2 : NULL, g_s);
+                                const char *more = l.report_count >= 5 ? "and more..." : NULL;
+                                online_tooltip(rt, s1, s2[0] ? s2 : NULL, g_s, more);
                             }
                         }
 
@@ -4758,7 +4774,7 @@ extern "C" void launcher_run(const char *root) {
                         text(cl, F_BODY, 14, col_players + 24, (rh - text_size(F_BODY, 14, "A").y) / 2, C_TEXT, pc);
 
                         float bx_block = rw - 10 - 34;
-                        bool can_rep = net_lobby_has_joined(l.id);
+                        bool can_rep = net_lobby_has_joined(l.id) && !net_lobby_has_reported(l.id);
                         float bx_report = bx_block - 6 - 34;
                         float bx_join = (can_rep ? bx_report : bx_block) - 6 - 34;
                         if (button("##join", "", bx_join, (rh - 30) / 2, 34, 30, BTN_SECONDARY, true, IC_JOIN, F_LABEL, 14)) {
@@ -4969,7 +4985,7 @@ extern "C" void launcher_run(const char *root) {
                         end_online_modal();
                     }
 
-                    bar = g_online_msg.empty() ? Status{C_LILAC, "LAN / private virtual-LAN discovery active (UDP 47900)"}
+                    bar = g_online_msg.empty() ? Status{C_LILAC, "LAN / private virtual-LAN discovery active"}
                                                : Status{g_online_msg_err ? C_RED : C_GREEN, g_online_msg};
                     if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
                 }
