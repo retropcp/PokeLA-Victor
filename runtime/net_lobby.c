@@ -575,6 +575,8 @@ static void guest_send_rejoin(void) {
     send_pkt(g.direct_sock, &g.host_addr, MSG_REJOIN, pkt, sizeof pkt);
 }
 
+static const char *chat_validate(const char *s);
+
 static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
     if (!d || !d->has_pk || len <= 56 + 20) return;
     uint64_t src_uid = get_u64(p);
