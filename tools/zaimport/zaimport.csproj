@@ -10,6 +10,7 @@
   <ItemGroup>
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
     <PackageReference Include="LibHac" Version="0.19.0" />
+    <PackageReference Include="PKHeX.Core" Version="24.7.27" />
   </ItemGroup>
 
 </Project>

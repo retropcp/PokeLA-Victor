@@ -21,6 +21,7 @@ using Path = System.IO.Path;
 
 try
 {
+    if (args.Length == 2 && args[0] == "--verify-save") return SaveVerifier.Run(args[1]);
     if (args.Length == 3 && args[0] == "--nup") { Nup.Import(args[2], args[1]); return 0; }
     return Run(args);
 }

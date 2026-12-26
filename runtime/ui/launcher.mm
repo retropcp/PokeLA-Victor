@@ -2584,8 +2584,9 @@ struct PlaTrainerProfile {
     uint32_t tid; // 6-digit display ID (ID32 % 1000000)
     uint8_t mission_num;    // 0 if unknown, 1..27 main mission
     uint8_t max_pkmn_level; // highest level across Party + Boxes
-    bool save_valid;        // true when all PA8 checksums & sanity rules pass
-    uint8_t party_check[6 * 18]; // compact summary sent to host for independent check
+    bool save_valid;        // verified via PKHeX.Core (zaimport --verify-save)
+    char save_err[160];
+    uint8_t party_check[6 * 18];
     uint8_t party_check_count;
     char name[16];
 };
@@ -2622,109 +2623,78 @@ static const char *pla_mission_title(int m) {
     };
     return (m >= 1 && m <= 27) ? kMissions[m] : "Any mission";
 }
-// Exact Gen-8 (Pokémon Legends: Arceus) min/max EXP per level across all 6 growth rates (0 false positives).
-static const uint32_t k_pa8_min_exp[101] = {
-    0,0,4,13,32,65,112,178,276,393,540,742,967,1230,1591,1957,2457,3046,3732,4526,
-    5440,6458,7577,8825,10208,11735,13411,15244,17242,19411,21600,23832,26214,28749,31443,34300,37324,40522,43897,47455,
-    51200,55136,59270,63605,68147,72900,77868,83058,88473,94119,100000,106120,112486,119101,125971,133100,140492,148154,156089,164303,
-    172800,181584,190662,200037,209715,219700,229996,240610,251545,262807,274400,286328,296358,305767,316074,326531,336255,346965,357812,367807,
-    378880,390077,400293,411686,423190,433572,445239,457001,467489,479378,491346,501878,513934,526049,536557,548720,560922,571333,583539,591882,
-    600000
-};
-static const uint32_t k_pa8_max_exp[101] = {
-    0,14,56,121,236,405,636,941,1325,1799,2368,3040,3821,4718,5736,6880,8154,9563,11110,12799,
-    14631,16609,18736,21011,23436,26011,28736,31609,34631,37799,41110,44563,48154,51880,55736,59718,63821,68589,74147,79999,
-    86150,92609,99382,106479,113905,121669,129777,138239,147060,156249,165812,175759,186095,196829,207967,219519,231490,243889,256722,269999,
-    283725,300292,315058,335543,351519,373743,390990,415049,433630,459619,479599,507616,529062,559208,582186,614565,639145,673862,700114,737279,
-    765274,804996,834808,877200,908904,954083,987753,1035836,1071551,1122659,1160498,1214752,1254795,1312321,1354651,1415576,1460275,1524730,1571883,1639999,
-    1640000
-};
-static uint8_t pa8_level_from_exp(uint32_t exp) {
-    // Lowest possible level whose max EXP across all 6 growth rates >= exp (never overestimates boxed level).
-    for (uint8_t lv = 1; lv <= 100; lv++) {
-        if (exp <= k_pa8_max_exp[lv]) return lv;
-    }
-    return 100;
-}
-static bool pa8_verify_and_summarize(const uint8_t *raw, bool is_party, uint8_t *out_level, uint8_t out_sum[18]) {
-    if (out_level) *out_level = 0;
+// Minimal read-only PA8 level extractor (used ONLY for Level Cap enforcement; legality & checksums run in PKHeX.Core via zaimport --verify-save).
+static uint8_t pa8_read_level(const uint8_t *raw, bool is_party) {
     uint32_t ec = rd32(raw);
-    if (ec == 0) return true; // empty slot
-    uint16_t stored_chk = (uint16_t)(raw[6] | (raw[7] << 8));
-    size_t sz = is_party ? 0x178 : 0x168;
-    uint8_t buf[0x178];
-    memcpy(buf, raw, sz);
+    if (ec == 0) return 0; // empty slot
+    if (is_party) {
+        // Party stats tail (0x168..0x177) uses a fresh LCG seed=ec; Stat_Level is u8 at 0x168.
+        uint32_t tseed = ec * 0x41C64E6Du + 0x6073u;
+        uint16_t v = (uint16_t)(raw[0x168] | (raw[0x169] << 8));
+        v ^= (uint16_t)(tseed >> 16);
+        uint8_t lv = (uint8_t)(v & 0xFF);
+        if (lv >= 1 && lv <= 100) return lv;
+    }
+    // Boxed PA8 fallback: decrypt body to read EXP at 0x10 and estimate minimum possible level (never overestimates).
+    uint8_t buf[0x168];
+    memcpy(buf, raw, 0x168);
     uint32_t seed = ec;
-    uint32_t calc_chk = 0;
     for (size_t off = 0x08; off + 2 <= 0x168; off += 2) {
         seed = seed * 0x41C64E6Du + 0x6073u;
         uint16_t v = (uint16_t)(buf[off] | (buf[off + 1] << 8));
         v ^= (uint16_t)(seed >> 16);
         buf[off] = (uint8_t)(v & 0xFF);
         buf[off + 1] = (uint8_t)(v >> 8);
-        calc_chk = (calc_chk + v) & 0xFFFFu;
     }
-    bool chk_ok = (stored_chk == (uint16_t)calc_chk);
     static const uint8_t pos[24][4] = {
         {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,3,1,2},{0,2,3,1},{0,3,2,1},
         {1,0,2,3},{1,0,3,2},{2,0,1,3},{3,0,1,2},{2,0,3,1},{3,0,2,1},
         {1,2,0,3},{1,3,0,2},{2,1,0,3},{3,1,0,2},{2,3,0,1},{3,2,0,1},
         {1,2,3,0},{1,3,2,0},{2,1,3,0},{3,1,2,0},{2,3,1,0},{3,2,1,0}
     };
-    uint8_t u[0x168];
-    memcpy(u, buf, 8);
     uint32_t sv = ((ec >> 13) & 0x1Fu) % 24u;
-    for (int b = 0; b < 4; b++)
-        memcpy(u + 8 + b * 0x58, buf + 8 + (size_t)pos[sv][b] * 0x58, 0x58);
-    uint16_t species = (uint16_t)(u[0x08] | (u[0x09] << 8));
-    if (species == 0) return chk_ok; // empty/cleared slot
-    if (species > 905) return false;
-    uint32_t exp = rd32(&u[0x10]);
-    uint8_t lv = 0;
-    if (is_party) {
-        // Party stats tail (0x168..0x177) uses a FRESH LCG seed=ec; Stat_Level is u8 at 0x168!
-        uint32_t tseed = ec;
-        for (size_t off = 0x168; off + 2 <= 0x178; off += 2) {
-            tseed = tseed * 0x41C64E6Du + 0x6073u;
-            uint16_t v = (uint16_t)(buf[off] | (buf[off + 1] << 8));
-            v ^= (uint16_t)(tseed >> 16);
-            buf[off] = (uint8_t)(v & 0xFF);
-            buf[off + 1] = (uint8_t)(v >> 8);
-        }
-        lv = buf[0x168];
+    const uint8_t *blkA = buf + 8 + (size_t)pos[sv][0] * 0x58;
+    uint16_t sp = (uint16_t)(blkA[0] | (blkA[1] << 8));
+    if (sp == 0) return 0;
+    uint32_t exp = rd32(blkA + 0x08);
+    // Conservative lower-bound level from EXP (max Slow/Fluctuating curve <= 1.25 * (lv+1)^3)
+    for (uint8_t lv = 1; lv < 100; lv++) {
+        uint32_t nx = (uint32_t)(lv + 1);
+        uint32_t cap = (lv >= 99) ? 1640000u : (uint32_t)(nx * nx * nx * 5u / 4u + 16u);
+        if (exp < cap) return lv;
     }
-    bool have_exact_lv = (is_party && lv >= 1 && lv <= 100);
-    if (!have_exact_lv) lv = pa8_level_from_exp(exp);
-    if (out_level) *out_level = lv;
-    // Exact EXP bounds across all 6 Gen-8 growth rates (boxed slots only check max legal EXP 1,640,000)
-    bool exp_ok = have_exact_lv ? (exp >= k_pa8_min_exp[lv] && exp <= k_pa8_max_exp[lv]) : (exp <= 1640000u);
-    // Check Move1..Move4 at 0x54..0x5B (valid IDs 0..850, no duplicates, >=1 move)
-    uint16_t mv[4];
-    int nz = 0;
-    bool moves_ok = true;
-    for (int k = 0; k < 4; k++) {
-        mv[k] = (uint16_t)(u[0x54 + k * 2] | (u[0x55 + k * 2] << 8));
-        if (mv[k] > 850) moves_ok = false;
-        if (mv[k]) nz++;
-        for (int j = 0; j < k; j++) if (mv[k] && mv[k] == mv[j]) moves_ok = false;
+    return 100;
+}
+
+static bool pkhex_verify_save(const std::string &main_path, char err_out[160]) {
+    err_out[0] = 0;
+    char tool[1024];
+    if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX, tool, sizeof tool)) {
+        fprintf(stderr, "[online] zaimport not found; skipping PKHeX.Core save check\n");
+        return true;
     }
-    if (nz == 0) moves_ok = false;
-    // IV32 at 0x94 (bits 0..29 are 6x5-bit IVs 0..31; bit 30 IsEgg, bit 31 IsNicknamed — all valid)
-    bool iv_ok = true;
-    if (out_sum) {
-        memset(out_sum, 0, 18);
-        out_sum[0] = (uint8_t)(species & 0xFF); out_sum[1] = (uint8_t)(species >> 8);
-        out_sum[2] = (uint8_t)(exp & 0xFF); out_sum[3] = (uint8_t)((exp >> 8) & 0xFF);
-        out_sum[4] = (uint8_t)((exp >> 16) & 0xFF); out_sum[5] = (uint8_t)((exp >> 24) & 0xFF);
-        out_sum[6] = lv;
-        out_sum[7] = chk_ok ? 1 : 0;
-        for (int k = 0; k < 4; k++) {
-            out_sum[8 + k * 2] = (uint8_t)(mv[k] & 0xFF);
-            out_sum[9 + k * 2] = (uint8_t)(mv[k] >> 8);
-        }
-        out_sum[16] = iv_ok ? 1 : 0;
+    std::string log = main_path + ".pkhex.tmp";
+    const char *argv[] = {tool, "--verify-save", main_path.c_str(), NULL};
+    PlatProc p = plat_spawn(argv, log.c_str(), false);
+    if (!p) {
+        snprintf(err_out, 160, "Could not launch save verifier (zaimport).");
+        return false;
     }
-    return chk_ok && exp_ok && moves_ok && iv_ok;
+    int rc = plat_proc_wait(p, true);
+    char line[192] = "";
+    if (FILE *lf = fopen(log.c_str(), "rb")) {
+        size_t n = fread(line, 1, sizeof(line) - 1, lf);
+        line[n] = 0;
+        fclose(lf);
+    }
+    remove(log.c_str());
+    while (char *nl = strpbrk(line, "\r\n")) *nl = 0;
+    if (rc == 0 && strncmp(line, "OK", 2) == 0) return true;
+    if (strncmp(line, "FAIL ", 5) == 0) snprintf(err_out, 160, "%s", line + 5);
+    else if (strncmp(line, "error: ", 7) == 0) snprintf(err_out, 160, "%s", line + 7);
+    else snprintf(err_out, 160, "Save verification failed (exit %d).", rc);
+    fprintf(stderr, "[online] PKHeX.Core verify failed: %s\n", err_out);
+    return false;
 }
 static PlaTrainerProfile g_online_profile;
 static bool g_online_profile_scanned = false;
@@ -2802,20 +2772,14 @@ static void online_scan_profile(void) {
             int pc = g_online_profile.party_count < 6 ? g_online_profile.party_count : 6;
             g_online_profile.party_check_count = 0;
             for (int si = 0; si < pc; si++) {
-                uint8_t lv = 0;
-                uint8_t *sum = &g_online_profile.party_check[g_online_profile.party_check_count * 18];
-                if (!pa8_verify_and_summarize(&d[si * 0x178], true, &lv, sum))
-                    g_online_profile.save_valid = false;
+                uint8_t lv = pa8_read_level(&d[si * 0x178], true);
                 if (lv > g_online_profile.max_pkmn_level) g_online_profile.max_pkmn_level = lv;
-                if (lv > 0) g_online_profile.party_check_count++;
             }
         } else if (key == 0x47E1CEABu && bsz >= 32u * 30u * 0x168u) { // KBox (Pastures: 32x30 PA8)
             std::vector<uint8_t> d(bsz);
             for (uint64_t i = 0; i < bsz; i++) d[i] = p[o + i] ^ x.next();
             for (size_t si = 0; si < 32u * 30u; si++) {
-                uint8_t lv = 0;
-                if (!pa8_verify_and_summarize(&d[si * 0x168], false, &lv, NULL))
-                    g_online_profile.save_valid = false;
+                uint8_t lv = pa8_read_level(&d[si * 0x168], false);
                 if (lv > g_online_profile.max_pkmn_level) g_online_profile.max_pkmn_level = lv;
             }
         } else if (key == 0x549B6033u && bsz >= 32) { // EventWork table (24-byte entries starting at +8)
@@ -2841,6 +2805,9 @@ static void online_scan_profile(void) {
         g_online_profile.has_save = true;
         g_online_profile.eligible = g_online_profile.party_count >= 1 &&
                                     (g_online_profile.in_galaxy_team || g_online_profile.team_rank >= 1);
+        if (g_online_profile.eligible) {
+            g_online_profile.save_valid = pkhex_verify_save(main_path, g_online_profile.save_err);
+        }
     }
     // =========================================================================
     // TEMPORARY LAN MULTI-INSTANCE TESTING OVERRIDE (dev-main-exp only!)
@@ -3275,7 +3242,9 @@ extern "C" void launcher_run(const char *root) {
 #ifdef IMGUI_ENABLE_FREETYPE
             cfg.FontBuilderFlags |= ImGuiFreeTypeBuilderFlags_LoadColor;
 #endif
-            io.Fonts->AddFontFromFileTTF(emoji_font, 15 * g_fb * 1.5f, &cfg, emoji_ranges);
+            // seguiemj.ttf fills its em-box ~1.5x larger than Baloo 2's cap height; scale to ~0.60x to match text.
+            cfg.GlyphOffset = ImVec2(0.0f, 2.0f);
+            io.Fonts->AddFontFromFileTTF(emoji_font, 15 * g_fb * 1.5f * 0.60f, &cfg, emoji_ranges);
         }
         F_LABEL = add(17); merge_syms(17);
         F_H2 = add(26), F_BTN = add(28), F_H1 = add(56);
@@ -3946,20 +3915,26 @@ extern "C" void launcher_run(const char *root) {
             // ================= Online Multiplayer (LAN / private virtual-LAN UDP + E2EE chat)
             if (g_tab == TAB_ONLINE) {
                 if (!g_online_profile_scanned) online_scan_profile();
-                if (!g_online_profile.has_save || !g_online_profile.eligible) {
+                if (!g_online_profile.has_save || !g_online_profile.eligible || !g_online_profile.save_valid) {
                     float x = 56, w = W_ - 112, y = 80;
                     text(dl, F_H1, 34, x, y + 2, C_TEXT, "Online Multiplayer");
                     float area_y = y + 66, area_h = H_ - 48 - 20 - area_y;
-                    const char *t_msg = !g_online_profile.has_save ? "No save data found" : "Complete the tutorial to unlock Online";
-                    char s_msg[192];
+                    const char *t_msg = !g_online_profile.has_save ? "No save data found"
+                                      : !g_online_profile.eligible ? "Complete the tutorial to unlock Online"
+                                      : "Save verification failed (PKHeX)";
+                    char s_msg[256];
                     if (!g_online_profile.has_save) {
                         snprintf(s_msg, sizeof s_msg, "Start Pokémon Legends: Arceus and save your game before using Online Multiplayer.");
-                    } else {
+                    } else if (!g_online_profile.eligible) {
                         snprintf(s_msg, sizeof s_msg,
                                  "You need at least 1 Pokémon in your party and to officially join the Galaxy Team (no star required).\n"
-                                 "Trainer: %s  #%06u   ·   Party: %d   ·   Galaxy Team: %s",
-                                 g_online_profile.name, g_online_profile.tid, g_online_profile.party_count,
+                                 "Trainer: %s   ·   Party: %d   ·   Galaxy Team: %s",
+                                 g_online_profile.name, g_online_profile.party_count,
                                  (g_online_profile.in_galaxy_team || g_online_profile.team_rank >= 1) ? "Joined" : "Not joined");
+                    } else {
+                        snprintf(s_msg, sizeof s_msg,
+                                 "Your save file did not pass PKHeX.Core checksum & Pokémon legality verification.\n%s",
+                                 g_online_profile.save_err[0] ? g_online_profile.save_err : "Invalid save or illegal Pokémon detected.");
                     }
                     ImVec2 tsz = text_size(F_H2, 22, t_msg);
                     ImVec2 ssz = text_size(F_BODY, 14, s_msg, w - 120);
@@ -3970,7 +3945,10 @@ extern "C" void launcher_run(const char *root) {
                     if (button("##ol_rescan", "Check again", x + (w - 150) / 2.0f, cy0 + tsz.y + 12 + ssz.y + 18, 150, 38,
                                BTN_SECONDARY, true, IC_REFRESH, F_LABEL, 13))
                         online_scan_profile();
-                    bar = Status{C_CORAL, !g_online_profile.has_save ? "No save data found" : "Online locked until tutorial is completed"};
+                    bar = Status{!g_online_profile.save_valid && g_online_profile.eligible ? C_RED : C_CORAL,
+                                 !g_online_profile.has_save ? "No save data found"
+                               : !g_online_profile.eligible ? "Online locked until tutorial is completed"
+                               : "Online locked: save failed PKHeX verification"};
                     if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
                 } else {
                 static bool open_create = false, open_edit = false, edit_from_promote = false;

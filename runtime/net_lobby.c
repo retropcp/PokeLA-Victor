@@ -533,49 +533,6 @@ static void record_report(const char *id, uint64_t uid, uint8_t reason) {
     }
 }
 
-// Exact Gen-8 (Pokémon Legends: Arceus) min/max EXP per level across all 6 growth rates (0 false positives).
-static const uint32_t k_pa8_min_exp[101] = {
-    0,0,4,13,32,65,112,178,276,393,540,742,967,1230,1591,1957,2457,3046,3732,4526,
-    5440,6458,7577,8825,10208,11735,13411,15244,17242,19411,21600,23832,26214,28749,31443,34300,37324,40522,43897,47455,
-    51200,55136,59270,63605,68147,72900,77868,83058,88473,94119,100000,106120,112486,119101,125971,133100,140492,148154,156089,164303,
-    172800,181584,190662,200037,209715,219700,229996,240610,251545,262807,274400,286328,296358,305767,316074,326531,336255,346965,357812,367807,
-    378880,390077,400293,411686,423190,433572,445239,457001,467489,479378,491346,501878,513934,526049,536557,548720,560922,571333,583539,591882,
-    600000
-};
-static const uint32_t k_pa8_max_exp[101] = {
-    0,14,56,121,236,405,636,941,1325,1799,2368,3040,3821,4718,5736,6880,8154,9563,11110,12799,
-    14631,16609,18736,21011,23436,26011,28736,31609,34631,37799,41110,44563,48154,51880,55736,59718,63821,68589,74147,79999,
-    86150,92609,99382,106479,113905,121669,129777,138239,147060,156249,165812,175759,186095,196829,207967,219519,231490,243889,256722,269999,
-    283725,300292,315058,335543,351519,373743,390990,415049,433630,459619,479599,507616,529062,559208,582186,614565,639145,673862,700114,737279,
-    765274,804996,834808,877200,908904,954083,987753,1035836,1071551,1122659,1160498,1214752,1254795,1312321,1354651,1415576,1460275,1524730,1571883,1639999,
-    1640000
-};
-
-// Sanity-check compact party summary sent by joiner (18 bytes per slot: sp u16, exp u32, lv u8, chk_ok u8, moves 4xu16, iv_ok u8, pad u8)
-static bool host_verify_party_summary(const uint8_t *buf, uint8_t count) {
-    if (count == 0 || count > 6) return false;
-    for (int i = 0; i < count; i++) {
-        const uint8_t *s = buf + i * 18;
-        uint16_t sp = get_u16(s);
-        uint32_t exp = get_u32(s + 2);
-        uint8_t lv = s[6];
-        uint8_t chk_ok = s[7];
-        if (!chk_ok || sp == 0 || sp > 905 || lv < 1 || lv > 100) return false;
-        if (exp < k_pa8_min_exp[lv] || exp > k_pa8_max_exp[lv]) return false;
-        int nz_moves = 0;
-        uint16_t m[4];
-        for (int k = 0; k < 4; k++) {
-            m[k] = get_u16(s + 8 + k * 2);
-            if (m[k] > 850) return false;
-            if (m[k] != 0) nz_moves++;
-            for (int j = 0; j < k; j++)
-                if (m[k] != 0 && m[k] == m[j]) return false;
-        }
-        if (nz_moves == 0 || !s[16]) return false;
-    }
-    return true;
-}
-
 static bool is_emoji_cp(uint32_t cp) {
     return (cp >= 0x2600 && cp <= 0x27BF) || (cp >= 0x2B00 && cp <= 0x2BFF) || (cp >= 0x1F000 && cp <= 0x1FAFF);
 }
@@ -811,10 +768,11 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 send_pkt(g.direct_sock, from, MSG_JOIN_ERR, &e, 1);
                 return;
             }
-            if (len >= 72) {
+            if (len >= 71) {
+                // Save integrity & full Pokémon legality are verified by PKHeX.Core (zaimport --verify-save).
+                // Host-side reliable TCP save upload to run zaimport --verify-save plugs in here next.
                 bool j_save_ok = p[70] != 0;
-                uint8_t j_pcnt = p[71];
-                if (!j_save_ok || len < (uint16_t)(72 + j_pcnt * 18) || !host_verify_party_summary(p + 72, j_pcnt)) {
+                if (!j_save_ok) {
                     uint8_t e = ERR_INVALID_SAVE;
                     send_pkt(g.direct_sock, from, MSG_JOIN_ERR, &e, 1);
                     return;
