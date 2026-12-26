@@ -1642,10 +1642,12 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         dl->AddRect(Q(9, 9), Q(19.5f, 19.5f), col, 2.0f * u * g_s, 0, t);
         L(15, 9, 15, 5); L(15, 5, 5, 5); L(5, 5, 5, 15); L(5, 15, 9, 15);
         break;
-    case IC_BLOCK:
-        dl->AddCircle(Q(12, 12), 8.2f * u * g_s, col, 24, t);
-        L(6.2f, 6.2f, 17.8f, 17.8f);
+    case IC_BLOCK: {
+        float bt = 1.85f * u * g_s;
+        dl->AddCircle(Q(12, 12), 8.2f * u * g_s, col, 28, bt);
+        dl->AddLine(Q(6.4f, 6.4f), Q(17.6f, 17.6f), col, bt);
         break;
+    }
     case IC_EXIT:
         L(10, 4, 4, 4); L(4, 4, 4, 20); L(4, 20, 10, 20);
         L(9, 12, 20, 12); L(16, 8, 20, 12); L(16, 16, 20, 12);
@@ -1663,9 +1665,10 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         break;
     }
     case IC_CROWN: {
-        ImVec2 p[] = {Q(3, 18), Q(4.5f, 8), Q(9.5f, 12.5f), Q(12, 6), Q(14.5f, 12.5f), Q(19.5f, 8), Q(21, 18)};
-        dl->AddPolyline(p, 7, col, ImDrawFlags_Closed, t);
-        L(4, 20.5f, 20, 20.5f);
+        float ct = 1.85f * u * g_s;
+        ImVec2 p[] = {Q(3.5f, 16.5f), Q(4.8f, 7.2f), Q(9.3f, 11.8f), Q(12, 5.2f), Q(14.7f, 11.8f), Q(19.2f, 7.2f), Q(20.5f, 16.5f)};
+        dl->AddPolyline(p, 7, col, ImDrawFlags_Closed, ct);
+        dl->AddLine(Q(4.2f, 20.5f), Q(19.8f, 20.5f), col, ct);
         break;
     }
     case IC_INFO: {
@@ -1697,17 +1700,19 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         L(6, 6, 18, 18); L(18, 6, 6, 18);
         break;
     case IC_CHAT: {
-        ImVec2 p[] = {Q(4, 5.5f), Q(20, 5.5f), Q(20, 16), Q(10.5f, 16), Q(6.5f, 20), Q(6.5f, 16), Q(4, 16)};
-        dl->AddPolyline(p, 7, col, ImDrawFlags_Closed, t);
-        L(8.5f, 9.5f, 15.5f, 9.5f);
-        L(8.5f, 12.5f, 13.5f, 12.5f);
+        float ct = 1.8f * u * g_s;
+        ImVec2 p[] = {Q(3.5f, 4.5f), Q(20.5f, 4.5f), Q(20.5f, 16.2f), Q(10.5f, 16.2f), Q(6.2f, 20.2f), Q(6.2f, 16.2f), Q(3.5f, 16.2f)};
+        dl->AddPolyline(p, 7, col, ImDrawFlags_Closed, ct);
+        dl->AddLine(Q(8.0f, 8.6f), Q(16.0f, 8.6f), col, 1.55f * u * g_s);
+        dl->AddLine(Q(8.0f, 12.4f), Q(13.5f, 12.4f), col, 1.55f * u * g_s);
         break;
     }
     case IC_BAN: {
-        ImVec2 p[] = {Q(12, 3), Q(20, 6.5f), Q(19.5f, 13.5f), Q(12, 21), Q(4.5f, 13.5f), Q(4, 6.5f)};
-        dl->AddPolyline(p, 6, col, ImDrawFlags_Closed, t);
-        L(9, 9.2f, 15, 15.2f);
-        L(15, 9.2f, 9, 15.2f);
+        float bt = 1.85f * u * g_s;
+        ImVec2 p[] = {Q(12, 2.8f), Q(20.4f, 6.2f), Q(19.6f, 13.8f), Q(12, 21.2f), Q(4.4f, 13.8f), Q(3.6f, 6.2f)};
+        dl->AddPolyline(p, 6, col, ImDrawFlags_Closed, bt);
+        dl->AddLine(Q(9.0f, 9.0f), Q(15.0f, 15.0f), col, 1.6f * u * g_s);
+        dl->AddLine(Q(15.0f, 9.0f), Q(9.0f, 15.0f), col, 1.6f * u * g_s);
         break;
     }
     }
@@ -3131,14 +3136,18 @@ static bool online_stepper_editable(const char *id, int *val, char *buf, size_t 
     float prev_fws = ImGui::GetCurrentWindow()->FontWindowScale;
     ImGui::SetWindowFontScale(4.0f / 3.0f);
     ImGui::PushFont(F_LABEL);
+    float inner_w = w - bw * 2;
+    const char *disp = buf[0] ? buf : "2";
+    ImVec2 dsz = ImGui::CalcTextSize(disp);
+    float pad_x = fmaxf(2.0f * s, (inner_w - dsz.x) * 0.5f);
     float pad_y = fmaxf(3.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
     ImGui::SetCursorScreenPos(ImVec2(p0.x + bw, p0.y));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4 * s, pad_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pad_x, pad_y));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
-    ImGui::SetNextItemWidth(w - bw * 2);
+    ImGui::SetNextItemWidth(inner_w);
     if (ui_input_text("##num", buf, buf_sz, ImGuiInputTextFlags_CharsDecimal, "2", "Max players")) {
         int parsed = atoi(buf);
         if (parsed >= min_v && parsed <= max_v) *val = parsed;
@@ -3280,6 +3289,21 @@ static void online_tooltip(const char *title, const char *sub1, const char *sub2
     if (sub1 && *sub1) ImGui::TextColored(ImVec4(0.878f, 0.843f, 0.910f, 1.0f), "%s", sub1);
     if (sub2 && *sub2) ImGui::TextColored(ImVec4(0.741f, 0.682f, 1.0f, 1.0f), "%s", sub2);
     if (sub3 && *sub3) ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "%s", sub3);
+    ImGui::PopFont();
+    ImGui::EndTooltip();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
+static void online_mini_tooltip(const char *label, float s) {
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.094f, 0.078f, 0.157f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.55f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 7 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9 * s, 4 * s));
+    ImGui::BeginTooltip();
+    ImGui::SetWindowFontScale(4.0f / 3.0f);
+    ImGui::PushFont(F_SMALL);
+    ImGui::TextColored(ImVec4(1.0f, 0.776f, 0.561f, 1.0f), "%s", label);
     ImGui::PopFont();
     ImGui::EndTooltip();
     ImGui::PopStyleVar(3);
@@ -4533,37 +4557,37 @@ extern "C" void launcher_run(const char *root) {
                         }
                         if (!pl.is_self) {
                             ImGui::PushID(1000 + pi);
-                            const float bw_i = 32, bh_i = 30, bgap = 6;
+                            const float bw_i = 34, bh_i = 32, bgap = 6;
                             float bx = row_w - 12 - bw_i;
                             float by = py + (prh - bh_i) / 2;
                             if (am_host && !pl.is_host) {
                                 // Host order: [Chat] [Make Host] [Block] [Kick] [Ban]
-                                if (button("##ban", "", bx, by, bw_i, bh_i, BTN_DANGER, true, IC_BAN, F_LABEL, 13)) ban_idx = pi;
+                                if (button("##ban", "", bx, by, bw_i, bh_i, BTN_DANGER, true, IC_BAN, F_LABEL, 16)) ban_idx = pi;
                                 if (ImGui::IsItemHovered()) icon_tip = "Ban";
                                 bx -= bw_i + bgap;
-                                if (button("##kick", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_KICK, F_LABEL, 13)) kick_idx = pi;
+                                if (button("##kick", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_KICK, F_LABEL, 16)) kick_idx = pi;
                                 if (ImGui::IsItemHovered()) icon_tip = "Kick";
                                 bx -= bw_i + bgap;
-                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 13)) {
+                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 16)) {
                                     block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
                                 }
                                 if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
                                 bx -= bw_i + bgap;
-                                if (button("##mkhost", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CROWN, F_LABEL, 13)) host_idx = pi;
+                                if (button("##mkhost", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CROWN, F_LABEL, 16)) host_idx = pi;
                                 if (ImGui::IsItemHovered()) icon_tip = "Make Host";
                                 bx -= bw_i + bgap;
-                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 13)) {
+                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 16)) {
                                     dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
                                 }
                                 if (ImGui::IsItemHovered()) icon_tip = "Chat";
                             } else {
                                 // Non-host order: [Chat] [Block]
-                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 13)) {
+                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 16)) {
                                     block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
                                 }
                                 if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
                                 bx -= bw_i + bgap;
-                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 13)) {
+                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 16)) {
                                     dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
                                 }
                                 if (ImGui::IsItemHovered()) icon_tip = "Chat";
@@ -4577,7 +4601,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::EndChild();
                     ImGui::PopStyleVar(2);
                     ImGui::PopStyleColor(5);
-                    if (icon_tip) online_tooltip(icon_tip, NULL, NULL, g_s);
+                    if (icon_tip) online_mini_tooltip(icon_tip, g_s);
                     if (dm_open_uid && net_lobby_open_dm(dm_open_uid, dm_open_name)) g_active_dm_uid = dm_open_uid;
                     else if (block_uid) {
                         net_lobby_toggle_block(block_uid, block_name);
