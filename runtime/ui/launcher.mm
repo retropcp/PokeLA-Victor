@@ -3501,7 +3501,7 @@ extern "C" void launcher_run(const char *root) {
                 continue;
             }
             if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
-            if (e.type == SDL_EVENT_QUIT) exit(0);
+            if (e.type == SDL_EVENT_QUIT) { net_lobby_shutdown(); exit(0); }
         }
         // setup finished: check again
         static bool was_busy;
@@ -4640,8 +4640,20 @@ extern "C" void launcher_run(const char *root) {
                     if (dm_count > 0) {
                         tab_bar_h = 34.0f;
                         ImGui::SetCursorScreenPos(P(ix + 14, chat_y + 50));
-                        ImGui::BeginChild("##ol_chat_tabs", S(right_w - 28, 30), 0, ImGuiWindowFlags_HorizontalScrollbar);
+                        ImGui::BeginChild("##ol_chat_tabs", S(right_w - 28, 30), 0,
+                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
                         ImGui::SetWindowFontScale(4.0f / 3.0f);
+                        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+                            float mw = ImGui::GetIO().MouseWheel;
+                            float mwh = ImGui::GetIO().MouseWheelH;
+                            if (mw != 0.0f || mwh != 0.0f) {
+                                float next_x = ImGui::GetScrollX() + (mwh != 0.0f ? -mwh : -mw) * 48.0f * g_s;
+                                float max_x = ImGui::GetScrollMaxX();
+                                if (next_x < 0.0f) next_x = 0.0f;
+                                if (next_x > max_x) next_x = max_x;
+                                ImGui::SetScrollX(next_x);
+                            }
+                        }
                         ImDrawList *tdl = ImGui::GetWindowDrawList();
                         auto draw_chat_tab = [&](const char *tid, const char *label, bool active, int unread, bool closable, bool *out_close) {
                             ImVec2 tp0 = ImGui::GetCursorScreenPos();
@@ -4692,6 +4704,7 @@ extern "C" void launcher_run(const char *root) {
                             net_lobby_close_dm(close_uid);
                             if (g_active_dm_uid == close_uid) g_active_dm_uid = 0;
                         }
+                        ImGui::Dummy(ImVec2(1, 1));
                         ImGui::EndChild();
                         dl->AddLine(P(ix + 16, chat_y + 46 + tab_bar_h), P(ix + right_w - 16, chat_y + 46 + tab_bar_h), C_LINE, 1.0f * g_s);
                     }

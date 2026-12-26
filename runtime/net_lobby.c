@@ -51,8 +51,9 @@ typedef int net_sock_t;
 #define NET_MAX_PKT     4096
 #define NET_MAX_SAVE_RX 8
 #define NET_BEACON_MS   1500
-#define NET_HB_MS       2000
-#define NET_PEER_TTL_MS 8000
+#define NET_HB_MS        1200
+#define NET_PEER_TTL_MS  4500
+#define NET_HOST_DEAD_MS 4500
 #define NET_LOBBY_TTL_MS 6000
 #define NET_CHAT_RATE_MS 800
 #define NET_MAX_BANS    64
@@ -78,7 +79,9 @@ enum {
     MSG_DM_KEY_REQ  = 18,
     MSG_DM_KEY      = 19,
     MSG_DM          = 20,
-    MSG_DM_REG      = 21
+    MSG_DM_REG      = 21,
+    MSG_HOST_CLAIM  = 22,
+    MSG_REJOIN      = 23
 };
 
 enum {
@@ -528,6 +531,48 @@ static void guest_send_dm_reg(void) {
     random_bytes(pkt, 24);
     crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, g.self_dm_pk, 32);
     send_pkt(g.direct_sock, &g.host_addr, MSG_DM_REG, pkt, sizeof pkt);
+}
+
+static void host_broadcast_claim(void) {
+    if (g.state != NET_STATE_HOSTING) return;
+    uint8_t plain[6 + 8 + 2 + 4 + 16];
+    memset(plain, 0, sizeof plain);
+    memcpy(plain, g.active.id, 6);
+    put_u64(plain + 6, g.instance_id);
+    put_u16(plain + 14, g.direct_port);
+    put_u32(plain + 16, g.self_tid);
+    snprintf((char *)(plain + 20), 16, "%s", g.self_name);
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_HOST_CLAIM;
+    uint8_t pkt[24 + 16 + sizeof plain];
+    random_bytes(pkt, 24);
+    crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, plain, sizeof plain);
+    struct sockaddr_in bcast = {0};
+    bcast.sin_family = AF_INET; bcast.sin_port = htons(NET_LOBBY_PORT); bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    struct sockaddr_in mcast = {0};
+    mcast.sin_family = AF_INET; mcast.sin_port = htons(NET_LOBBY_PORT); inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
+    for (int r = 0; r < 2; r++) {
+        send_pkt(g.direct_sock, &bcast, MSG_HOST_CLAIM, pkt, sizeof pkt);
+        send_pkt(g.direct_sock, &mcast, MSG_HOST_CLAIM, pkt, sizeof pkt);
+    }
+}
+
+static void guest_send_rejoin(void) {
+    if (g.state != NET_STATE_JOINED) return;
+    uint8_t plain[8 + 4 + 16 + 32];
+    memset(plain, 0, sizeof plain);
+    put_u64(plain, g.instance_id);
+    put_u32(plain + 8, g.self_tid);
+    snprintf((char *)(plain + 12), 16, "%s", g.self_name);
+    memcpy(plain + 28, g.self_dm_pk, 32);
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_REJOIN;
+    uint8_t pkt[24 + 16 + sizeof plain];
+    random_bytes(pkt, 24);
+    crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, plain, sizeof plain);
+    send_pkt(g.direct_sock, &g.host_addr, MSG_REJOIN, pkt, sizeof pkt);
 }
 
 static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
@@ -987,6 +1032,7 @@ static bool host_transfer_to_slot(int new_host_slot, bool old_host_leaving) {
     random_bytes(pkt, 24);
     crypto_aead_lock(pkt + 40, pkt + 24, target.session_key, pkt, ad, sizeof ad, plain, off);
     send_pkt(g.direct_sock, &target.addr, MSG_PROMOTE, pkt, (uint16_t)(40 + off));
+    send_pkt(g.direct_sock, &target.addr, MSG_PROMOTE, pkt, (uint16_t)(40 + off));
     crypto_wipe(plain, sizeof plain);
 
     uint8_t chg_plain[34];
@@ -1004,6 +1050,7 @@ static bool host_transfer_to_slot(int new_host_slot, bool old_host_leaving) {
     crypto_aead_lock(chg_pkt + 40, chg_pkt + 24, old_room_key, chg_pkt, chg_ad, sizeof chg_ad, chg_plain, sizeof chg_plain);
     for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
         if (i == new_host_slot || !g.peers[i].active || !g.peers[i].authed) continue;
+        send_pkt(g.direct_sock, &g.peers[i].addr, MSG_HOST_CHG, chg_pkt, (uint16_t)(40 + sizeof chg_plain));
         send_pkt(g.direct_sock, &g.peers[i].addr, MSG_HOST_CHG, chg_pkt, (uint16_t)(40 + sizeof chg_plain));
     }
     crypto_wipe(old_room_key, sizeof old_room_key);
@@ -1400,6 +1447,45 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
     uint64_t t = now_ms();
 
     if (g.state == NET_STATE_HOSTING) {
+        if (type == MSG_REJOIN && len == 40 + 60) {
+            uint8_t ad[7];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_REJOIN;
+            uint8_t plain[60];
+            if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 60) != 0) return;
+            uint64_t ruid = get_u64(plain);
+            if (ruid == 0 || ruid == g.instance_id || host_is_banned(from->sin_addr.s_addr)) return;
+            uint32_t rtid = get_u32(plain + 8);
+            char raw_rn[16], rname[16];
+            memcpy(raw_rn, plain + 12, 15); raw_rn[15] = 0;
+            sanitize_text(raw_rn, rname, sizeof rname);
+            if (!rname[0]) snprintf(rname, sizeof rname, "Trainer");
+            int slot = find_peer_by_uid(ruid);
+            if (slot < 0) slot = find_peer_by_addr(from);
+            if (slot < 0) {
+                for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
+                    if (!g.peers[i].active) { slot = i; break; }
+            }
+            if (slot < 0) return;
+            HostPeer *hp = &g.peers[slot];
+            if (!hp->active || hp->uid != ruid) {
+                crypto_wipe(hp, sizeof *hp);
+                hp->active = true;
+                hp->authed = true;
+                hp->save_verified = true;
+                hp->uid = ruid;
+                hp->tid = rtid;
+                snprintf(hp->name, sizeof hp->name, "%s", rname);
+                memcpy(hp->session_key, g.room_key, 32);
+                host_add_joined_uid(ruid);
+            }
+            hp->addr = *from;
+            hp->last_seen_ms = t;
+            memcpy(hp->dm_pk, plain + 28, 32);
+            hp->has_dm_pk = true;
+            host_send_state(false);
+            return;
+        }
         if (type == MSG_REPORT && len >= 48) {
             char raw_rid[7], rid[7];
             memcpy(raw_rid, p, 6); raw_rid[6] = 0;
@@ -1846,6 +1932,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             g.active.host_tid = g.self_tid;
             snprintf(g.active.host_display, sizeof g.active.host_display, "%s", g.self_name);
             host_send_state(false);
+            host_broadcast_claim();
             host_broadcast_beacon();
             g.last_beacon_ms = t;
             push_chat("", 0, "You are now the host.", false, true);
@@ -1980,6 +2067,47 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
         if (8 + plen != n) continue;
         if (is_bcast) {
             if (type == MSG_BEACON) handle_beacon(&from, buf + 8, plen);
+            else if (type == MSG_HOST_CLAIM && g.state == NET_STATE_JOINED && plen == 40 + 36) {
+                uint8_t ad[7];
+                memcpy(ad, g.active.id, 6);
+                ad[6] = MSG_HOST_CLAIM;
+                uint8_t plain[36];
+                if (crypto_aead_unlock(plain, buf + 8 + 24, g.room_key, buf + 8, ad, sizeof ad, buf + 8 + 40, 36) != 0) continue;
+                if (strncmp((const char *)plain, g.active.id, 6) != 0) continue;
+                uint64_t new_uid = get_u64(plain + 6);
+                uint16_t new_port = get_u16(plain + 14);
+                uint32_t new_tid = get_u32(plain + 16);
+                if (new_uid == 0 || new_uid == g.instance_id || new_port == 0) continue;
+                char raw_nh[16], new_host[16];
+                memcpy(raw_nh, plain + 20, 15); raw_nh[15] = 0;
+                sanitize_text(raw_nh, new_host, sizeof new_host);
+                if (!new_host[0]) snprintf(new_host, sizeof new_host, "Trainer");
+                uint64_t prev_host_uid = 0;
+                for (int i = 0; i < g.player_count; i++) if (g.players[i].is_host) prev_host_uid = g.players[i].uid;
+                g.host_addr.sin_addr = from.sin_addr;
+                g.host_addr.sin_port = htons(new_port);
+                g.last_hb_ms = now_ms();
+                g.last_hb_sent_ms = g.last_hb_ms;
+                g.active.host_tid = new_tid;
+                snprintf(g.active.host_display, sizeof g.active.host_display, "%s", new_host);
+                memcpy(g.guest_session_key, g.room_key, 32);
+                int w = 0;
+                for (int i = 0; i < g.player_count; i++) {
+                    if (g.players[i].is_host && g.players[i].uid != new_uid) continue;
+                    g.players[w] = g.players[i];
+                    g.players[w].is_host = (g.players[w].uid == new_uid);
+                    w++;
+                }
+                g.player_count = w;
+                g.active.current = (uint8_t)g.player_count;
+                guest_send_rejoin();
+                if (prev_host_uid != new_uid) {
+                    char msg[64];
+                    snprintf(msg, sizeof msg, "%s is now the host.", new_host);
+                    push_chat("", 0, msg, false, true);
+                    set_status(msg, false);
+                }
+            }
             else if (type == MSG_REPORT && plen >= 48) {
                 char raw_rid[7], rid[7];
                 memcpy(raw_rid, buf + 8, 6); raw_rid[6] = 0;
@@ -2084,6 +2212,10 @@ bool net_lobby_init(void) {
     for (int i = 0; i < NET_MAX_SAVE_RX; i++) g.save_rx[i].sock = NET_INVALID_SOCK;
 
     g.inited = (g.direct_sock != NET_INVALID_SOCK);
+    if (g.inited) {
+        static bool s_atexit_set = false;
+        if (!s_atexit_set) { atexit(net_lobby_shutdown); s_atexit_set = true; }
+    }
     return g.inited;
 }
 
@@ -2145,9 +2277,28 @@ void net_lobby_tick(void) {
             g.last_hb_sent_ms = t;
             send_pkt(g.direct_sock, &g.host_addr, MSG_HEARTBEAT, NULL, 0);
         }
-        if (t - g.last_hb_ms > NET_PEER_TTL_MS * 2) {
-            set_status("Lost connection to lobby host.", true);
-            net_lobby_leave();
+        // Deterministic failover election when host stops responding (never deletes lobby while >= 1 instance is alive!)
+        int my_rank = 0;
+        for (int i = 0; i < g.player_count; i++) {
+            if (g.players[i].is_host) continue;
+            if (g.players[i].uid == g.instance_id) break;
+            my_rank++;
+        }
+        uint64_t dead_after = NET_HOST_DEAD_MS + (uint64_t)my_rank * 1500ull;
+        if (t - g.last_hb_ms > dead_after) {
+            memset(g.peers, 0, sizeof g.peers);
+            g.state = NET_STATE_HOSTING;
+            g.is_host = true;
+            g.active.host_tid = g.self_tid;
+            snprintf(g.active.host_display, sizeof g.active.host_display, "%s", g.self_name);
+            g.active.locked_for_edit = true;
+            g.edit_prompt = true;
+            host_rebuild_players();
+            host_broadcast_claim();
+            host_broadcast_beacon();
+            g.last_beacon_ms = t;
+            push_chat("", 0, "Previous host disconnected. You are now the host.", false, true);
+            set_status("Previous host disconnected. You are now the host.", false);
         }
     }
 }

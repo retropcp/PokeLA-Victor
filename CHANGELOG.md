@@ -28,6 +28,8 @@ All notable user-facing changes in PokeLA-Victor are listed here.
 - **Chat visibility behind modals** — Kept the active lobby chat card visible (and dimmed) when opening modals such as **Edit** instead of hiding it.
 - **`PA8` verification & level caps** — Replaced manual `PA8` heuristics with exact Party + Box checksum, legality, and level-cap checks inside `zaimport` (`--verify-save` / `--verify-pkms`), ensuring boxed Pokémon above a lobby's level cap are caught alongside party Pokémon.
 - **Launcher modal font scaling & `net_lobby_init` preservation** — Fixed tiny text in Online modals/inputs/chat/tooltips (`SetWindowFontScale(4.0f / 3.0f)`) and preserved registered save verifier callbacks across `net_lobby_init()`.
+- **Host close cascade & lobby failover** — Fixed window close (`SDL_EVENT_QUIT` / `atexit`) to cleanly call `net_lobby_shutdown()`, tightened heartbeats (`1.2s`) and peer timeouts (`4.5s`), double-sent `MSG_PROMOTE`/`MSG_HOST_CHG`, and added deterministic encrypted host failover (`MSG_HOST_CLAIM` + `MSG_REJOIN`) so rapid or abrupt host closes keep remaining players connected down to the last surviving instance instead of showing stale players or deleting the lobby.
+- **DM chat tab horizontal scrolling** — Added smooth horizontal mouse-wheel scrolling (with hidden scrollbar) when many private DM tabs are open.
 
 ## v1.1.2
 
