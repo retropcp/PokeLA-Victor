@@ -13,6 +13,7 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'runtime/nvn/vulkan/exec.c').read_text()
 defer = source[source.index('static uint64_t overlap_defer('):source.index('\nuint64_t renderer_fence_seq(')]
 snap = source[source.index('#define SNAP_HALF'):source.index('// (debug) LARECOMP_LOG_BINDS=1:')]
+vertex = source[source.index('static bool repacked_instance_stream('):source.index('// The driver constants of a graphics stage')]
 decide = source[source.index('#define VK_OVERLAP_DEFAULT'):source.index('bool vk_overlap_state(void)')]
 assert 'VK_OVERLAP_DEFAULT 1' in decide, 'the default is on where the write watch is available (Beta 5)'
 assert 'static void snap_ring_import_tail(void);' in snap
@@ -107,7 +108,7 @@ static uint64_t gwin_max;
 #define GUEST_HI UINT64_MAX
 #define kernel_guest_mapped(a, b) 0
 typedef struct { uint64_t addr, size; } Range;
-static struct { Range sbuf[6][16]; } st;
+static struct { Range sbuf[6][16], vbuf[16]; int nstream, nattrib; uint32_t stream[16][2], attrib[16]; } st;
 static uint8_t *heap_mem;
 #define HEAP_MAX (64ull << 20)
 #define HEAP_BASE ((uint64_t)(uintptr_t)heap_mem)
@@ -152,7 +153,8 @@ uint64_t renderer_exec_frame(void) { return frame; }
 static const char *level = "Field";
 const char *game_level_name(void) { return level; }
 static uint64_t stat_snap_bytes, stat_snap_copies;
-''' + snap + r'''
+static bool g_debug_frame;
+''' + snap + vertex + r'''
 static void snap_ring_import_tail(void) {}
 static bool heap_is_userptr(void) { return userptr; }
 static uint64_t ring_lo(void) { return HEAP_BASE + snap_base; }
@@ -275,6 +277,84 @@ int main(int argc, char **argv) {
     else memset(heap_mem, 0, HEAP_MAX);
 #endif
     assert(heap_mem);
+    if (argc > 1 && !strcmp(argv[1], "particles")) {
+        // Pass 100: a former compute allocation now supplies short float4 streams.
+        uint64_t addr = HEAP_BASE + 0x64c0;
+        float *cpu = (float *)(uintptr_t)addr;
+        cpu[1] = 1.0f;
+        assert(snap_storage(addr, 96, true) == addr);
+        for (int i = 0; i < 2; i++) {
+            frame++;
+            cpu_wrote(addr);
+            snap_storage(addr, 96, true);
+        }
+        uint64_t copy = rs_tab[0].copy;
+        assert(in_ring(copy));
+        float *gpu = (float *)(uintptr_t)copy;
+        gpu[1] = 8.0f;
+        gpu[2] = 7.0f;
+        bool snapped, upload;
+        assert(snap_guest_addr(addr, 96, true, &snapped, &upload) == copy && snapped && !upload);
+        // A one-instance quad reuses the array as four buffers. Even an
+        // identical CPU baseline must not resurrect the old simulated Y.
+        st.nstream = st.nattrib = 4;
+        const unsigned offsets[] = {0, 32, 96, 160};
+        for (int i = 0; i < 4; i++) {
+            st.vbuf[i] = (Range){addr + offsets[i], 16};
+            st.stream[i][0] = 16;
+            st.stream[i][1] = 1;
+            st.attrib[i] = 0x2E | (i << 8);
+        }
+        assert(snap_guest_addr(addr, 16, true, &snapped, &upload) == copy && snapped && !upload);
+        frame++;
+        assert(snap_guest_addr(addr, 16, true, &snapped, &upload) == addr && !snapped && upload);
+        assert(snap_guest_addr(addr + 32, 16, true, &snapped, &upload) == addr + 32 && !snapped && upload);
+        assert(snap_storage(addr + 32, 16, true) == copy + 32);
+        assert(snap_guest_addr(addr + 32, 16, true, &snapped, &upload) == copy + 32 && snapped && !upload);
+        frame++;
+        st.nstream = st.nattrib = 0;
+        assert(snap_guest_addr(addr, 16, true, &snapped, &upload) == copy && snapped && !upload);
+        cpu[1] = 1.5f;  // byte-wise merging with 8.0 would corrupt this value
+        assert(snap_guest_addr(addr, 16, true, &snapped, &upload) == addr && !snapped && upload);
+        assert(snap_guest_addr(addr + 32, 16, true, &snapped, &upload) == copy + 32 && snapped && !upload);
+        assert(snap_guest_addr(addr, 112, true, &snapped, &upload) == addr && upload);
+        assert(gpu[1] == 8.0f && rs_tab[0].copy == copy);
+        uint64_t next = snap_storage(addr, 96, true);
+        assert(next != copy && in_ring(next));
+        float *out = (float *)(uintptr_t)next;
+        assert(out[1] == 1.5f && out[2] == 7.0f);
+        assert(snap_guest_addr(addr, 96, true, &snapped, &upload) == next && snapped && !upload);
+        frame++;
+        assert(snap_storage(addr + 32, 16, true) == next + 32);
+        cpu[8] = 9.0f;
+        assert(snap_storage(addr + 32, 16, true) == addr + 32);
+        assert(snap_guest_addr(addr + 32, 16, true, &snapped, &upload) == addr + 32 && !snapped && !upload);
+        for (int i = 0; i < 2; i++) {
+            frame++;
+            cpu_wrote(addr + 32);
+            snap_storage(addr + 32, 16, true);
+        }
+        uint64_t inner = rs_tab[1].copy;
+        assert(in_ring(inner) && inner != next + 32);
+        *(float *)(uintptr_t)inner = 12.0f;
+        uint64_t grown = snap_guest_addr(addr + 32, 32, true, &snapped, &upload);
+        assert(snapped && !upload && *(float *)(uintptr_t)grown == 12.0f);
+        // Captured slot 5: 0x...d48c0 + 208 float4s crossed an old
+        // 0x...d42c0 + 2560 snapshot. The old path grew it to 4864 bytes.
+        uint64_t old = HEAP_BASE + 0xd42c0, stream = old + 0x600;
+        assert(snap_storage(old, 2560, true) == old);
+        for (int i = 0; i < 2; i++) {
+            frame++;
+            cpu_wrote(old);
+            snap_storage(old, 2560, true);
+        }
+        assert(in_ring(rs_tab[2].copy));
+        frame++;
+        assert(snap_guest_addr(stream, 208 * 16, true, &snapped, &upload) == stream && upload && !snapped);
+        assert(rs_tab[2].size == 2560);
+        puts("PASS: CPU particle reuse, subranges, growth, float merge and live compute output");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "watch")) { watch_tests(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "notrack")) {  // no OS write tracking (a userptr / dma-buf heap on Linux, no write watch): the probe instead
         track_off = 1; userptr = true;
@@ -494,6 +574,7 @@ with tempfile.TemporaryDirectory(prefix='vulkan-overlap-') as temporary:
         if name == 'snap':  # the hash probe (watch off), the write watch, no tracking
             subprocess.run([str(exe)], check=True, timeout=10, env=dict(env, LARECOMP_OVERLAP_WATCH='0'))
             subprocess.run([str(exe), 'watch'], check=True, timeout=10, env=env)
+            subprocess.run([str(exe), 'particles'], check=True, timeout=10, env=env)
             subprocess.run([str(exe), 'notrack'], check=True, timeout=10, env=env)
         else:
             subprocess.run([str(exe)], check=True, timeout=10, env=env)

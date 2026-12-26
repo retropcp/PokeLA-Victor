@@ -2,7 +2,7 @@ name: Build PokeLA-Victor (Windows & Linux)
 
 on:
   push:
-    branches: [main, dev-main]
+    branches: [main, dev-main-exp, dev-main-rel]
   workflow_dispatch:
 
 permissions:

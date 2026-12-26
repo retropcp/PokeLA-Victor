@@ -24,6 +24,14 @@ All notable user-facing changes in PokeLA-Victor are listed here.
 - **Chat visibility behind modals** — Kept the active lobby chat card visible (and dimmed) when opening modals such as **Edit** instead of hiding it.
 - **`PA8` party level & EXP verification** — Fixed party tail decryption to use a fresh LCG seed (`ec`) and read `Stat_Level` at `0x168`, and replaced the heuristic EXP range (which could falsely reject legitimate Erratic and Fluctuating Pokémon) with exact integer Gen-8 per-level min/max tables.
 
+## v1.1.2
+
+### Fixed
+- **Floating campfire flames** — Fixed a Vulkan buffer reuse bug that could place a flame above the cooking pot. The renderer now recognizes when the game reuses particle memory for a different effect and keeps old GPU positions out of the new effect.
+
+### Changed
+- **F9 frame dumps** — The log now includes the previous 120 frames of draw counts, skipped draws, texture uploads and shader wait times. Press F9 just after a brief rendering glitch to capture what happened leading up to it.
+
 ## v1.1.1
 
 ### Fixed
