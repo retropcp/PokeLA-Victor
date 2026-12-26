@@ -231,6 +231,12 @@ static void sanitize_text(const char *in, char *out, size_t cap) {
         for (size_t k = 1; k < seq; k++)
             if (!in[i + k] || ((unsigned char)in[i + k] & 0xC0) != 0x80) { valid = false; break; }
         if (!valid) { i++; continue; }
+        // Strip emoji variation selectors (U+FE0E / U+FE0F) so ImGui doesn't render stray '?' boxes after hearts/emojis
+        if (seq == 3 && (unsigned char)in[i] == 0xEF && (unsigned char)in[i + 1] == 0xB8 &&
+            ((unsigned char)in[i + 2] == 0x8E || (unsigned char)in[i + 2] == 0x8F)) {
+            i += 3;
+            continue;
+        }
         memcpy(out + j, in + i, seq);
         j += seq;
         i += seq;

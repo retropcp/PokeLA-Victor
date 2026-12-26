@@ -34,7 +34,7 @@ for m in x11:libx11-dev xext:libxext-dev xrandr:libxrandr-dev xcursor:libxcursor
          xscrnsaver:libxss-dev xfixes:libxfixes-dev xtst:libxtst-dev xkbcommon:libxkbcommon-dev \
          wayland-client:libwayland-dev wayland-protocols:wayland-protocols libdecor-0:libdecor-0-dev egl:libegl-dev \
          libdrm:libdrm-dev gbm:libgbm-dev libpulse:libpulse-dev alsa:libasound2-dev libpipewire-0.3:libpipewire-0.3-dev \
-         dbus-1:libdbus-1-dev libudev:libudev-dev ibus-1.0:libibus-1.0-dev; do
+         dbus-1:libdbus-1-dev libudev:libudev-dev ibus-1.0:libibus-1.0-dev freetype2:libfreetype6-dev; do
     pkg-config --exists "${m%%:*}" || missing+=("${m#*:}")
 done
 if [ ${#missing[@]} -gt 0 ] && [ "${PKGCHECK:-1}" != 0 ]; then

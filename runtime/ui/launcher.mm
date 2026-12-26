@@ -24,6 +24,9 @@
 #include <atomic>
 
 #include "imgui.h"
+#ifdef IMGUI_ENABLE_FREETYPE
+#include "misc/freetype/imgui_freetype.h"
+#endif
 #include "victor.h"
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
@@ -2839,6 +2842,33 @@ static void online_scan_profile(void) {
         g_online_profile.eligible = g_online_profile.party_count >= 1 &&
                                     (g_online_profile.in_galaxy_team || g_online_profile.team_rank >= 1);
     }
+    // =========================================================================
+    // TEMPORARY LAN MULTI-INSTANCE TESTING OVERRIDE (dev-main-exp only!)
+    // Randomizes ONLY display Trainer Name & TID per launched process so you
+    // can open multiple copies on the same PC to test hosting, joining, host
+    // transfer, kick/ban, and chat. All real save checks (eligibility, mission,
+    // Galaxy Star Rank, Party/Box levels, PA8 checksums) remain 100% genuine.
+    //
+    // TODO(REVERT BEFORE MAIN RELEASE):
+    //   Change LARECOMP_TEMP_RANDOM_TEST_ID from 1 to 0 (or remove this block).
+    // =========================================================================
+#define LARECOMP_TEMP_RANDOM_TEST_ID 1
+#if LARECOMP_TEMP_RANDOM_TEST_ID
+    if (g_online_profile.has_save) {
+        static const char *const k_test_names[] = {
+            "Akari", "Rei", "Volo", "Adaman", "Irida", "Mai", "Arezu", "Melli", "Ingo", "Cyllene", "Laventon", "Kamado"
+        };
+        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&g_online_profile * 2654435761ull)
+                        ^ ((uint64_t)getpid() << 20) ^ SDL_GetTicksNS();
+        seed ^= seed >> 30; seed *= 0xBF58476D1CE4E5B9ull;
+        seed ^= seed >> 27; seed *= 0x94D049BB133111EBull;
+        seed ^= seed >> 31;
+        size_t idx = (size_t)(seed % (sizeof(k_test_names) / sizeof(k_test_names[0])));
+        uint32_t suffix = (uint32_t)((seed >> 16) % 900u) + 100u;
+        snprintf(g_online_profile.name, sizeof g_online_profile.name, "%s%u", k_test_names[idx], suffix);
+        g_online_profile.tid = (uint32_t)((seed >> 28) % 900000u) + 100000u;
+    }
+#endif
 }
 static bool online_is_blocked(const std::string &id) {
     return std::find(g_online_blocked_ids.begin(), g_online_blocked_ids.end(), id) != g_online_blocked_ids.end();
@@ -2907,7 +2937,8 @@ static bool begin_online_modal(const char *id, float s, float width_units = 468.
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.250f, 0.220f, 0.360f, 1.0f));
     bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
-    if (open) ImGui::SetWindowFontScale(1.0f);
+    // Match AddText(size * g_fb * g_s): fonts are baked at 1.5x and io.FontGlobalScale is g_s * 0.5f
+    if (open) ImGui::SetWindowFontScale(4.0f / 3.0f);
     else { ImGui::PopStyleColor(10); ImGui::PopStyleVar(8); }
     return open;
 }
@@ -2971,8 +3002,10 @@ static bool online_modal_btn(const char *id, const char *label, float w, float h
 static bool online_input_styled(const char *id, char *buf, size_t sz, ImGuiInputTextFlags flags,
                                 const char *hint, const char *title, float w, float h, float s) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
+    float prev_fws = ImGui::GetCurrentWindow()->FontWindowScale;
+    ImGui::SetWindowFontScale(4.0f / 3.0f);
     ImGui::PushFont(F_BODY);
-    float pad_y = fmaxf(4.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
+    float pad_y = fmaxf(3.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14 * s, pad_y));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
@@ -2994,6 +3027,7 @@ static bool online_input_styled(const char *id, char *buf, size_t sz, ImGuiInput
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);
     ImGui::PopFont();
+    ImGui::SetWindowFontScale(prev_fws);
     return changed;
 }
 static bool online_stepper(const char *id, int *val, int min_v, int max_v, float w, float h, float s) {
@@ -3152,6 +3186,7 @@ static void online_tooltip(const char *title, const char *sub1, const char *sub2
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.3f * s);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(13 * s, 10 * s));
     ImGui::BeginTooltip();
+    ImGui::SetWindowFontScale(4.0f / 3.0f);
     ImGui::PushFont(F_LABEL);
     ImGui::TextColored(ImVec4(1.0f, 0.776f, 0.561f, 1.0f), "%s", title);
     ImGui::PopFont();
@@ -3229,13 +3264,17 @@ extern "C" void launcher_run(const char *root) {
         auto add = [&](float units) { return io.Fonts->AddFontFromFileTTF(p, units * g_fb * 1.5f, NULL, ranges); };
         F_SMALL = add(13); merge_syms(13);
         F_BODY = add(15);  merge_syms(15);
-        // Merge Windows emoji glyphs into F_BODY (IMGUI_USE_WCHAR32 enabled in imconfig.h).
-        static const ImWchar emoji_ranges[] = {0x2600, 0x27BF, 0x2B00, 0x2BFF, 0x1F300, 0x1FAFF, 0};
+        // Merge Windows color emoji glyphs into F_BODY (IMGUI_USE_WCHAR32 + IMGUI_ENABLE_FREETYPE).
+        // Windows seguiemj.ttf is scalable COLR/CPAL vector; FreeType LoadColor renders it in full color.
+        static const ImWchar emoji_ranges[] = {0x2600, 0x27BF, 0x2B00, 0x2BFF, 0x1F000, 0x1FAFF, 0};
         const char *emoji_font = "C:/Windows/Fonts/seguiemj.ttf";
         if (file_exists(emoji_font)) {
             ImFontConfig cfg;
             cfg.MergeMode = true;
             cfg.PixelSnapH = true;
+#ifdef IMGUI_ENABLE_FREETYPE
+            cfg.FontBuilderFlags |= ImGuiFreeTypeBuilderFlags_LoadColor;
+#endif
             io.Fonts->AddFontFromFileTTF(emoji_font, 15 * g_fb * 1.5f, &cfg, emoji_ranges);
         }
         F_LABEL = add(17); merge_syms(17);
@@ -4324,6 +4363,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * g_s);
                     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * g_s);
                     ImGui::BeginChild("##ol_chat_msgs", S(right_w - 28, msgs_h), 0, ImGuiWindowFlags_None);
+                    ImGui::SetWindowFontScale(4.0f / 3.0f);
                     ImGui::PushFont(F_BODY);
                     ImGui::PushTextWrapPos(0.0f);
                     for (int ci = 0; ci < ccount; ci++) {

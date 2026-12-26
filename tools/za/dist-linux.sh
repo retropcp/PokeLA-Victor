@@ -109,7 +109,7 @@ cp docs/icon/icon_1024.png "$APPDIR/pokelrecomp.png" && ln -sf pokelrecomp.png "
 # libraries: what lasrecomp needs (DT_NEEDED, recursively) that deps/ provides; anything else must be a system one
 # (glibc, libstdc++, the Vulkan loader: a bundled loader would not find the user's GPU drivers)
 needed() { readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
-SYSTEM_LIBS='^(libc|libm|libdl|libpthread|librt|libresolv|libstdc\+\+|libgcc_s|libvulkan)\.so|^ld-linux'
+SYSTEM_LIBS='^(libc|libm|libdl|libpthread|librt|libresolv|libstdc\+\+|libgcc_s|libvulkan|libfreetype)\.so|^ld-linux'
 todo=("$D/lasrecomp")
 while [ ${#todo[@]} -gt 0 ]; do
     f=${todo[0]}; todo=("${todo[@]:1}")

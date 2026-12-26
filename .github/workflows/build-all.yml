@@ -76,6 +76,7 @@ jobs:
               mingw-w64-ucrt-x86_64-shaderc \
               mingw-w64-ucrt-x86_64-spirv-tools \
               mingw-w64-ucrt-x86_64-pkgconf \
+              mingw-w64-ucrt-x86_64-freetype \
               mingw-w64-ucrt-x86_64-vulkan-memory-allocator; then
               echo "Pacman packages installed successfully!"
               exit 0
