@@ -27,6 +27,7 @@
 #ifdef IMGUI_ENABLE_FREETYPE
 #include "misc/freetype/imgui_freetype.h"
 #endif
+#include "../../third_party/monocypher/monocypher.h"
 #include "victor.h"
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
@@ -2666,18 +2667,21 @@ static uint8_t pa8_read_level(const uint8_t *raw, bool is_party) {
     return 100;
 }
 
-static bool pkhex_verify_save(const std::string &main_path, char err_out[160]) {
+static bool pkhex_verify_save(const std::string &path, uint8_t max_level_cap, bool is_snapshot, char err_out[160], uint8_t *out_max_lv = NULL) {
     err_out[0] = 0;
     char tool[1024];
     if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX, tool, sizeof tool)) {
-        fprintf(stderr, "[online] zaimport not found; skipping PKHeX.Core save check\n");
+        fprintf(stderr, "[online] zaimport not found; skipping save verification\n");
         return true;
     }
-    std::string log = main_path + ".pkhex.tmp";
-    const char *argv[] = {tool, "--verify-save", main_path.c_str(), NULL};
+    std::string log = path + ".verify.tmp";
+    char cap_str[16];
+    snprintf(cap_str, sizeof cap_str, "%u", (unsigned)max_level_cap);
+    const char *mode = is_snapshot ? "--verify-pkms" : "--verify-save";
+    const char *argv[] = {tool, mode, path.c_str(), max_level_cap > 0 ? cap_str : NULL, NULL};
     PlatProc p = plat_spawn(argv, log.c_str(), false);
     if (!p) {
-        snprintf(err_out, 160, "Could not launch save verifier (zaimport).");
+        snprintf(err_out, 160, "Could not launch save verifier.");
         return false;
     }
     int rc = plat_proc_wait(p, true);
@@ -2689,12 +2693,37 @@ static bool pkhex_verify_save(const std::string &main_path, char err_out[160]) {
     }
     remove(log.c_str());
     while (char *nl = strpbrk(line, "\r\n")) *nl = 0;
-    if (rc == 0 && strncmp(line, "OK", 2) == 0) return true;
+    if (rc == 0 && strncmp(line, "OK", 2) == 0) {
+        if (out_max_lv && line[2] == ' ') {
+            int ml = atoi(line + 3);
+            if (ml >= 0 && ml <= 100) *out_max_lv = (uint8_t)ml;
+        }
+        return true;
+    }
     if (strncmp(line, "FAIL ", 5) == 0) snprintf(err_out, 160, "%s", line + 5);
     else if (strncmp(line, "error: ", 7) == 0) snprintf(err_out, 160, "%s", line + 7);
     else snprintf(err_out, 160, "Save verification failed (exit %d).", rc);
-    fprintf(stderr, "[online] PKHeX.Core verify failed: %s\n", err_out);
+    fprintf(stderr, "[online] save verify failed: %s\n", err_out);
     return false;
+}
+static bool pkhex_verify_save_c(const char *path, uint8_t max_level_cap, bool is_snapshot, char err_out[160]) {
+    return path && pkhex_verify_save(std::string(path), max_level_cap, is_snapshot, err_out, NULL);
+}
+static uint8_t g_online_save_hash[32] = {0};
+static bool g_online_have_hash = false;
+static bool g_play_reverify_waiting = false;
+static bool g_play_reverify_approved = false;
+static bool compute_file_blake2b(const std::string &path, uint8_t out[32]) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_init(&ctx, 32);
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) crypto_blake2b_update(&ctx, buf, n);
+    fclose(f);
+    crypto_blake2b_final(&ctx, out);
+    return true;
 }
 static PlaTrainerProfile g_online_profile;
 static bool g_online_profile_scanned = false;
@@ -2805,8 +2834,13 @@ static void online_scan_profile(void) {
         g_online_profile.has_save = true;
         g_online_profile.eligible = g_online_profile.party_count >= 1 &&
                                     (g_online_profile.in_galaxy_team || g_online_profile.team_rank >= 1);
+        net_lobby_set_save_path(main_path.c_str());
         if (g_online_profile.eligible) {
-            g_online_profile.save_valid = pkhex_verify_save(main_path, g_online_profile.save_err);
+            uint8_t exact_max_lv = 0;
+            g_online_profile.save_valid = pkhex_verify_save(main_path, 0, false, g_online_profile.save_err, &exact_max_lv);
+            if (exact_max_lv > g_online_profile.max_pkmn_level)
+                g_online_profile.max_pkmn_level = exact_max_lv;
+            g_online_have_hash = g_online_profile.save_valid && compute_file_blake2b(main_path, g_online_save_hash);
         }
     }
     // =========================================================================
@@ -3742,6 +3776,54 @@ extern "C" void launcher_run(const char *root) {
                     if (g_settings.video_rec == VREC_ASK && g_video_rec.known && settings_video_matches_recommended())
                         g_settings.video_rec = VREC_DONE, settings_save();
                     bool offer_video = g_settings.video_rec == VREC_ASK && g_video_rec.known;
+                    if (pressed && net_lobby_state() != NET_STATE_IDLE) {
+                        if (g_play_reverify_approved) {
+                            g_play_reverify_approved = false;
+                        } else if (g_play_reverify_waiting) {
+                            pressed = false;
+                        } else {
+                            // Anti-swap check: verify save wasn't replaced since joining lobby before launching game
+                            const char *sd = getenv("LARECOMP_SAVE_DIR");
+                            std::string mp = sd && *sd ? std::string(sd) + "/save_0/main" : std::string("save/save_0/main");
+                            uint8_t cur_hash[32];
+                            bool h_ok = compute_file_blake2b(mp, cur_hash);
+                            bool changed = !h_ok || !g_online_have_hash || memcmp(cur_hash, g_online_save_hash, 32) != 0;
+                            if (changed) {
+                                const NetLobbyInfo *al_chk = net_lobby_active_info();
+                                uint8_t cap = al_chk ? al_chk->level_cap : 0;
+                                char verr[160] = "";
+                                if (!h_ok || !pkhex_verify_save(mp, cap, false, verr, NULL)) {
+                                    pressed = false;
+                                    net_lobby_leave();
+                                    g_online_msg = std::string("Save changed since joining lobby — ") + (verr[0] ? verr : "verification failed.");
+                                    g_online_msg_err = true;
+                                    bar = Status{C_RED, g_online_msg};
+                                } else {
+                                    memcpy(g_online_save_hash, cur_hash, 32);
+                                    g_online_have_hash = true;
+                                }
+                            }
+                            if (pressed && net_lobby_state() == NET_STATE_JOINED) {
+                                // Require explicit host OK (MSG_REVERIFY_OK matching snapshot BLAKE2b hash) before starting game
+                                pressed = false;
+                                if (net_lobby_reverify_save(mp.c_str())) {
+                                    g_play_reverify_waiting = true;
+                                    bar = Status{C_CORAL, "Verifying save with host before launching..."};
+                                } else {
+                                    bool nerr = true;
+                                    const char *ns = net_lobby_status(&nerr);
+                                    g_online_msg = (ns && *ns) ? ns : "Could not send save verification to host.";
+                                    g_online_msg_err = true;
+                                    net_lobby_clear_status();
+                                    bar = Status{C_RED, g_online_msg};
+                                }
+                            }
+                        }
+                    }
+                    if (g_play_reverify_waiting)
+                        bar = Status{C_CORAL, "Verifying save with host before launching..."};
+                    else if (g_online_msg_err && !g_online_msg.empty() && net_lobby_state() == NET_STATE_IDLE)
+                        bar = Status{C_RED, g_online_msg};
                     if (pressed) {  // first PLAY ever: this PC's video settings, the aspect ratio question, how to reach our menu
                         if (offer_video) ImGui::OpenPopup("##videorec");
                         else if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
@@ -3899,8 +3981,11 @@ extern "C" void launcher_run(const char *root) {
 
             // Keep UDP beacons, heartbeats, and encrypted chat alive while on Online tab or in a lobby
             static bool g_show_banned_modal = false;
-            if (g_tab == TAB_ONLINE || net_lobby_state() != NET_STATE_IDLE) {
-                if (!net_lobby_ready()) net_lobby_init();
+            if (g_tab == TAB_ONLINE || net_lobby_state() != NET_STATE_IDLE || g_play_reverify_waiting) {
+                if (!net_lobby_ready()) {
+                    net_lobby_set_save_verifier(pkhex_verify_save_c);
+                    net_lobby_init();
+                }
                 net_lobby_tick();
                 if (net_lobby_take_banned_alert()) g_show_banned_modal = true;
                 bool nerr = false;
@@ -3909,6 +3994,22 @@ extern "C" void launcher_run(const char *root) {
                     g_online_msg = ns;
                     g_online_msg_err = nerr;
                     net_lobby_clear_status();
+                }
+                if (g_play_reverify_waiting) {
+                    int rs = net_lobby_reverify_status();
+                    if (rs == 2) {
+                        net_lobby_clear_reverify();
+                        g_play_reverify_waiting = false;
+                        g_play_reverify_approved = true;
+                        g_play_pending = true;
+                    } else if (rs == -1 || net_lobby_state() != NET_STATE_JOINED) {
+                        net_lobby_clear_reverify();
+                        g_play_reverify_waiting = false;
+                        if (g_online_msg.empty() || !g_online_msg_err) {
+                            g_online_msg = "Host save verification failed — game launch canceled.";
+                            g_online_msg_err = true;
+                        }
+                    }
                 }
             }
 
@@ -3921,7 +4022,7 @@ extern "C" void launcher_run(const char *root) {
                     float area_y = y + 66, area_h = H_ - 48 - 20 - area_y;
                     const char *t_msg = !g_online_profile.has_save ? "No save data found"
                                       : !g_online_profile.eligible ? "Complete the tutorial to unlock Online"
-                                      : "Save verification failed (PKHeX)";
+                                      : "Save verification failed";
                     char s_msg[256];
                     if (!g_online_profile.has_save) {
                         snprintf(s_msg, sizeof s_msg, "Start Pokémon Legends: Arceus and save your game before using Online Multiplayer.");
@@ -3933,7 +4034,7 @@ extern "C" void launcher_run(const char *root) {
                                  (g_online_profile.in_galaxy_team || g_online_profile.team_rank >= 1) ? "Joined" : "Not joined");
                     } else {
                         snprintf(s_msg, sizeof s_msg,
-                                 "Your save file did not pass PKHeX.Core checksum & Pokémon legality verification.\n%s",
+                                 "Your save file did not pass integrity and Pokémon legality checks.\n%s",
                                  g_online_profile.save_err[0] ? g_online_profile.save_err : "Invalid save or illegal Pokémon detected.");
                     }
                     ImVec2 tsz = text_size(F_H2, 22, t_msg);
@@ -3948,7 +4049,7 @@ extern "C" void launcher_run(const char *root) {
                     bar = Status{!g_online_profile.save_valid && g_online_profile.eligible ? C_RED : C_CORAL,
                                  !g_online_profile.has_save ? "No save data found"
                                : !g_online_profile.eligible ? "Online locked until tutorial is completed"
-                               : "Online locked: save failed PKHeX verification"};
+                               : "Online locked: save verification failed"};
                     if (back_key) g_tab = TAB_PLAY, g_focus_play = true;
                 } else {
                 static bool open_create = false, open_edit = false, edit_from_promote = false;

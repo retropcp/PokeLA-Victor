@@ -11,7 +11,8 @@ extern "C" {
 #define NET_LOBBY_MAX_LIST    64
 #define NET_LOBBY_MAX_PLAYERS 5
 #define NET_LOBBY_MAX_CHAT    64
-#define NET_LOBBY_CHAT_LEN    200
+#define NET_LOBBY_CHAT_MAX_CHARS 100
+#define NET_LOBBY_CHAT_LEN    400
 
 typedef struct {
     char id[7];           // unique 6-char alphanumeric ID
@@ -61,6 +62,12 @@ enum {
 };
 
 // Lifecycle (non-blocking; call net_lobby_tick() each frame from UI thread).
+typedef bool (*NetSaveVerifierFn)(const char *path, uint8_t max_level_cap, bool is_snapshot, char err_out[160]);
+void net_lobby_set_save_verifier(NetSaveVerifierFn fn);
+void net_lobby_set_save_path(const char *path);
+bool net_lobby_reverify_save(const char *save_path);
+int  net_lobby_reverify_status(void); // 0=idle, 1=waiting for host OK, 2=host OK, -1=failed
+void net_lobby_clear_reverify(void);
 bool net_lobby_init(void);
 void net_lobby_tick(void);
 void net_lobby_shutdown(void);
