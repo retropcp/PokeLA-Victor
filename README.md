@@ -2,7 +2,7 @@
 
 <a href="https://github.com/retropcp/PokeLA-Victor"><img src="docs/icon/icon.svg" alt="PokeLA-Victor sunset emblem" width="144" height="144"></a>
 
-# PokeLA-Victor v1.1.1
+# PokeLA-Victor v1.1.2
 
 **Pokémon Legends: Arceus for Windows and Linux**
 

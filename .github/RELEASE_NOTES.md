@@ -4,9 +4,9 @@ The launcher and settings are in English. The port requests English from the gam
 
 If you used an earlier build from another repository, download this version manually once. Future update notices point to [RetroPCP releases](https://github.com/retropcp/PokeLA-Victor/releases).
 
-## New in v1.1.1
+## New in v1.1.2
 
-See [CHANGELOG.md](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v111) for the full list of changes in v1.1.1.
+Fixed a Vulkan bug that could leave campfire flames floating above the pot. F9 diagnostics now include the previous 120 frames. See the [v1.1.2 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v112) for details.
 
 ## Downloads
 

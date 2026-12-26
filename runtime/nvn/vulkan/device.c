@@ -2199,6 +2199,8 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         }
     }
     if (g_debug_frame) LOG("===== debug frame %llu =====\n", (unsigned long long)frame);
+    extern void vk_note_scene_frame(uint64_t frame);
+    vk_note_scene_frame(frame);
     {   // LARECOMP_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
         static const char *next;
         static int init;

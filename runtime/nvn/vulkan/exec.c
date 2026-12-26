@@ -1300,6 +1300,37 @@ static void builds_check(void) {
     pthread_mutex_unlock(&builds_lock);
 }
 
+// An F9 dump itself stalls the renderer. Keep the preceding two seconds at
+// 60 Hz so a cut can be inspected after the missing scenery has appeared.
+static uint64_t scene_draws, scene_skips, scene_wait;
+void vk_note_scene_frame(uint64_t frame) {
+    extern uint64_t slow_texture_upload_count(void);
+    typedef struct { uint64_t frame, draws, skips, uploads, wait_ns; } SceneFrame;
+    enum { HISTORY = 120 };
+    static SceneFrame history[HISTORY];
+    static unsigned head, count;
+    static uint64_t uploads, last_frame;
+    uint64_t total = slow_texture_upload_count();
+    if (frame <= last_frame) head = count = 0;
+    last_frame = frame;
+    if (g_debug_frame) {
+        for (unsigned i = 0; i < count; i++) {
+            SceneFrame *s = &history[(head + HISTORY - count + i) % HISTORY];
+            LOG("[scene] frame %llu draws %llu skipped %llu texture uploads %llu scene wait %.2f ms\n",
+                (unsigned long long)s->frame, (unsigned long long)s->draws, (unsigned long long)s->skips,
+                (unsigned long long)s->uploads, s->wait_ns / 1e6);
+        }
+    }
+    history[head] = (SceneFrame){frame, stat_draws - scene_draws, stat_skipped - scene_skips,
+                                 total - uploads, stat_scene_wait_ns - scene_wait};
+    head = (head + 1) % HISTORY;
+    if (count < HISTORY) count++;
+    scene_draws = stat_draws;
+    scene_skips = stat_skipped;
+    scene_wait = stat_scene_wait_ns;
+    uploads = total;
+}
+
 const char *renderer_stats(void) {
     skip_log();
     builds_check();
@@ -1321,6 +1352,7 @@ const char *renderer_stats(void) {
              (unsigned long long)stat_xfb_outside);
     stat_xfb_outside = 0;
     stat_scene_wait_ns = 0;
+    scene_draws = scene_skips = scene_wait = 0;
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     stat_vtx_cached = stat_vtx_host = stat_xfb_sessions = 0;
     if (ENV("LARECOMP_SKIP_WHY")) {
@@ -3576,7 +3608,13 @@ static VkSpan rscale_dedupe(int sg, const float rs[66][4], int nt) {
 #define SNAP_HALF (8ull << 20)
 #define SNAP_RING (2 * SNAP_HALF)
 enum { RS_PROBE, RS_COPY, RS_PLACE };
-typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq, vertex_frame; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
+typedef struct {
+    uint64_t addr, size, copy, pristine, hash, frame, gpu_seq, vertex_frame;
+    uint64_t sub_frame;  // compute bound a subrange without refreshing the whole entry
+    uint32_t gen, level, wgen;  // wgen: watch_check
+    uint8_t mode;
+    bool cs_bound, draw_bound, float4_stream;
+} RangeState;
 static RangeState rs_tab[512];
 static uint64_t rs_store_frame[512];  // (watch: the frame of the previous CPU write seen on a range's own pages)
 static int nrs, nrs_cs_copy;
@@ -3768,7 +3806,18 @@ static uint64_t rs_copy_make(RangeState *e, uint64_t h, uint64_t merge) {
         const uint8_t *oc = (const uint8_t *)(uintptr_t)old, *op = (const uint8_t *)(uintptr_t)old_p;
         uint64_t kept = 0;
         if (merge > e->size) merge = e->size;
-        for (uint64_t i = 0; i < merge; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
+        // Once a compute buffer feeds a packed float4 stream, preserve each
+        // component as a unit. A new CPU float can share bytes with the old
+        // baseline even when its value changed (especially the exponent).
+        if (e->float4_stream && !(merge & 3)) {
+            for (uint64_t i = 0; i < merge; i += 4)
+                if (!memcmp(dst + i, op + i, 4) && memcmp(oc + i, op + i, 4)) {
+                    memcpy(dst + i, oc + i, 4);
+                    kept += 4;
+                }
+        } else {
+            for (uint64_t i = 0; i < merge; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
+        }
         if (kept) {
             static int n, verbose = -1;
             if (verbose < 0) verbose = getenv("LARECOMP_LOG_BINDS") != NULL;
@@ -3911,12 +3960,17 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     for (int i = 0; i < nrs; i++) if (rs_tab[i].addr == addr) { e = &rs_tab[i]; break; }
     uint64_t c;
     if (!e) {
-        // (a bind inside a buffer a compute dispatch's snapshot copy already covers: that copy holds the GPU's output,
-        // the bind sees it; the enclosing entry's own binds keep it current)
+        // Share an enclosing compute output unless a later CPU rewrite has
+        // repurposed the subrange. In that case the dispatch needs a new
+        // binding too, or it writes a stale copy the vertex read will bypass.
         for (int i = 0; i < nrs; i++) {
-            const RangeState *o = &rs_tab[i];
-            if (o->cs_bound && o->mode == RS_COPY && o->copy && o->addr <= addr && addr + size <= o->addr + o->size)
-                return o->copy + (addr - o->addr);
+            RangeState *o = &rs_tab[i];
+            if (!o->cs_bound || o->mode != RS_COPY || !o->copy || o->addr > addr || addr + size > o->addr + o->size) continue;
+            uint64_t offset = addr - o->addr;
+            if (cs_slot && o->frame != f && o->pristine &&
+                memcmp((const void *)(uintptr_t)addr, (const void *)(uintptr_t)(o->pristine + offset), size)) continue;
+            if (cs_slot) o->sub_frame = f;
+            return o->copy + offset;
         }
         int k = nrs;
         bool evicted_cs_copy = false;
@@ -4123,19 +4177,41 @@ static void snap_note_cs_store(void) {
     }
 }
 
+// A former particle array can be recycled as several shorter instance
+// streams. Their initial values (notably zero offsets) may exactly match
+// the pristine image even though the old GPU simulation moved the particles.
+// Check for a second, disjoint float4 stream inside the old allocation.
+static bool repacked_instance_stream(const RangeState *src, uint64_t addr, uint64_t size) {
+    if (size >= src->size) return false;
+    for (int i = 0; i < st.nstream && i < st.nattrib && i < 16; i++) {
+        Range v = st.vbuf[i];
+        if (v.size != size || v.addr < src->addr || v.addr >= src->addr + src->size) continue;
+        if (v.addr + size > addr && v.addr < addr + size) continue;
+        if (st.stream[i][0] == 16 && st.stream[i][1] && st.attrib[i] == (0x2Eu | ((uint32_t)i << 8))) return true;
+    }
+    return false;
+}
+
 // Redirect vertex/index reads that reference a compute-output range currently isolated in a snapshot copy. A read that
 // starts inside a copied range but runs past its end (the stream grew since the dispatch bound a smaller size) grows the
 // copy over the union first: un-extended, the read fell back to the original, which never receives the dispatch's writes
 // - the weather droplets frozen in place. The storage table of the draw being translated is patched up, its sets were
 // built from it before this runs.
-static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
+static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool float4_stream, bool *snapped, bool *upload) {
     *snapped = false;
+    *upload = false;
     if (!nrs_cs_copy || addr < rs_cs_lo || addr >= rs_cs_hi || !size || !snap_on()) return addr;
+    extern uint64_t renderer_exec_frame(void);
+    uint64_t f = renderer_exec_frame();
     RangeState *best = NULL, *ext = NULL;  // (best: holds the whole read; ext: holds its start, the read runs past it)
     for (int i = 0; i < nrs; i++) {
         RangeState *e = &rs_tab[i];
-        if (!e->cs_bound || e->mode != RS_COPY || !e->copy) continue;
+        if (!e->cs_bound) continue;
         if (addr < e->addr || addr >= e->addr + e->size) continue;
+        if (e->mode != RS_COPY || !e->copy) {
+            if (e->mode == RS_PLACE && e->frame == f && addr == e->addr) return addr;
+            continue;
+        }
         if (addr + size <= e->addr + e->size) {
             // Prefer a stream's own binding over an enclosing allocation on a tie.
             if (!best || e->frame > best->frame ||
@@ -4143,22 +4219,39 @@ static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
         }
         else if (!ext || e->frame >= ext->frame) ext = e;
     }
-    extern uint64_t renderer_exec_frame(void);
-    uint64_t f = renderer_exec_frame();
-    if (best) {
-        // A former compute output can be streamed by the CPU for many frames
-        // without another storage bind. Check it once per vertex-only frame.
-        // Keep the storage bind timestamp separate for overlapping ranges.
-        if (best->frame != f && best->vertex_frame != f) {
-            uint64_t h = range_hash(best->addr, best->size);
-            if (h != best->hash) {
-                if (!rs_copy_make(best, h, best->size)) return addr;
-                if (getenv("LARECOMP_LOG_BINDS"))
-                    LOG("[snap] %llx+%llu refreshed on vertex/index read (frame %llu)\n",
-                        (unsigned long long)best->addr, (unsigned long long)best->size, (unsigned long long)f);
-            }
-            best->vertex_frame = f;
+    // A fresh dispatch may bind a shorter stream inside an obsolete allocation.
+    // Grow its own copy instead of taking the older allocation's unrelated data.
+    if (ext && best && ext->frame > best->frame) best = NULL;
+    RangeState *src = best ? best : ext;
+    if (src && float4_stream && src->frame != f && src->sub_frame != f && src->pristine) {
+        // PLA reuses compute particle storage for CPU-built quads. A CPU rewrite
+        // of the stream transfers ownership: merging old GPU bytes into a new
+        // float can retain the old exponent. Compare just the overlapping bytes
+        // so an adjacent rewrite cannot discard a persistent GPU output. Leave
+        // the old allocation intact for its other readers and in-flight draws.
+        uint64_t offset = addr - src->addr;
+        uint64_t overlap = best ? size : src->size - offset;
+        // A different base AND an end outside a past binding is a crossing
+        // allocation, even if its overlapping prefix happens to be unchanged.
+        bool crossing = !best && offset != 0;
+        bool repacked = repacked_instance_stream(src, addr, size);
+        if (crossing || repacked || memcmp((const void *)(uintptr_t)addr, (const void *)(uintptr_t)(src->pristine + offset), overlap)) {
+            if (g_debug_frame)
+                LOG("[vertex-source] %s %llx+%llu supersedes %llx+%llu from frame %llu\n",
+                    crossing ? "crossing stream" : repacked ? "repacked streams" : "CPU rewrite",
+                    (unsigned long long)addr, (unsigned long long)size,
+                    (unsigned long long)src->addr, (unsigned long long)src->size, (unsigned long long)src->frame);
+            *upload = true;
+            return addr;
         }
+    }
+    if (src && addr == src->addr) src->float4_stream = float4_stream;
+    if (best) {
+        if (!float4_stream && best->frame != f && best->vertex_frame != f) {
+            uint64_t h = range_hash(best->addr, best->size);
+            if (h != best->hash && !rs_copy_make(best, h, best->size)) return addr;
+        }
+        best->vertex_frame = f;
         *snapped = true;
         return best->copy + (addr - best->addr);
     }
@@ -6325,13 +6418,14 @@ void vc_flush(void) {
 // index: an index buffer. Never read from the transform feedback mirror: transform feedback writes vertex data only, the mirror has no INDEX_BUFFER usage (the validation
 // layer: vkCmdBindIndexBuffer on it, 423 times in 15 s), and index data the game wrote into the arena's memory after a session (chunks count as written by 256-byte
 // chunk) was read from stale mirror bytes: invisible walls and empty text boxes.
-static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {  // kind: 0 vertex, 1 index (bind_note)
+static bool guest_direct(int kind, uint64_t addr, uint64_t size, bool float4_stream, VkBuffer *buf, VkDeviceSize *off) {  // kind: 0 vertex, 1 index (bind_note)
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
     if (copy || addr < gwin_base) return false;
     bind_note(kind, addr, size);
-    bool snapped = false;
-    addr = snap_guest_addr(addr, size, &snapped);
+    bool snapped, upload;
+    addr = snap_guest_addr(addr, size, float4_stream, &snapped, &upload);
+    if (upload) return false;  // transient copy, isolated from next frame's CPU writes
     if (gc_lazy) {
         uint64_t o = addr - HEAP_BASE;
         if (!size || o + size > HEAP_MAX) return false;
@@ -8226,7 +8320,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     SKIP(SK_DEBUG_SKIP);
                     return;
                 }
-            } else if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            } else if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, false, &ib.buf, &ib.off)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
@@ -8267,8 +8361,11 @@ static void draw_(CmdRec *r, bool indexed) {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
-            if (v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff)) {
-                if (g_debug_frame && st.nstream >= 5 && vl.stride[s] == 16) {
+            // One R32G32B32A32_SFLOAT attribute per instance, offset zero.
+            bool float4_stream = vl.divisor[s] && vl.stride[s] == 16 && s < st.nattrib &&
+                                 st.attrib[s] == (0x2Eu | ((uint32_t)s << 8));
+            if (v.addr && v.size && guest_direct(0, v.addr, v.size, float4_stream, &dbuf, &doff)) {
+                if (g_debug_frame && st.nstream >= 4 && vl.stride[s] == 16) {
                     if (dbuf == gmem_buf)
                         LOG("[vertex-source] slot=%d guest=%llx effective=%llx\n", s,
                             (unsigned long long)v.addr, (unsigned long long)(gwin_base + gmem_lo + doff));

@@ -4,7 +4,7 @@
 
 ## Publishing
 
-Push to `main` to start the [Windows and Linux workflow](../.github/workflows/build-all.yml). The workflow builds both packages, checks the ZIP and generates SHA-256 checksums. After both jobs succeed, it publishes a GitHub release for that commit in the repository running Actions. The release job needs permission to write repository contents. Pushes to `dev-main` and manual runs produce test artifacts only. Each package includes `recomplauncher.json`. The Linux AppImage and tarball use the same AppDir.
+Push to `main` to start the [Windows and Linux workflow](../.github/workflows/build-all.yml). The workflow builds both packages, checks the ZIP and generates SHA-256 checksums. After both jobs succeed, it publishes a GitHub release for that commit in the repository running Actions. The release job needs permission to write repository contents. Pushes to `dev-main` or `dev-main-rel` and manual runs produce test artifacts only. Each package includes `recomplauncher.json`. The Linux AppImage and tarball use the same AppDir.
 
 The first release is **v1.0.0**. The workflow reads existing v1 tags from the commit history and increments the patch number for each new release. A retry of a tagged commit uses its existing version. Both jobs use the same tag. Running `python tools/stamp_release.py` prints the planned version without modifying files. Edit [the release notes](../.github/RELEASE_NOTES.md) to add information alongside GitHub's generated notes.
 

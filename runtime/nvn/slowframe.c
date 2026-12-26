@@ -19,6 +19,7 @@ void slow_note_build(const char *what, uint64_t ns) {
 }
 void slow_note_cache_hit(void) { ADD(n_hits, 1); }
 void slow_note_upload(uint64_t bytes) { ADD(n_uploads, 1), ADD(upload_bytes, bytes); }
+uint64_t slow_texture_upload_count(void) { return GET(n_uploads); }
 void slow_note_full_hash(void) { ADD(n_hashes, 1); }
 ShaderInfo *slow_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key) {
     uint64_t t0 = plat_now_ns();
