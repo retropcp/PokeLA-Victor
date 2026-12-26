@@ -1552,7 +1552,7 @@ static void panel(ImDrawList *dl, float x, float y, float w, float h, ImU32 fill
 enum Icon { IC_NONE, IC_PLAY, IC_FOLDER, IC_UP_ARROW, IC_DOWN_ARROW, IC_CHECK, IC_CHEV_UP, IC_CHEV_DOWN, IC_TRASH,
             IC_LAYERS, IC_SAVE, IC_RESTORE, IC_GLOBE, IC_GAMEPAD,
             IC_PLUS, IC_REFRESH, IC_FILTER, IC_USERS, IC_LOCK, IC_JOIN, IC_FLAG, IC_CHEV_LEFT, IC_CHEV_RIGHT,
-            IC_COPY, IC_BLOCK, IC_EXIT, IC_KICK, IC_SEND, IC_CROWN, IC_INFO, IC_EDIT, IC_WARN, IC_CLOSE };
+            IC_COPY, IC_BLOCK, IC_EXIT, IC_KICK, IC_SEND, IC_CROWN, IC_INFO, IC_EDIT, IC_WARN, IC_CLOSE, IC_CHAT, IC_BAN };
 static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 col) {
     float u = size / 24, t = 2.0f * u * g_s;
     auto Q = [&](float x, float y) { return P(cx + (x - 12) * u, cy + (y - 12) * u); };
@@ -1696,6 +1696,20 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
     case IC_CLOSE:
         L(6, 6, 18, 18); L(18, 6, 6, 18);
         break;
+    case IC_CHAT: {
+        ImVec2 p[] = {Q(4, 5.5f), Q(20, 5.5f), Q(20, 16), Q(10.5f, 16), Q(6.5f, 20), Q(6.5f, 16), Q(4, 16)};
+        dl->AddPolyline(p, 7, col, ImDrawFlags_Closed, t);
+        L(8.5f, 9.5f, 15.5f, 9.5f);
+        L(8.5f, 12.5f, 13.5f, 12.5f);
+        break;
+    }
+    case IC_BAN: {
+        ImVec2 p[] = {Q(12, 3), Q(20, 6.5f), Q(19.5f, 13.5f), Q(12, 21), Q(4.5f, 13.5f), Q(4, 6.5f)};
+        dl->AddPolyline(p, 6, col, ImDrawFlags_Closed, t);
+        L(9, 9.2f, 15, 15.2f);
+        L(15, 9.2f, 9, 15.2f);
+        break;
+    }
     }
 }
 // Shared Victor mark for the launcher and F1 menu.
@@ -3082,6 +3096,70 @@ static bool online_stepper(const char *id, int *val, int min_v, int max_v, float
     ImGui::PopID();
     return changed;
 }
+static bool online_stepper_editable(const char *id, int *val, char *buf, size_t buf_sz, int min_v, int max_v, float w, float h, float s) {
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + w, p0.y + h);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    bool changed = false;
+    float bw = 30 * s;
+    ImGui::PushID(id);
+    dl->AddRectFilled(p0, p1, IM_COL32(37, 32, 58, 255), 9 * s);
+    dl->AddRect(p0, p1, IM_COL32(70, 62, 102, 255), 9 * s, 0, 1.2f * s);
+    // Minus button
+    ImGui::SetCursorScreenPos(p0);
+    bool dec_en = *val > min_v;
+    bool dec = ImGui::InvisibleButton("##dec", ImVec2(bw, h)) && dec_en;
+    if (dec_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p0.x + 2 * s, p0.y + 2 * s), ImVec2(p0.x + bw, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    dl->AddLine(ImVec2(p0.x + bw * 0.5f - 4.5f * s, p0.y + h * 0.5f),
+                ImVec2(p0.x + bw * 0.5f + 4.5f * s, p0.y + h * 0.5f),
+                dec_en ? C_TEXT : IM_COL32(130, 120, 152, 255), 1.8f * s);
+    if (dec) { (*val)--; snprintf(buf, buf_sz, "%d", *val); changed = true; }
+    // Plus button
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - bw, p0.y));
+    bool inc_en = *val < max_v;
+    bool inc = ImGui::InvisibleButton("##inc", ImVec2(bw, h)) && inc_en;
+    if (inc_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p1.x - bw, p0.y + 2 * s), ImVec2(p1.x - 2 * s, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    draw_round_icon_local(dl, IC_PLUS, ImVec2(p1.x - bw * 0.5f, p0.y + h * 0.5f), 12 * s,
+                          inc_en ? C_TEXT : IM_COL32(130, 120, 152, 255));
+    if (inc) { (*val)++; snprintf(buf, buf_sz, "%d", *val); changed = true; }
+    // Centered editable numeric input between - and +
+    float prev_fws = ImGui::GetCurrentWindow()->FontWindowScale;
+    ImGui::SetWindowFontScale(4.0f / 3.0f);
+    ImGui::PushFont(F_LABEL);
+    float pad_y = fmaxf(3.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + bw, p0.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4 * s, pad_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::SetNextItemWidth(w - bw * 2);
+    if (ui_input_text("##num", buf, buf_sz, ImGuiInputTextFlags_CharsDecimal, "2", "Max players")) {
+        int parsed = atoi(buf);
+        if (parsed >= min_v && parsed <= max_v) *val = parsed;
+        changed = true;
+    }
+    if (ImGui::IsItemDeactivated()) {
+        int parsed = atoi(buf);
+        if (parsed < min_v) parsed = min_v;
+        if (parsed > max_v) parsed = max_v;
+        *val = parsed;
+        snprintf(buf, buf_sz, "%d", *val);
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    ImGui::PopFont();
+    ImGui::SetWindowFontScale(prev_fws);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+    ImGui::Dummy(ImVec2(w, 0));
+    ImGui::PopID();
+    return changed;
+}
 static bool online_checkbox(const char *id, const char *label, bool *val, float s) {
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     float box = 20 * s;
@@ -4062,10 +4140,11 @@ extern "C" void launcher_run(const char *root) {
                 } else {
                 static bool open_create = false, open_edit = false, edit_from_promote = false;
                 static bool open_filter = false, open_join = false, open_report = false, open_exit = false;
-                static char cr_name[16] = "", cr_pass[32] = "", cr_lvlcap[4] = "";
+                static char cr_name[16] = "", cr_pass[32] = "", cr_lvlcap[4] = "", cr_maxp_buf[4] = "4";
                 static int cr_max_players = 4, cr_type = LOBBY_CASUAL;
                 static bool cr_private = false, cr_ffa = false, cr_stars = true, cr_chat = true;
                 static std::string cr_err;
+                static uint64_t g_active_dm_uid = 0;
                 static NetLobbyInfo join_target;
                 static char join_pass[32] = "";
                 static std::string join_err;
@@ -4082,8 +4161,10 @@ extern "C" void launcher_run(const char *root) {
                     cr_pass[0] = 0;
                     if (src->level_cap > 0) snprintf(cr_lvlcap, sizeof cr_lvlcap, "%u", src->level_cap);
                     else cr_lvlcap[0] = 0;
-                    cr_max_players = src->max_players < 2 ? 2 : (src->max_players > 5 ? 5 : src->max_players);
                     cr_type = src->type <= 2 ? src->type : LOBBY_CASUAL;
+                    int mcap = (cr_type == LOBBY_TRADE) ? NET_LOBBY_MAX_PLAYERS : 5;
+                    cr_max_players = src->max_players < 2 ? 2 : (src->max_players > mcap ? mcap : src->max_players);
+                    snprintf(cr_maxp_buf, sizeof cr_maxp_buf, "%d", cr_max_players);
                     cr_private = src->is_private;
                     cr_ffa = src->free_for_all;
                     cr_stars = src->enforce_stars;
@@ -4113,14 +4194,28 @@ extern "C" void launcher_run(const char *root) {
                     int vis_idx = cr_private ? 1 : 0;
 
                     ImGui::BeginGroup();
-                    online_field_label("Max players (2\xE2\x80\x93" "5)", s);
-                    if (cr_max_players < min_players) cr_max_players = min_players;
-                    online_stepper("##cr_maxp", &cr_max_players, min_players, 5, col1_w, 40 * s, s);
+                    if (cr_type == LOBBY_TRADE) {
+                        online_field_label("Max players (2\xE2\x80\x93" "100)", s);
+                        if (cr_max_players < min_players) { cr_max_players = min_players; snprintf(cr_maxp_buf, sizeof cr_maxp_buf, "%d", cr_max_players); }
+                        online_stepper_editable("##cr_maxp_tr", &cr_max_players, cr_maxp_buf, sizeof cr_maxp_buf, min_players, 100, col1_w, 40 * s, s);
+                    } else {
+                        online_field_label("Max players (2\xE2\x80\x93" "5)", s);
+                        if (cr_max_players < min_players) cr_max_players = min_players;
+                        int norm_cap = min_players > 5 ? min_players : 5;
+                        if (cr_max_players > norm_cap) cr_max_players = norm_cap;
+                        snprintf(cr_maxp_buf, sizeof cr_maxp_buf, "%d", cr_max_players);
+                        online_stepper("##cr_maxp", &cr_max_players, min_players, norm_cap, col1_w, 40 * s, s);
+                    }
                     ImGui::EndGroup();
                     ImGui::SameLine(0, gap_c);
                     ImGui::BeginGroup();
                     online_field_label("Type", s);
-                    if (online_dropdown("##cr_type", k_type_items, 3, &cr_type, col2_w, 40 * s, s)) cr_err.clear();
+                    if (online_dropdown("##cr_type", k_type_items, 3, &cr_type, col2_w, 40 * s, s)) {
+                        int tcap = (cr_type == LOBBY_TRADE) ? 100 : (min_players > 5 ? min_players : 5);
+                        if (cr_max_players > tcap) cr_max_players = tcap;
+                        snprintf(cr_maxp_buf, sizeof cr_maxp_buf, "%d", cr_max_players);
+                        cr_err.clear();
+                    }
                     ImGui::EndGroup();
                     ImGui::SameLine(0, gap_c);
                     ImGui::BeginGroup();
@@ -4177,10 +4272,27 @@ extern "C" void launcher_run(const char *root) {
                             for (char c : lc) if (c < '0' || c > '9') bad_cap = true;
                             if (!bad_cap) { parsed_cap = atoi(lc.c_str()); if (parsed_cap < 1 || parsed_cap > 100) bad_cap = true; }
                         }
+                        int eff_max_p = cr_max_players;
+                        bool bad_maxp = false;
+                        if (cr_type == LOBBY_TRADE) {
+                            std::string mps = online_trim(cr_maxp_buf);
+                            if (mps.empty()) bad_maxp = true;
+                            for (char c : mps) if (c < '0' || c > '9') bad_maxp = true;
+                            if (!bad_maxp) {
+                                eff_max_p = atoi(mps.c_str());
+                                if (eff_max_p < min_players || eff_max_p > 100) bad_maxp = true;
+                            }
+                        }
                         if (nm.size() < 5 || nm.size() > 15) cr_err = "Lobby name must be 5 to 15 characters.";
+                        else if (bad_maxp) {
+                            char em[80];
+                            snprintf(em, sizeof em, "Max players must be a whole number from %d to 100.", min_players);
+                            cr_err = em;
+                        }
                         else if (!is_edit && cr_private && pw.empty()) cr_err = "Password is required for private lobbies.";
                         else if (bad_cap) cr_err = "Level cap must be a whole number from 1 to 100.";
                         else {
+                            cr_max_players = eff_max_p;
                             bool ffa = (cr_type == LOBBY_TRADE) ? true : cr_ffa;
                             uint8_t mreq = ffa ? 0 : g_online_profile.mission_num;
                             if (is_edit) {
@@ -4338,7 +4450,7 @@ extern "C" void launcher_run(const char *root) {
                     dl->AddRectFilled(P(rbx, picon_y - 11), P(rbx + rb_sz.x + 20, picon_y + 11), IM_COL32(189, 174, 255, 36), 11 * g_s);
                     text(dl, F_LABEL, 12, rbx + 10, picon_y - rb_sz.y / 2, C_LILAC, rbadge);
 
-                    // Smooth vertical slide animation when Host transfers (keyed by unique pl.uid)
+                    // Smooth vertical slide animation when Host transfers (scrollable for Trade lobbies up to 100 players)
                     static std::unordered_map<uint64_t, float> s_row_y;
                     static std::unordered_map<uint64_t, double> s_host_glow;
                     static std::unordered_map<uint64_t, bool> s_was_host;
@@ -4346,11 +4458,12 @@ extern "C" void launcher_run(const char *root) {
                     if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
                     float ease = 1.0f - expf(-dt * 14.0f);
                     double now_sec = ImGui::GetTime();
-                    float base_py = body_y + 66;
                     float prh = 48;
+                    float list_px = x + 20, list_py = body_y + 66, list_pw = players_w - 40, list_ph = body_h - 84;
+                    float total_list_h = pcount * (prh + 8) - 8;
+                    float row_w = total_list_h > list_ph ? list_pw - 12 : list_pw;
                     int order[NET_LOBBY_MAX_PLAYERS];
                     for (int i = 0; i < pcount; i++) order[i] = i;
-                    // Draw Host last so it glides cleanly on top of the other rows
                     int host_pos = -1;
                     for (int i = 0; i < pcount; i++) if (plist[i].is_host) host_pos = i;
                     if (host_pos >= 0 && host_pos != pcount - 1) {
@@ -4358,10 +4471,26 @@ extern "C" void launcher_run(const char *root) {
                         order[pcount - 1] = host_pos;
                     }
                     int kick_idx = -1, ban_idx = -1, host_idx = -1;
+                    uint64_t dm_open_uid = 0, block_uid = 0;
+                    char dm_open_name[16] = "", block_name[16] = "";
+                    const char *icon_tip = NULL;
+
+                    ImGui::SetCursorScreenPos(P(list_px, list_py));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.11f, 0.09f, 0.19f, 0.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.33f, 0.52f, 0.72f));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.54f, 0.44f, 0.80f));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * g_s);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * g_s);
+                    ImGui::BeginChild("##ol_players_list", S(list_pw, list_ph), 0, ImGuiWindowFlags_None);
+                    ImDrawList *pdl = ImGui::GetWindowDrawList();
+                    ImVec2 save_go = g_o;
+                    g_o = ImGui::GetCursorScreenPos();
                     for (int oi = 0; oi < pcount; oi++) {
                         int pi = order[oi];
                         const NetLobbyPlayer &pl = plist[pi];
-                        float target_y = base_py + pi * (prh + 8);
+                        float target_y = pi * (prh + 8);
                         if (!s_row_y.count(pl.uid)) s_row_y[pl.uid] = target_y;
                         float &cur_y = s_row_y[pl.uid];
                         cur_y += (target_y - cur_y) * ease;
@@ -4374,41 +4503,87 @@ extern "C" void launcher_run(const char *root) {
                             glow = (float)((s_host_glow[pl.uid] - now_sec) / 0.9);
                         ImU32 rbg = glow > 0 ? IM_COL32(255, 137, 111, (int)(16 + 44 * glow)) : IM_COL32(255, 255, 255, 13);
                         ImU32 rbd = glow > 0 ? IM_COL32(255, 152, 128, (int)(120 + 130 * glow)) : C_LINE;
-                        panel(dl, x + 20, py, players_w - 40, prh, rbg, rbd, 10);
-                        ImVec2 nsz = text(dl, F_LABEL, 15, x + 38, py + (prh - text_size(F_LABEL, 15, "A").y) / 2,
+                        panel(pdl, 0, py, row_w, prh, rbg, rbd, 10);
+                        ImVec2 nsz = text(pdl, F_LABEL, 15, 18, py + (prh - text_size(F_LABEL, 15, "A").y) / 2,
                                           C_TEXT, pl.name);
-                        float tag_x = x + 38 + nsz.x + 10;
+                        float tag_x = 18 + nsz.x + 10;
                         if (pl.is_host) {
                             float hbw = text_size(F_LABEL, 12, "Host").x + 18;
-                            dl->AddRectFilled(P(tag_x, py + (prh - 22) / 2), P(tag_x + hbw, py + (prh + 22) / 2),
-                                              IM_COL32(255, 137, 111, 44), 11 * g_s);
-                            text(dl, F_LABEL, 12, tag_x + 9, py + (prh - text_size(F_LABEL, 12, "Host").y) / 2,
+                            pdl->AddRectFilled(P(tag_x, py + (prh - 22) / 2), P(tag_x + hbw, py + (prh + 22) / 2),
+                                               IM_COL32(255, 137, 111, 44), 11 * g_s);
+                            text(pdl, F_LABEL, 12, tag_x + 9, py + (prh - text_size(F_LABEL, 12, "Host").y) / 2,
                                  C_CORAL_HI, "Host");
                             tag_x += hbw + 6;
                         }
                         if (pl.is_self) {
                             float ybw = text_size(F_LABEL, 12, "You").x + 18;
-                            dl->AddRectFilled(P(tag_x, py + (prh - 22) / 2), P(tag_x + ybw, py + (prh + 22) / 2),
-                                              IM_COL32(127, 230, 224, 38), 11 * g_s);
-                            text(dl, F_LABEL, 12, tag_x + 9, py + (prh - text_size(F_LABEL, 12, "You").y) / 2,
+                            pdl->AddRectFilled(P(tag_x, py + (prh - 22) / 2), P(tag_x + ybw, py + (prh + 22) / 2),
+                                               IM_COL32(127, 230, 224, 38), 11 * g_s);
+                            text(pdl, F_LABEL, 12, tag_x + 9, py + (prh - text_size(F_LABEL, 12, "You").y) / 2,
                                  IM_COL32(127, 230, 224, 255), "You");
+                            tag_x += ybw + 6;
                         }
-                        if (am_host && !pl.is_self && !pl.is_host) {
+                        bool is_blk = net_lobby_is_blocked(pl.uid);
+                        if (!pl.is_self && is_blk) {
+                            float bbw = text_size(F_LABEL, 11, "Blocked").x + 16;
+                            pdl->AddRectFilled(P(tag_x, py + (prh - 20) / 2), P(tag_x + bbw, py + (prh + 20) / 2),
+                                               IM_COL32(255, 116, 120, 38), 10 * g_s);
+                            text(pdl, F_LABEL, 11, tag_x + 8, py + (prh - text_size(F_LABEL, 11, "Blocked").y) / 2,
+                                 C_RED, "Blocked");
+                        }
+                        if (!pl.is_self) {
                             ImGui::PushID(1000 + pi);
-                            float b_ban_w = 72, b_kick_w = 72, b_host_w = 108;
-                            float b_ban_x = x + players_w - 30 - b_ban_w;
-                            float b_kick_x = b_ban_x - 8 - b_kick_w;
-                            float b_host_x = b_kick_x - 8 - b_host_w;
-                            if (button("##mkhost", "Make Host", b_host_x, py + (prh - 32) / 2, b_host_w, 32, BTN_SECONDARY, true, IC_CROWN, F_LABEL, 13))
-                                host_idx = pi;
-                            if (button("##kick", "Kick", b_kick_x, py + (prh - 32) / 2, b_kick_w, 32, BTN_SECONDARY, true, IC_KICK, F_LABEL, 13))
-                                kick_idx = pi;
-                            if (button("##ban", "Ban", b_ban_x, py + (prh - 32) / 2, b_ban_w, 32, BTN_DANGER, true, IC_BLOCK, F_LABEL, 13))
-                                ban_idx = pi;
+                            const float bw_i = 32, bh_i = 30, bgap = 6;
+                            float bx = row_w - 12 - bw_i;
+                            float by = py + (prh - bh_i) / 2;
+                            if (am_host && !pl.is_host) {
+                                // Host order: [Chat] [Make Host] [Block] [Kick] [Ban]
+                                if (button("##ban", "", bx, by, bw_i, bh_i, BTN_DANGER, true, IC_BAN, F_LABEL, 13)) ban_idx = pi;
+                                if (ImGui::IsItemHovered()) icon_tip = "Ban";
+                                bx -= bw_i + bgap;
+                                if (button("##kick", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_KICK, F_LABEL, 13)) kick_idx = pi;
+                                if (ImGui::IsItemHovered()) icon_tip = "Kick";
+                                bx -= bw_i + bgap;
+                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 13)) {
+                                    block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
+                                }
+                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
+                                bx -= bw_i + bgap;
+                                if (button("##mkhost", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CROWN, F_LABEL, 13)) host_idx = pi;
+                                if (ImGui::IsItemHovered()) icon_tip = "Make Host";
+                                bx -= bw_i + bgap;
+                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 13)) {
+                                    dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
+                                }
+                                if (ImGui::IsItemHovered()) icon_tip = "Chat";
+                            } else {
+                                // Non-host order: [Chat] [Block]
+                                if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 13)) {
+                                    block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
+                                }
+                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
+                                bx -= bw_i + bgap;
+                                if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 13)) {
+                                    dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
+                                }
+                                if (ImGui::IsItemHovered()) icon_tip = "Chat";
+                            }
                             ImGui::PopID();
                         }
                     }
-                    if (host_idx >= 0) net_lobby_make_host(host_idx);
+                    ImGui::SetCursorScreenPos(P(0, total_list_h > 0 ? total_list_h : 1));
+                    ImGui::Dummy(S(row_w, 4));
+                    g_o = save_go;
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar(2);
+                    ImGui::PopStyleColor(5);
+                    if (icon_tip) online_tooltip(icon_tip, NULL, NULL, g_s);
+                    if (dm_open_uid && net_lobby_open_dm(dm_open_uid, dm_open_name)) g_active_dm_uid = dm_open_uid;
+                    else if (block_uid) {
+                        net_lobby_toggle_block(block_uid, block_name);
+                        if (g_active_dm_uid == block_uid) g_active_dm_uid = 0;
+                    }
+                    else if (host_idx >= 0) net_lobby_make_host(host_idx);
                     else if (kick_idx >= 0) net_lobby_kick(kick_idx);
                     else if (ban_idx >= 0) net_lobby_ban(ban_idx);
 
@@ -4440,13 +4615,97 @@ extern "C" void launcher_run(const char *root) {
                     text(dl, F_SMALL, 11, lock_x + 18, chat_y + 14 + ch_t.y / 2 - text_size(F_SMALL, 11, "E").y / 2, C_GREEN, "Encrypted");
                     dl->AddLine(P(ix + 16, chat_y + 46), P(ix + right_w - 16, chat_y + 46), C_LINE, 1.0f * g_s);
 
-                    // Scrollable messages list
+                    // Chat tabs strip (shown only when one or more 1-on-1 DM tabs are open: Public | p1 | ...)
+                    static uint32_t g_last_pub_seq = 0;
+                    static bool g_pub_unread = false;
+                    uint32_t cur_pub_seq = net_lobby_chat_seq();
+                    if (g_active_dm_uid == 0) { g_last_pub_seq = cur_pub_seq; g_pub_unread = false; }
+                    else if (cur_pub_seq != g_last_pub_seq) { g_pub_unread = true; }
+                    NetDmTab dm_tabs[NET_LOBBY_MAX_DM_TABS];
+                    int dm_count = net_lobby_get_dm_tabs(dm_tabs, NET_LOBBY_MAX_DM_TABS);
+                    char active_dm_name[16] = "";
+                    if (g_active_dm_uid != 0) {
+                        bool found = false;
+                        for (int ti = 0; ti < dm_count; ti++) {
+                            if (dm_tabs[ti].peer_uid == g_active_dm_uid) {
+                                found = true;
+                                snprintf(active_dm_name, sizeof active_dm_name, "%s", dm_tabs[ti].peer_name);
+                                net_lobby_mark_dm_read(g_active_dm_uid);
+                                break;
+                            }
+                        }
+                        if (!found) { g_active_dm_uid = 0; g_last_pub_seq = cur_pub_seq; g_pub_unread = false; }
+                    }
+                    float tab_bar_h = 0.0f;
+                    if (dm_count > 0) {
+                        tab_bar_h = 34.0f;
+                        ImGui::SetCursorScreenPos(P(ix + 14, chat_y + 50));
+                        ImGui::BeginChild("##ol_chat_tabs", S(right_w - 28, 30), 0, ImGuiWindowFlags_HorizontalScrollbar);
+                        ImGui::SetWindowFontScale(4.0f / 3.0f);
+                        ImDrawList *tdl = ImGui::GetWindowDrawList();
+                        auto draw_chat_tab = [&](const char *tid, const char *label, bool active, int unread, bool closable, bool *out_close) {
+                            ImVec2 tp0 = ImGui::GetCursorScreenPos();
+                            ImVec2 lsz = F_LABEL->CalcTextSizeA(12.5f * g_fb * g_s, FLT_MAX, 0, label);
+                            float tw = lsz.x + (closable ? 36.0f : 20.0f) * g_s + (unread > 0 && !active ? 10.0f * g_s : 0.0f);
+                            float th = 26.0f * g_s;
+                            ImVec2 tp1(tp0.x + tw, tp0.y + th);
+                            bool clicked = ImGui::InvisibleButton(tid, ImVec2(tw - (closable ? 18 * g_s : 0), th));
+                            bool hot = ImGui::IsItemHovered();
+                            if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                            tdl->AddRectFilled(tp0, tp1, active ? IM_COL32(255, 137, 111, 44) : hot ? IM_COL32(255, 255, 255, 22) : IM_COL32(255, 255, 255, 10), 7 * g_s);
+                            if (active) tdl->AddRect(tp0, tp1, IM_COL32(255, 137, 111, 140), 7 * g_s, 0, 1.0f * g_s);
+                            tdl->AddText(F_LABEL, 12.5f * g_fb * g_s, ImVec2(tp0.x + 10 * g_s, tp0.y + (th - lsz.y) * 0.5f),
+                                         active ? C_CORAL_HI : C_SOFT, label);
+                            float cx_off = tp0.x + 10 * g_s + lsz.x;
+                            if (unread > 0 && !active) {
+                                tdl->AddCircleFilled(ImVec2(cx_off + 7 * g_s, tp0.y + th * 0.5f), 3.4f * g_s, C_CORAL, 12);
+                                cx_off += 11 * g_s;
+                            }
+                            if (closable && out_close) {
+                                char cid[32]; snprintf(cid, sizeof cid, "%s_x", tid);
+                                ImGui::SetCursorScreenPos(ImVec2(tp1.x - 19 * g_s, tp0.y));
+                                *out_close = ImGui::InvisibleButton(cid, ImVec2(19 * g_s, th));
+                                bool xh = ImGui::IsItemHovered();
+                                if (xh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                                draw_round_icon_local(tdl, IC_CLOSE, ImVec2(tp1.x - 9.5f * g_s, tp0.y + th * 0.5f), 9.5f * g_s, xh ? C_RED : C_MUTED);
+                            }
+                            ImGui::SetCursorScreenPos(ImVec2(tp1.x + 6 * g_s, tp0.y));
+                            return clicked;
+                        };
+                        if (draw_chat_tab("##ct_pub", "Public", g_active_dm_uid == 0, g_pub_unread ? 1 : 0, false, NULL)) {
+                            g_active_dm_uid = 0;
+                            g_last_pub_seq = cur_pub_seq;
+                            g_pub_unread = false;
+                        }
+                        uint64_t close_uid = 0;
+                        for (int ti = 0; ti < dm_count; ti++) {
+                            char tid[32]; snprintf(tid, sizeof tid, "##ct_dm_%d", ti);
+                            bool cl_tab = false;
+                            if (draw_chat_tab(tid, dm_tabs[ti].peer_name, g_active_dm_uid == dm_tabs[ti].peer_uid,
+                                              dm_tabs[ti].unread, true, &cl_tab)) {
+                                g_active_dm_uid = dm_tabs[ti].peer_uid;
+                                net_lobby_mark_dm_read(g_active_dm_uid);
+                            }
+                            if (cl_tab) close_uid = dm_tabs[ti].peer_uid;
+                        }
+                        if (close_uid) {
+                            net_lobby_close_dm(close_uid);
+                            if (g_active_dm_uid == close_uid) g_active_dm_uid = 0;
+                        }
+                        ImGui::EndChild();
+                        dl->AddLine(P(ix + 16, chat_y + 46 + tab_bar_h), P(ix + right_w - 16, chat_y + 46 + tab_bar_h), C_LINE, 1.0f * g_s);
+                    }
+
+                    // Scrollable messages list (Public or active 1-on-1 DM tab)
                     float composer_h = 46.0f;
-                    float msgs_y = chat_y + 52.0f;
-                    float msgs_h = chat_h - 52.0f - composer_h - 10.0f;
+                    float msgs_y = chat_y + 52.0f + tab_bar_h;
+                    float msgs_h = chat_h - 52.0f - tab_bar_h - composer_h - 10.0f;
                     static int last_chat_count = 0;
+                    static uint64_t last_chat_tab = 0;
                     NetChatMsg cmsgs[NET_LOBBY_MAX_CHAT];
-                    int ccount = net_lobby_get_chat(cmsgs, NET_LOBBY_MAX_CHAT);
+                    int ccount = (g_active_dm_uid == 0)
+                        ? net_lobby_get_chat(cmsgs, NET_LOBBY_MAX_CHAT)
+                        : net_lobby_get_dm_chat(g_active_dm_uid, cmsgs, NET_LOBBY_MAX_CHAT);
 
                     ImGui::SetCursorScreenPos(P(ix + 14, msgs_y));
                     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
@@ -4460,6 +4719,9 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::SetWindowFontScale(4.0f / 3.0f);
                     ImGui::PushFont(F_BODY);
                     ImGui::PushTextWrapPos(0.0f);
+                    if (g_active_dm_uid != 0 && ccount == 0) {
+                        ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "Private encrypted chat with %s.", active_dm_name);
+                    }
                     for (int ci = 0; ci < ccount; ci++) {
                         const NetChatMsg &m = cmsgs[ci];
                         if (m.is_system) {
@@ -4474,8 +4736,9 @@ extern "C" void launcher_run(const char *root) {
                     }
                     ImGui::PopTextWrapPos();
                     ImGui::PopFont();
-                    if (ccount > last_chat_count) ImGui::SetScrollHereY(1.0f);
+                    if (ccount > last_chat_count || last_chat_tab != g_active_dm_uid) ImGui::SetScrollHereY(1.0f);
                     last_chat_count = ccount;
+                    last_chat_tab = g_active_dm_uid;
                     ImGui::EndChild();
                     ImGui::PopStyleVar(2);
                     ImGui::PopStyleColor(5);
@@ -4483,19 +4746,27 @@ extern "C" void launcher_run(const char *root) {
                     // Chat input + Send icon button (greyed out / Send hidden when chat disabled by host)
                     float comp_y = chat_y + chat_h - composer_h;
                     float send_w = 38.0f;
-                    float input_w = al->chat_enabled ? (right_w - 28 - send_w - 8) : (right_w - 28);
+                    bool can_type = al->chat_enabled && (g_active_dm_uid == 0 || !net_lobby_is_blocked(g_active_dm_uid));
+                    float input_w = can_type ? (right_w - 28 - send_w - 8) : (right_w - 28);
+                    char dm_hint[48];
+                    snprintf(dm_hint, sizeof dm_hint, "Message %s...", active_dm_name[0] ? active_dm_name : "player");
                     ImGui::SetCursorScreenPos(P(ix + 14, comp_y + 4));
-                    ImGui::BeginDisabled(!al->chat_enabled);
+                    ImGui::BeginDisabled(!can_type);
                     bool send_enter = online_input_styled("##ol_chat_in", g_online_chat_input, sizeof g_online_chat_input,
                                                           ImGuiInputTextFlags_EnterReturnsTrue,
-                                                          al->chat_enabled ? "Type a message..." : "Chat is disabled by host",
+                                                          !al->chat_enabled ? "Chat is disabled by host"
+                                                          : !can_type ? "Player is blocked"
+                                                          : g_active_dm_uid == 0 ? "Type a message..." : dm_hint,
                                                           "Chat", input_w * g_s, 36 * g_s, g_s);
                     ImGui::EndDisabled();
-                    if (al->chat_enabled) {
+                    if (can_type) {
                         bool send_click = button("##ol_chat_send", "", ix + 14 + input_w + 8, comp_y + 4, send_w, 36,
                                                  BTN_PRIMARY, true, IC_SEND, F_LABEL, 14);
                         if ((send_enter || send_click) && g_online_chat_input[0]) {
-                            if (net_lobby_send_chat(g_online_chat_input)) g_online_chat_input[0] = 0;
+                            bool sent = (g_active_dm_uid == 0)
+                                ? net_lobby_send_chat(g_online_chat_input)
+                                : net_lobby_send_dm(g_active_dm_uid, g_online_chat_input);
+                            if (sent) g_online_chat_input[0] = 0;
                         }
                     }
 
@@ -4607,6 +4878,7 @@ extern "C" void launcher_run(const char *root) {
                         cr_pass[0] = 0;
                         cr_lvlcap[0] = 0;
                         cr_max_players = 4;
+                        snprintf(cr_maxp_buf, sizeof cr_maxp_buf, "%d", cr_max_players);
                         cr_type = LOBBY_CASUAL;
                         cr_private = false;
                         cr_ffa = false;

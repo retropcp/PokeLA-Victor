@@ -48,7 +48,8 @@ typedef int net_sock_t;
 #define NET_MAX_SNAP_BYTES (8u + 6u * NET_PA8_PARTY_SZ + 960u * NET_PA8_BOX_SZ)
 #define NET_PLA_SAVE_SIZE  1289478u    /* exact byte size of PLA save_0/main */
 #define NET_PROTO_VER      1
-#define NET_MAX_PKT     1024
+#define NET_MAX_PKT     4096
+#define NET_MAX_SAVE_RX 8
 #define NET_BEACON_MS   1500
 #define NET_HB_MS       2000
 #define NET_PEER_TTL_MS 8000
@@ -73,7 +74,11 @@ enum {
     MSG_HOST_CHG  = 14,
     MSG_REPORT    = 15,
     MSG_SYNC      = 16,
-    MSG_REVERIFY_OK = 17
+    MSG_REVERIFY_OK = 17,
+    MSG_DM_KEY_REQ  = 18,
+    MSG_DM_KEY      = 19,
+    MSG_DM          = 20,
+    MSG_DM_REG      = 21
 };
 
 enum {
@@ -101,6 +106,8 @@ typedef struct {
     uint8_t client_pk[32];
     uint8_t host_sk[32];
     uint8_t host_pk[32];
+    uint8_t dm_pk[32];
+    bool has_dm_pk;
     uint8_t auth_nonce[32];
     uint8_t session_key[32];
     uint64_t last_seen_ms;
@@ -118,6 +125,23 @@ typedef struct {
     uint64_t start_ms;
 } PendingSaveRx;
 
+typedef struct {
+    bool active;
+    uint64_t peer_uid;
+    char peer_name[16];
+    bool has_pk;
+    uint8_t peer_pk[32];
+    int unread;
+    NetChatMsg msgs[NET_LOBBY_MAX_CHAT];
+    int msg_count;
+    bool has_pending_tx;
+    char pending_tx[NET_LOBBY_CHAT_LEN + 1];
+    bool has_pending_rx;
+    uint8_t pending_rx[NET_MAX_PKT];
+    uint16_t pending_rx_len;
+    uint64_t last_rx_ms;
+} DmConv;
+
 static struct {
     bool inited;
     net_sock_t bcast_sock;
@@ -128,7 +152,7 @@ static struct {
     uint64_t instance_id;
     NetSaveVerifierFn verify_fn;
     char self_save_path[1024];
-    PendingSaveRx save_rx[NET_LOBBY_MAX_PLAYERS];
+    PendingSaveRx save_rx[NET_MAX_SAVE_RX];
 
     int state;
     NetLobbyInfo discovered[NET_LOBBY_MAX_LIST];
@@ -177,7 +201,7 @@ static struct {
 
     // Host-verified joined-only reporting (BLAKE2b keyed join receipt via Monocypher)
     uint8_t host_report_secret[32];
-    uint64_t host_joined_uids[64];
+    uint64_t host_joined_uids[128];
     int host_joined_count;
     struct { char id[7]; uint8_t receipt[32]; } joined_history[32];
     int joined_history_count;
@@ -193,6 +217,14 @@ static struct {
     // Decrypted chat history
     NetChatMsg chat[NET_LOBBY_MAX_CHAT];
     int chat_count;
+    uint32_t chat_seq;
+
+    // Per-lobby X25519 DM identity, open DM tabs, and local player block list
+    uint8_t self_dm_sk[32];
+    uint8_t self_dm_pk[32];
+    DmConv dms[NET_LOBBY_MAX_DM_TABS];
+    uint64_t blocked_uids[NET_LOBBY_MAX_PLAYERS];
+    int blocked_count;
 
     char status_msg[160];
     bool status_err;
@@ -322,6 +354,7 @@ static void push_chat(const char *sender, uint32_t sender_tid, const char *text,
     if (!is_system) utf8_truncate_chars(m->text, NET_LOBBY_CHAT_MAX_CHARS);
     m->is_self = is_self;
     m->is_system = is_system;
+    g.chat_seq++;
 }
 
 static void put_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
@@ -351,6 +384,184 @@ static void derive_session_key(uint8_t out[32], const uint8_t sk[32], const uint
     crypto_blake2b_update(&ctx, nonce, 32);
     crypto_blake2b_final(&ctx, out);
     crypto_wipe(shared, sizeof shared);
+}
+
+static uint8_t max_players_cap(uint8_t type) {
+    return (type == 2) ? (uint8_t)NET_LOBBY_MAX_PLAYERS : 5u;
+}
+
+static bool is_sender_blocked(const char *sender, uint32_t tid) {
+    if (!sender || !sender[0]) return false;
+    for (int i = 0; i < g.player_count; i++) {
+        if (!g.players[i].is_self && g.players[i].tid == tid && strcmp(g.players[i].name, sender) == 0)
+            return net_lobby_is_blocked(g.players[i].uid);
+    }
+    return false;
+}
+
+static int find_peer_by_uid(uint64_t uid) {
+    for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
+        if (g.peers[i].active && g.peers[i].authed && g.peers[i].uid == uid) return i;
+    return -1;
+}
+
+static void derive_dm_key(uint8_t out[32], const uint8_t my_sk[32], const uint8_t other_pk[32],
+                          uint64_t uid_a, uint64_t uid_b) {
+    uint8_t shared[32];
+    crypto_x25519(shared, my_sk, other_pk);
+    uint64_t lo = uid_a < uid_b ? uid_a : uid_b;
+    uint64_t hi = uid_a < uid_b ? uid_b : uid_a;
+    uint8_t ids[16];
+    put_u64(ids, lo);
+    put_u64(ids + 8, hi);
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_init(&ctx, 32);
+    crypto_blake2b_update(&ctx, shared, 32);
+    crypto_blake2b_update(&ctx, ids, sizeof ids);
+    crypto_blake2b_final(&ctx, out);
+    crypto_wipe(shared, sizeof shared);
+}
+
+static DmConv *dm_find(uint64_t uid) {
+    for (int i = 0; i < NET_LOBBY_MAX_DM_TABS; i++)
+        if (g.dms[i].active && g.dms[i].peer_uid == uid) return &g.dms[i];
+    return NULL;
+}
+
+static void dm_lookup_name(uint64_t uid, char out[16]) {
+    for (int i = 0; i < g.player_count; i++) {
+        if (g.players[i].uid == uid) { sanitize_text(g.players[i].name, out, 16); return; }
+    }
+    snprintf(out, 16, "Trainer");
+}
+
+static DmConv *dm_find_or_create(uint64_t uid, const char *name) {
+    DmConv *d = dm_find(uid);
+    if (d) {
+        if (name && name[0]) sanitize_text(name, d->peer_name, sizeof d->peer_name);
+        return d;
+    }
+    int slot = -1;
+    for (int i = 0; i < NET_LOBBY_MAX_DM_TABS; i++)
+        if (!g.dms[i].active) { slot = i; break; }
+    if (slot < 0) slot = 0;
+    d = &g.dms[slot];
+    crypto_wipe(d, sizeof *d);
+    d->active = true;
+    d->peer_uid = uid;
+    if (name && name[0]) sanitize_text(name, d->peer_name, sizeof d->peer_name);
+    else dm_lookup_name(uid, d->peer_name);
+    if (!d->peer_name[0]) snprintf(d->peer_name, sizeof d->peer_name, "Trainer");
+    return d;
+}
+
+static void dm_push_msg(DmConv *d, const char *sender, uint32_t tid, const char *text, bool is_self) {
+    if (!d) return;
+    if (d->msg_count == NET_LOBBY_MAX_CHAT) {
+        memmove(&d->msgs[0], &d->msgs[1], sizeof(NetChatMsg) * (NET_LOBBY_MAX_CHAT - 1));
+        d->msg_count--;
+    }
+    NetChatMsg *m = &d->msgs[d->msg_count++];
+    sanitize_text(sender ? sender : "", m->sender, sizeof m->sender);
+    m->sender_tid = tid;
+    sanitize_text(text ? text : "", m->text, sizeof m->text);
+    utf8_truncate_chars(m->text, NET_LOBBY_CHAT_MAX_CHARS);
+    m->is_self = is_self;
+    m->is_system = false;
+    if (!is_self) d->unread++;
+}
+
+static void dm_send_encrypted(DmConv *d, const char *clean) {
+    if (!d || !d->has_pk || !clean || !clean[0]) return;
+    uint8_t dm_key[32];
+    derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, g.instance_id, d->peer_uid);
+    uint8_t plain[20 + NET_LOBBY_CHAT_LEN + 1];
+    memset(plain, 0, sizeof plain);
+    snprintf((char *)plain, 16, "%s", g.self_name);
+    put_u32(plain + 16, g.self_tid);
+    size_t tlen = strlen(clean);
+    if (tlen > NET_LOBBY_CHAT_LEN) tlen = NET_LOBBY_CHAT_LEN;
+    memcpy(plain + 20, clean, tlen);
+    size_t plen = 20 + tlen;
+
+    uint8_t ad[23];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_DM;
+    put_u64(ad + 7, g.instance_id);
+    put_u64(ad + 15, d->peer_uid);
+
+    uint8_t pkt[16 + 24 + 16 + sizeof plain];
+    put_u64(pkt, g.instance_id);
+    put_u64(pkt + 8, d->peer_uid);
+    random_bytes(pkt + 16, 24);
+    crypto_aead_lock(pkt + 56, pkt + 40, dm_key, pkt + 16, ad, sizeof ad, plain, plen);
+    crypto_wipe(dm_key, sizeof dm_key);
+
+    if (g.state == NET_STATE_HOSTING) {
+        int slot = find_peer_by_uid(d->peer_uid);
+        if (slot >= 0) send_pkt(g.direct_sock, &g.peers[slot].addr, MSG_DM, pkt, (uint16_t)(56 + plen));
+    } else if (g.state == NET_STATE_JOINED) {
+        send_pkt(g.direct_sock, &g.host_addr, MSG_DM, pkt, (uint16_t)(56 + plen));
+    }
+    dm_push_msg(d, g.self_name, g.self_tid, clean, true);
+}
+
+static void guest_req_dm_key(uint64_t target_uid) {
+    if (g.state != NET_STATE_JOINED) return;
+    uint8_t plain[8];
+    put_u64(plain, target_uid);
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_DM_KEY_REQ;
+    uint8_t pkt[24 + 16 + 8];
+    random_bytes(pkt, 24);
+    crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, plain, sizeof plain);
+    send_pkt(g.direct_sock, &g.host_addr, MSG_DM_KEY_REQ, pkt, sizeof pkt);
+}
+
+static void guest_send_dm_reg(void) {
+    if (g.state != NET_STATE_JOINED) return;
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_DM_REG;
+    uint8_t pkt[24 + 16 + 32];
+    random_bytes(pkt, 24);
+    crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, g.self_dm_pk, 32);
+    send_pkt(g.direct_sock, &g.host_addr, MSG_DM_REG, pkt, sizeof pkt);
+}
+
+static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
+    if (!d || !d->has_pk || len <= 56 + 20) return;
+    uint64_t src_uid = get_u64(p);
+    uint64_t dst_uid = get_u64(p + 8);
+    if (dst_uid != g.instance_id || src_uid != d->peer_uid) return;
+    uint64_t t = now_ms();
+    if (d->last_rx_ms > 0 && t - d->last_rx_ms < NET_CHAT_RATE_MS) return;
+    d->last_rx_ms = t;
+
+    uint8_t dm_key[32];
+    derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, src_uid, dst_uid);
+    uint8_t ad[23];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_DM;
+    put_u64(ad + 7, src_uid);
+    put_u64(ad + 15, dst_uid);
+    uint8_t plain[NET_MAX_PKT];
+    size_t ct_len = len - 56;
+    if (ct_len >= sizeof plain) { crypto_wipe(dm_key, sizeof dm_key); return; }
+    int bad = crypto_aead_unlock(plain, p + 40, dm_key, p + 16, ad, sizeof ad, p + 56, ct_len);
+    crypto_wipe(dm_key, sizeof dm_key);
+    if (bad != 0) return;
+    plain[ct_len] = 0;
+    char raw_sender[16], sender[16], text[NET_LOBBY_CHAT_LEN + 1];
+    memcpy(raw_sender, plain, 15); raw_sender[15] = 0;
+    sanitize_text(raw_sender, sender, sizeof sender);
+    if (sender[0]) sanitize_text(sender, d->peer_name, sizeof d->peer_name);
+    uint32_t stid = get_u32(plain + 16);
+    sanitize_text((const char *)(plain + 20), text, sizeof text);
+    utf8_truncate_chars(text, NET_LOBBY_CHAT_MAX_CHARS);
+    if (!text[0] || chat_validate(text) != NULL) return;
+    dm_push_msg(d, d->peer_name, stid, text, false);
 }
 
 static void password_proof(uint8_t out[32], const uint8_t nonce[32], const char *pw) {
@@ -684,7 +895,8 @@ static void handle_beacon(const struct sockaddr_in *from, const uint8_t *p, uint
     sanitize_text(raw_host, info.host_display, sizeof info.host_display);
     info.type = p[33] <= 2 ? p[33] : 0;
     info.current = p[34];
-    info.max_players = p[35] < 2 ? 2 : (p[35] > 5 ? 5 : p[35]);
+    uint8_t mcap = max_players_cap(info.type);
+    info.max_players = p[35] < 2 ? 2 : (p[35] > mcap ? mcap : p[35]);
     info.is_private = p[36] != 0;
     info.host_tid = get_u32(p + 53);
     if (len >= 60) {
@@ -1060,7 +1272,7 @@ static void tick_save_tcp(void) {
         }
         if (!ip_allowed) { net_close(cs); continue; }
         int free_i = -1;
-        for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
+        for (int i = 0; i < NET_MAX_SAVE_RX; i++)
             if (!g.save_rx[i].active) { free_i = i; break; }
         if (free_i < 0) { net_close(cs); continue; }
         set_nonblock(cs);
@@ -1071,7 +1283,7 @@ static void tick_save_tcp(void) {
         rx->start_ms = t;
     }
     // Drain active TCP uploads
-    for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
+    for (int i = 0; i < NET_MAX_SAVE_RX; i++) {
         PendingSaveRx *rx = &g.save_rx[i];
         if (!rx->active) continue;
         if (t - rx->start_ms > NET_PEER_TTL_MS) { free_save_rx(rx); continue; }
@@ -1278,6 +1490,14 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             memcpy(hp->client_pk, p + 23, 32);
             hp->uid = get_u64(p + 55);
             hp->tid = get_u32(p + 63);
+            if (len >= 72) {
+                uint8_t pc_cnt = p[71] > 6 ? 6 : p[71];
+                size_t dm_off = 72u + (size_t)pc_cnt * 18u;
+                if (len >= dm_off + 32u) {
+                    memcpy(hp->dm_pk, p + dm_off, 32);
+                    hp->has_dm_pk = true;
+                }
+            }
             random_bytes(hp->host_sk, 32);
             crypto_x25519_public_key(hp->host_pk, hp->host_sk);
             random_bytes(hp->auth_nonce, 32);
@@ -1350,8 +1570,69 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             sanitize_text((const char *)(plain + 20), text, sizeof text);
             utf8_truncate_chars(text, NET_LOBBY_CHAT_MAX_CHARS);
             if (!text[0] || chat_validate(text) != NULL) return;
-            push_chat(hp->name, hp->tid, text, false, false);
+            if (!net_lobby_is_blocked(hp->uid))
+                push_chat(hp->name, hp->tid, text, false, false);
             host_relay_chat(hp->name, hp->tid, text, slot);
+            return;
+        }
+        if (type == MSG_DM_REG && len == 40 + 32) {
+            uint8_t ad[7];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_DM_REG;
+            uint8_t plain[32];
+            if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 32) != 0) return;
+            memcpy(hp->dm_pk, plain, 32);
+            hp->has_dm_pk = true;
+            return;
+        }
+        if (type == MSG_DM_KEY_REQ && len == 40 + 8) {
+            uint8_t ad[7];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_DM_KEY_REQ;
+            uint8_t plain[8];
+            if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 8) != 0) return;
+            uint64_t target_uid = get_u64(plain);
+            uint8_t resp[40];
+            put_u64(resp, target_uid);
+            bool found = false;
+            if (target_uid == g.instance_id) {
+                memcpy(resp + 8, g.self_dm_pk, 32);
+                found = true;
+            } else {
+                int ts = find_peer_by_uid(target_uid);
+                if (ts >= 0 && g.peers[ts].has_dm_pk) {
+                    memcpy(resp + 8, g.peers[ts].dm_pk, 32);
+                    found = true;
+                }
+            }
+            if (!found) return;
+            uint8_t rad[7];
+            memcpy(rad, g.active.id, 6);
+            rad[6] = MSG_DM_KEY;
+            uint8_t rpkt[24 + 16 + 40];
+            random_bytes(rpkt, 24);
+            crypto_aead_lock(rpkt + 40, rpkt + 24, g.room_key, rpkt, rad, sizeof rad, resp, sizeof resp);
+            send_pkt(g.direct_sock, from, MSG_DM_KEY, rpkt, sizeof rpkt);
+            return;
+        }
+        if (type == MSG_DM && len > 56 + 20) {
+            if (!g.active.chat_enabled) return;
+            uint64_t src_uid = get_u64(p);
+            uint64_t dst_uid = get_u64(p + 8);
+            if (src_uid != hp->uid || dst_uid == src_uid) return;
+            if (t - hp->last_chat_ms < NET_CHAT_RATE_MS) return;
+            hp->last_chat_ms = t;
+            if (dst_uid == g.instance_id) {
+                if (net_lobby_is_blocked(src_uid) || !hp->has_dm_pk) return;
+                DmConv *d = dm_find_or_create(src_uid, hp->name);
+                memcpy(d->peer_pk, hp->dm_pk, 32);
+                d->has_pk = true;
+                dm_unlock_and_store(d, p, len);
+            } else {
+                // Blind relay: host forwards encrypted bytes verbatim and cannot read peer-to-peer DMs!
+                int ds = find_peer_by_uid(dst_uid);
+                if (ds >= 0) send_pkt(g.direct_sock, &g.peers[ds].addr, MSG_DM, p, len);
+            }
             return;
         }
         return;
@@ -1506,6 +1787,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             snprintf(msg, sizeof msg, "%s is now the host.", new_host);
             push_chat("", 0, msg, false, true);
             set_status(msg, false);
+            guest_send_dm_reg();
             return;
         }
         if (type == MSG_PROMOTE && len >= 40 + 90) {
@@ -1614,6 +1896,50 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 g.reverify_state = 2;
             return;
         }
+        if (type == MSG_DM_KEY && len == 40 + 40) {
+            uint8_t ad[7];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_DM_KEY;
+            uint8_t plain[40];
+            if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 40) != 0) return;
+            uint64_t tuid = get_u64(plain);
+            if (net_lobby_is_blocked(tuid)) return;
+            DmConv *d = dm_find(tuid);
+            if (!d) return;
+            memcpy(d->peer_pk, plain + 8, 32);
+            d->has_pk = true;
+            if (d->has_pending_tx) {
+                char qtxt[NET_LOBBY_CHAT_LEN + 1];
+                snprintf(qtxt, sizeof qtxt, "%s", d->pending_tx);
+                d->has_pending_tx = false;
+                d->pending_tx[0] = 0;
+                if (g.active.chat_enabled) dm_send_encrypted(d, qtxt);
+            }
+            if (d->has_pending_rx) {
+                uint16_t rxlen = d->pending_rx_len;
+                d->has_pending_rx = false;
+                d->pending_rx_len = 0;
+                if (g.active.chat_enabled) dm_unlock_and_store(d, d->pending_rx, rxlen);
+            }
+            return;
+        }
+        if (type == MSG_DM && len > 56 + 20) {
+            if (!g.active.chat_enabled) return;
+            uint64_t src_uid = get_u64(p);
+            uint64_t dst_uid = get_u64(p + 8);
+            if (dst_uid != g.instance_id || src_uid == g.instance_id) return;
+            if (net_lobby_is_blocked(src_uid)) return;
+            DmConv *d = dm_find_or_create(src_uid, NULL);
+            if (d->has_pk) {
+                dm_unlock_and_store(d, p, len);
+            } else {
+                memcpy(d->pending_rx, p, len < sizeof d->pending_rx ? len : sizeof d->pending_rx);
+                d->pending_rx_len = len < sizeof d->pending_rx ? len : (uint16_t)sizeof d->pending_rx;
+                d->has_pending_rx = true;
+                guest_req_dm_key(src_uid);
+            }
+            return;
+        }
         if (type == MSG_CHAT && len > 40 + 20) {
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
@@ -1629,6 +1955,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             uint32_t stid = get_u32(plain + 16);
             bool is_sys = (sender[0] == 0 && stid == 0);
             if (!is_sys && !g.active.chat_enabled) return;
+            if (!is_sys && is_sender_blocked(sender, stid)) return;
             sanitize_text((const char *)(plain + 20), text, sizeof text);
             if (!is_sys) utf8_truncate_chars(text, NET_LOBBY_CHAT_MAX_CHARS);
             if (!text[0]) return;
@@ -1754,7 +2081,7 @@ bool net_lobby_init(void) {
             g.save_tcp_sock = NET_INVALID_SOCK;
         }
     }
-    for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) g.save_rx[i].sock = NET_INVALID_SOCK;
+    for (int i = 0; i < NET_MAX_SAVE_RX; i++) g.save_rx[i].sock = NET_INVALID_SOCK;
 
     g.inited = (g.direct_sock != NET_INVALID_SOCK);
     return g.inited;
@@ -1831,7 +2158,7 @@ void net_lobby_shutdown(void) {
     if (g.bcast_sock != NET_INVALID_SOCK) net_close(g.bcast_sock);
     if (g.direct_sock != NET_INVALID_SOCK) net_close(g.direct_sock);
     if (g.save_tcp_sock != NET_INVALID_SOCK) net_close(g.save_tcp_sock);
-    for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) free_save_rx(&g.save_rx[i]);
+    for (int i = 0; i < NET_MAX_SAVE_RX; i++) free_save_rx(&g.save_rx[i]);
     g.bcast_sock = g.direct_sock = g.save_tcp_sock = NET_INVALID_SOCK;
     crypto_wipe(g.room_key, sizeof g.room_key);
     crypto_wipe(g.host_password, sizeof g.host_password);
@@ -1885,7 +2212,8 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
     snprintf(g.active.host_display, sizeof g.active.host_display, "%s", g.self_name);
     g.active.host_tid = host_tid;
     g.active.type = type <= 2 ? type : 0;
-    g.active.max_players = max_players < 2 ? 2 : (max_players > 5 ? 5 : max_players);
+    uint8_t mcap = max_players_cap(g.active.type);
+    g.active.max_players = max_players < 2 ? 2 : (max_players > mcap ? mcap : max_players);
     g.active.is_private = is_private;
     g.active.free_for_all = (g.active.type == 2) ? true : free_for_all;
     g.active.mission_req = (g.active.type == 2 || g.active.free_for_all) ? 0 : mission_req;
@@ -1900,6 +2228,10 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
     snprintf(g.host_password, sizeof g.host_password, "%s", (is_private && password) ? password : "");
 
     random_bytes(g.room_key, 32);
+    random_bytes(g.self_dm_sk, 32);
+    crypto_x25519_public_key(g.self_dm_pk, g.self_dm_sk);
+    memset(g.dms, 0, sizeof g.dms);
+    g.blocked_count = 0;
     g.state = NET_STATE_HOSTING;
     g.is_host = true;
     g.chat_count = 0;
@@ -1918,8 +2250,10 @@ bool net_lobby_update(const char *name, uint8_t type, uint8_t max_players, bool 
     if (name && *name) sanitize_text(name, g.active.name, sizeof g.active.name);
     g.active.type = type <= 2 ? type : 0;
     uint8_t min_max = g.player_count < 2 ? 2 : (uint8_t)g.player_count;
+    uint8_t mcap = max_players_cap(g.active.type);
+    if (mcap < min_max) mcap = min_max;
     if (max_players < min_max) max_players = min_max;
-    g.active.max_players = max_players > 5 ? 5 : max_players;
+    g.active.max_players = max_players > mcap ? mcap : max_players;
     g.active.is_private = is_private;
     if (is_private && password && *password)
         snprintf(g.host_password, sizeof g.host_password, "%s", password);
@@ -2046,9 +2380,13 @@ bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_
 
     random_bytes(g.guest_sk, 32);
     crypto_x25519_public_key(g.guest_pk, g.guest_sk);
+    random_bytes(g.self_dm_sk, 32);
+    crypto_x25519_public_key(g.self_dm_pk, g.self_dm_sk);
+    memset(g.dms, 0, sizeof g.dms);
+    g.blocked_count = 0;
 
     if (party_check_count > 6) party_check_count = 6;
-    uint8_t req[72 + 6 * 18];
+    uint8_t req[72 + 6 * 18 + 32];
     memset(req, 0, sizeof req);
     memcpy(req, target->id, 6);
     memcpy(req + 7, g.self_name, strlen(g.self_name) < 15 ? strlen(g.self_name) : 15);
@@ -2061,10 +2399,12 @@ bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_
     req[70] = save_valid ? 1 : 0;
     req[71] = party_check_count;
     if (party_check && party_check_count > 0) memcpy(req + 72, party_check, (size_t)party_check_count * 18);
+    size_t dm_off = 72u + (size_t)party_check_count * 18u;
+    memcpy(req + dm_off, g.self_dm_pk, 32);
 
     g.state = NET_STATE_CONNECTING;
     g.connect_start_ms = now_ms();
-    send_pkt(g.direct_sock, &g.host_addr, MSG_JOIN_REQ, req, (uint16_t)(72 + (size_t)party_check_count * 18));
+    send_pkt(g.direct_sock, &g.host_addr, MSG_JOIN_REQ, req, (uint16_t)(dm_off + 32u));
     set_status("Connecting to lobby...", false);
     return true;
 }
@@ -2140,6 +2480,10 @@ void net_lobby_leave(void) {
     crypto_wipe(g.host_password, sizeof g.host_password);
     crypto_wipe(g.pending_password, sizeof g.pending_password);
     crypto_wipe(g.guest_sk, sizeof g.guest_sk);
+    crypto_wipe(g.self_dm_sk, sizeof g.self_dm_sk);
+    memset(g.self_dm_pk, 0, sizeof g.self_dm_pk);
+    memset(g.dms, 0, sizeof g.dms);
+    g.blocked_count = 0;
     if (g.reverify_state == 1) g.reverify_state = -1;
     g.state = NET_STATE_IDLE;
     g.is_host = false;
@@ -2252,6 +2596,125 @@ bool net_lobby_send_chat(const char *text) {
 int net_lobby_get_chat(NetChatMsg *out, int cap) {
     int n = g.chat_count < cap ? g.chat_count : cap;
     for (int i = 0; i < n; i++) out[i] = g.chat[i];
+    return n;
+}
+
+uint32_t net_lobby_chat_seq(void) { return g.chat_seq; }
+
+bool net_lobby_is_blocked(uint64_t uid) {
+    for (int i = 0; i < g.blocked_count; i++)
+        if (g.blocked_uids[i] == uid) return true;
+    return false;
+}
+
+void net_lobby_toggle_block(uint64_t uid, const char *name) {
+    if (uid == 0 || uid == g.instance_id) return;
+    for (int i = 0; i < g.blocked_count; i++) {
+        if (g.blocked_uids[i] == uid) {
+            g.blocked_uids[i] = g.blocked_uids[--g.blocked_count];
+            char msg[64];
+            snprintf(msg, sizeof msg, "Unblocked %s.", (name && *name) ? name : "player");
+            set_status(msg, false);
+            return;
+        }
+    }
+    if (g.blocked_count < NET_LOBBY_MAX_PLAYERS) g.blocked_uids[g.blocked_count++] = uid;
+    net_lobby_close_dm(uid);
+    char msg[64];
+    snprintf(msg, sizeof msg, "Blocked %s.", (name && *name) ? name : "player");
+    set_status(msg, false);
+}
+
+bool net_lobby_open_dm(uint64_t peer_uid, const char *peer_name) {
+    if (peer_uid == 0 || peer_uid == g.instance_id) return false;
+    if (g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) return false;
+    if (net_lobby_is_blocked(peer_uid)) {
+        set_status("Unblock this player to start a private chat.", true);
+        return false;
+    }
+    DmConv *d = dm_find_or_create(peer_uid, peer_name);
+    d->unread = 0;
+    if (!d->has_pk) {
+        if (g.state == NET_STATE_HOSTING) {
+            int slot = find_peer_by_uid(peer_uid);
+            if (slot >= 0 && g.peers[slot].has_dm_pk) {
+                memcpy(d->peer_pk, g.peers[slot].dm_pk, 32);
+                d->has_pk = true;
+            }
+        } else {
+            guest_req_dm_key(peer_uid);
+        }
+    }
+    return true;
+}
+
+void net_lobby_close_dm(uint64_t peer_uid) {
+    DmConv *d = dm_find(peer_uid);
+    if (d) crypto_wipe(d, sizeof *d);
+}
+
+void net_lobby_mark_dm_read(uint64_t peer_uid) {
+    DmConv *d = dm_find(peer_uid);
+    if (d) d->unread = 0;
+}
+
+int net_lobby_get_dm_tabs(NetDmTab *out, int cap) {
+    int n = 0;
+    for (int i = 0; i < NET_LOBBY_MAX_DM_TABS && n < cap; i++) {
+        if (!g.dms[i].active) continue;
+        out[n].peer_uid = g.dms[i].peer_uid;
+        snprintf(out[n].peer_name, sizeof out[n].peer_name, "%s", g.dms[i].peer_name);
+        out[n].unread = g.dms[i].unread;
+        n++;
+    }
+    return n;
+}
+
+bool net_lobby_send_dm(uint64_t peer_uid, const char *text) {
+    if (!text || peer_uid == 0 || peer_uid == g.instance_id) return false;
+    if (g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) return false;
+    if (!g.active.chat_enabled) { set_status("Chat is disabled by the host.", true); return false; }
+    if (net_lobby_is_blocked(peer_uid)) { set_status("You blocked this player.", true); return false; }
+    char clean[NET_LOBBY_CHAT_LEN + 1];
+    sanitize_text(text, clean, sizeof clean);
+    if (!clean[0]) return false;
+    const char *err = chat_validate(clean);
+    if (err) { set_status(err, true); return false; }
+    uint64_t t = now_ms();
+    if (g.chat_send_hist[0] > 0 && t - g.chat_send_hist[0] < 1000) {
+        set_status("Slow down (max 2 messages/sec).", true);
+        return false;
+    }
+    g.chat_send_hist[0] = g.chat_send_hist[1];
+    g.chat_send_hist[1] = t;
+
+    DmConv *d = dm_find_or_create(peer_uid, NULL);
+    if (!d->has_pk) {
+        if (g.state == NET_STATE_HOSTING) {
+            int slot = find_peer_by_uid(peer_uid);
+            if (slot >= 0 && g.peers[slot].has_dm_pk) {
+                memcpy(d->peer_pk, g.peers[slot].dm_pk, 32);
+                d->has_pk = true;
+            } else {
+                set_status("Direct chat key unavailable for this player.", true);
+                return false;
+            }
+        } else {
+            snprintf(d->pending_tx, sizeof d->pending_tx, "%s", clean);
+            d->has_pending_tx = true;
+            guest_req_dm_key(peer_uid);
+            return true;
+        }
+    }
+    dm_send_encrypted(d, clean);
+    return true;
+}
+
+int net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap) {
+    DmConv *d = dm_find(peer_uid);
+    if (!d) return 0;
+    int n = d->msg_count < cap ? d->msg_count : cap;
+    for (int i = 0; i < n; i++) out[i] = d->msgs[i];
     return n;
 }
 

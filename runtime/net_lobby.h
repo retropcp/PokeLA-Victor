@@ -9,8 +9,9 @@ extern "C" {
 #define NET_LOBBY_PORT        47900
 #define NET_LOBBY_MCAST_GROUP "239.255.47.90"
 #define NET_LOBBY_MAX_LIST    64
-#define NET_LOBBY_MAX_PLAYERS 5
+#define NET_LOBBY_MAX_PLAYERS 100
 #define NET_LOBBY_MAX_CHAT    64
+#define NET_LOBBY_MAX_DM_TABS 16
 #define NET_LOBBY_CHAT_MAX_CHARS 100
 #define NET_LOBBY_CHAT_LEN    400
 
@@ -53,6 +54,12 @@ typedef struct {
     bool is_self;
     bool is_system;
 } NetChatMsg;
+
+typedef struct {
+    uint64_t peer_uid;
+    char peer_name[16];
+    int unread;
+} NetDmTab;
 
 enum {
     NET_STATE_IDLE = 0,
@@ -108,6 +115,19 @@ bool net_lobby_ban(int player_idx);
 // Encrypted chat (X25519 + XChaCha20-Poly1305 via Monocypher)
 bool net_lobby_send_chat(const char *text);
 int  net_lobby_get_chat(NetChatMsg *out, int cap);
+uint32_t net_lobby_chat_seq(void);
+
+// Per-player blocking (ignores public & private chat from blocked UID locally)
+bool net_lobby_is_blocked(uint64_t uid);
+void net_lobby_toggle_block(uint64_t uid, const char *name);
+
+// Private 1-on-1 E2EE direct messages (host relays blindly, cannot read peer DMs)
+bool net_lobby_open_dm(uint64_t peer_uid, const char *peer_name);
+void net_lobby_close_dm(uint64_t peer_uid);
+void net_lobby_mark_dm_read(uint64_t peer_uid);
+int  net_lobby_get_dm_tabs(NetDmTab *out, int cap);
+bool net_lobby_send_dm(uint64_t peer_uid, const char *text);
+int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
 
 // Latest status notification / ban alert (consumed/read by UI)
 const char *net_lobby_status(bool *is_error);
