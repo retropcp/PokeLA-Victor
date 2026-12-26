@@ -4,9 +4,9 @@ The launcher and settings are in English. The port requests English from the gam
 
 If you used an earlier build from another repository, download this version manually once. Future update notices point to [RetroPCP releases](https://github.com/retropcp/PokeLA-Victor/releases).
 
-## New in v1.1.2
+## New in v1.2.0
 
-Fixed a Vulkan bug that could leave campfire flames floating above the pot. F9 diagnostics now include the previous 120 frames. See the [v1.1.2 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v112) for details.
+Added the experimental **Online / Multiplayer** tab (early development: serverless LAN / private virtual-LAN UDP lobby browser, Monocypher X25519/BLAKE2b/XChaCha20-Poly1305 encrypted chat, save & `PA8` integrity checks, rules/progression gating, reporting/blocking, and expanded filters). Also includes the `v1.1.2` Vulkan particle buffer reuse fix and 120-frame F9 diagnostics. See [CHANGELOG.md](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v120) for details.
 
 ## Downloads
 
