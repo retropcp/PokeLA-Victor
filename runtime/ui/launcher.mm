@@ -2921,6 +2921,26 @@ static void online_scan_profile(void) {
     }
 #endif
 }
+extern "C" const char *launcher_pla_mission_title(int m) { return pla_mission_title(m); }
+extern "C" void launcher_get_online_profile(
+    bool *has_save, bool *eligible, bool *save_valid,
+    char name_out[16], uint32_t *tid, uint8_t *mission_num,
+    uint8_t *max_pkmn_level, uint8_t *star_rank,
+    uint8_t party_check_out[6 * 18], uint8_t *party_check_count,
+    char save_err_out[160]) {
+    if (!g_online_profile_scanned) online_scan_profile();
+    if (has_save) *has_save = g_online_profile.has_save;
+    if (eligible) *eligible = g_online_profile.eligible;
+    if (save_valid) *save_valid = g_online_profile.save_valid;
+    if (name_out) snprintf(name_out, 16, "%s", g_online_profile.name);
+    if (tid) *tid = g_online_profile.tid;
+    if (mission_num) *mission_num = g_online_profile.mission_num;
+    if (max_pkmn_level) *max_pkmn_level = g_online_profile.max_pkmn_level;
+    if (star_rank) *star_rank = (uint8_t)(g_online_profile.team_rank <= 10 ? g_online_profile.team_rank : 10);
+    if (party_check_out) memcpy(party_check_out, g_online_profile.party_check, 6 * 18);
+    if (party_check_count) *party_check_count = g_online_profile.party_check_count;
+    if (save_err_out) snprintf(save_err_out, 160, "%s", g_online_profile.save_err);
+}
 static bool online_is_blocked(const std::string &id) {
     return std::find(g_online_blocked_ids.begin(), g_online_blocked_ids.end(), id) != g_online_blocked_ids.end();
 }
@@ -4569,7 +4589,7 @@ extern "C" void launcher_run(const char *root) {
                     float prh = 48;
                     float list_px = x + 20, list_py = body_y + 66, list_pw = players_w - 40, list_ph = body_h - 84;
                     float total_list_h = pcount * (prh + 8) - 8;
-                    float row_w = total_list_h > list_ph ? list_pw - 12 : list_pw;
+                    float row_w = total_list_h > list_ph ? list_pw - 12 : list_pw - 2;
                     int order[NET_LOBBY_MAX_PLAYERS];
                     for (int i = 0; i < pcount; i++) order[i] = i;
                     int host_pos = -1;
@@ -4589,6 +4609,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.33f, 0.52f, 0.72f));
                     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.54f, 0.44f, 0.80f));
                     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
                     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * g_s);
                     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * g_s);
                     ImGui::BeginChild("##ol_players_list", S(list_pw, list_ph), 0, ImGuiWindowFlags_None);
@@ -4703,7 +4724,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::Dummy(S(row_w, 4));
                     g_o = save_go;
                     ImGui::EndChild();
-                    ImGui::PopStyleVar(2);
+                    ImGui::PopStyleVar(3);
                     ImGui::PopStyleColor(5);
                     if (icon_tip) online_mini_tooltip(icon_tip, g_s);
                     if (dm_open_uid && net_lobby_open_dm(dm_open_uid, dm_open_name)) g_active_dm_uid = dm_open_uid;
