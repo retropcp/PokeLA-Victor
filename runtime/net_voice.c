@@ -1,7 +1,6 @@
 // Online push-to-talk voice chat: SDL3 capture/playback + libopus VoIP codec (16 kHz mono, 20 ms frames).
 #include "net_voice.h"
 #include <SDL3/SDL.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,9 +21,7 @@
 
 #define MAX_DEVS     16
 #define MAX_SPEAKERS 8
-#define SPEAK_HOLD_MS   260
-#define SPEAK_MIN_RMS   900.0f  // ~-31 dBFS after DC removal (ignores hiss, fan hum, mic boost)
-#define SPEAK_RX_MIN_RMS 650.0f
+#define SPEAK_HOLD_MS 350
 
 static struct {
     bool devices_scanned;
@@ -44,8 +41,6 @@ static struct {
     OpusEncoder *enc;
 #endif
     uint64_t self_speak_until;
-    float noise_floor;
-    int speak_streak;
 
     struct {
         bool active;
@@ -105,19 +100,6 @@ bool net_voice_available(void) { return HAS_LIBOPUS != 0; }
 
 void net_voice_set_send_fn(NetVoiceSendFn fn) { v.send_fn = fn; }
 
-static float frame_rms_dc(const int16_t *pcm, int count) {
-    if (!pcm || count <= 0) return 0.0f;
-    double sum = 0.0;
-    for (int i = 0; i < count; i++) sum += (double)pcm[i];
-    double mean = sum / (double)count;
-    double sq = 0.0;
-    for (int i = 0; i < count; i++) {
-        double s = (double)pcm[i] - mean;
-        sq += s * s;
-    }
-    return (float)sqrt(sq / (double)count);
-}
-
 static void close_capture(void) {
     if (v.cap_stream) { SDL_DestroyAudioStream(v.cap_stream); v.cap_stream = NULL; }
 #if HAS_LIBOPUS
@@ -125,7 +107,6 @@ static void close_capture(void) {
 #endif
     v.opened_dev[0] = 0;
     v.self_speak_until = 0;
-    v.speak_streak = 0;
 }
 
 static void close_speaker(int idx) {
@@ -172,8 +153,6 @@ static bool open_capture(void) {
     opus_encoder_ctl(v.enc, OPUS_SET_COMPLEXITY(5));
     opus_encoder_ctl(v.enc, OPUS_SET_DTX(1));
     snprintf(v.opened_dev, sizeof v.opened_dev, "%s", v.wanted_dev);
-    v.noise_floor = 300.0f;
-    v.speak_streak = 0;
     SDL_ResumeAudioStreamDevice(v.cap_stream);
     return true;
 #endif
@@ -216,24 +195,13 @@ void net_voice_tick(void) {
         if (got < frame_bytes) break;
         avail -= got;
         frames++;
-        // DC-removed RMS + adaptive noise-floor gate + 2-frame (40 ms) activation so open mic only lights while talking
-        float rms = frame_rms_dc(pcm, NET_VOICE_FRAME_SAMP);
-        if (v.noise_floor < 100.0f) v.noise_floor = 300.0f;
-        float thresh = v.noise_floor * 3.0f;
-        if (thresh < SPEAK_MIN_RMS) thresh = SPEAK_MIN_RMS;
-        if (rms > thresh) {
-            if (++v.speak_streak >= 2) v.self_speak_until = t + SPEAK_HOLD_MS;
-        } else {
-            v.speak_streak = 0;
-            float alpha = (rms < v.noise_floor) ? 0.12f : 0.02f;
-            v.noise_floor = v.noise_floor * (1.0f - alpha) + rms * alpha;
-            if (v.noise_floor < 100.0f) v.noise_floor = 100.0f;
-            if (v.noise_floor > 1800.0f) v.noise_floor = 1800.0f;
-        }
         uint8_t enc_buf[NET_VOICE_MAX_PKT];
         int n = opus_encode(v.enc, pcm, NET_VOICE_FRAME_SAMP, enc_buf, sizeof enc_buf);
-        if (n > 2 && n <= NET_VOICE_MAX_PKT)
+        if (n > 2 && n <= NET_VOICE_MAX_PKT) {
+            // Mirror the exact voice packets sent via Opus DTX so self sees the same speaking dot as others
+            v.self_speak_until = t + SPEAK_HOLD_MS;
             v.send_fn(enc_buf, (uint16_t)n);
+        }
     }
 #else
     (void)t;
@@ -275,8 +243,7 @@ void net_voice_on_packet(uint64_t src_uid, const uint8_t *opus_data, uint16_t le
     if (samples > 0) {
         SDL_PutAudioStreamData(v.speakers[slot].play_stream, pcm, samples * (int)sizeof(int16_t));
         v.speakers[slot].last_rx_ms = t;
-        if (frame_rms_dc(pcm, samples) > SPEAK_RX_MIN_RMS)
-            v.speakers[slot].speak_until = t + SPEAK_HOLD_MS;
+        v.speakers[slot].speak_until = t + SPEAK_HOLD_MS;
     }
 #endif
 }

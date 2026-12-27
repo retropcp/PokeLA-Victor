@@ -3193,27 +3193,32 @@ static bool online_stepper_editable(const char *id, int *val, char *buf, size_t 
     ImGui::PopID();
     return changed;
 }
-static bool online_checkbox(const char *id, const char *label, bool *val, float s) {
+static bool online_checkbox(const char *id, const char *label, bool *val, float s, bool disabled = false) {
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     float box = 20 * s;
     ImVec2 ts = F_BODY->CalcTextSizeA(14.0f * g_fb * s, FLT_MAX, 0, label);
     float total_w = box + 10 * s + ts.x;
     bool pressed = ImGui::InvisibleButton(id, ImVec2(total_w, fmaxf(box, ts.y) + 4 * s));
-    bool hot = ImGui::IsItemHovered();
+    bool hot = !disabled && ImGui::IsItemHovered();
     if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (pressed) *val = !*val;
+    if (disabled) pressed = false;
+    else if (pressed) *val = !*val;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     float by = p0.y + (fmaxf(box, ts.y) + 4 * s - box) * 0.5f;
     ImVec2 b0(p0.x, by), b1(p0.x + box, by + box);
     if (*val) {
-        dl->AddRectFilled(b0, b1, hot ? C_CORAL_HI : C_CORAL, 6 * s);
-        draw_round_icon_local(dl, IC_CHECK, ImVec2(b0.x + box * 0.5f, b0.y + box * 0.5f), 14 * s, C_INK);
+        ImU32 fill = disabled ? IM_COL32(115, 86, 86, 130) : (hot ? C_CORAL_HI : C_CORAL);
+        ImU32 chk  = disabled ? IM_COL32(220, 200, 200, 150) : C_INK;
+        dl->AddRectFilled(b0, b1, fill, 6 * s);
+        draw_round_icon_local(dl, IC_CHECK, ImVec2(b0.x + box * 0.5f, b0.y + box * 0.5f), 14 * s, chk);
     } else {
-        dl->AddRectFilled(b0, b1, hot ? IM_COL32(45, 39, 70, 255) : IM_COL32(37, 32, 58, 255), 6 * s);
-        dl->AddRect(b0, b1, hot ? IM_COL32(120, 108, 158, 255) : IM_COL32(78, 70, 108, 255), 6 * s, 0, 1.3f * s);
+        ImU32 fill = disabled ? IM_COL32(30, 26, 46, 170) : (hot ? IM_COL32(45, 39, 70, 255) : IM_COL32(37, 32, 58, 255));
+        ImU32 bd   = disabled ? IM_COL32(58, 52, 82, 140) : (hot ? IM_COL32(120, 108, 158, 255) : IM_COL32(78, 70, 108, 255));
+        dl->AddRectFilled(b0, b1, fill, 6 * s);
+        dl->AddRect(b0, b1, bd, 6 * s, 0, 1.3f * s);
     }
     dl->AddText(F_BODY, 14.0f * g_fb * s, ImVec2(p0.x + box + 10 * s, p0.y + (fmaxf(box, ts.y) + 4 * s - ts.y) * 0.5f),
-                C_SOFT, label);
+                disabled ? IM_COL32(130, 120, 152, 165) : C_SOFT, label);
     return pressed;
 }
 static bool online_radio_row(const char *id, const char *label, bool selected, float w, float h, float s) {
@@ -4255,7 +4260,7 @@ extern "C" void launcher_run(const char *root) {
 
                     // 3-column row matching OnlinePreview.cs: Max players stepper | Type dropdown | Visibility dropdown
                     float gap_c = 12 * s;
-                    float col1_w = 122 * s;
+                    float col1_w = 136 * s;
                     float col2_w = (cw - col1_w - gap_c * 2) * 0.5f;
                     float col3_w = cw - col1_w - col2_w - gap_c * 2;
                     static const char *const k_type_items[3] = {"Casual", "PvP", "Trade"};
@@ -4304,22 +4309,23 @@ extern "C" void launcher_run(const char *root) {
                     }
 
                     ImGui::Dummy(ImVec2(0, 12 * s));
-                    if (cr_type != LOBBY_TRADE) {
-                        online_checkbox("##cr_ffa", "Free for all (allow any main mission)", &cr_ffa, s);
-                        ImGui::Dummy(ImVec2(0, 4 * s));
-                    }
+                    bool is_trade_cr = (cr_type == LOBBY_TRADE);
+                    bool ffa_disp = is_trade_cr ? true : cr_ffa;
+                    online_checkbox("##cr_ffa", is_trade_cr ? "Free for all (always on for Trade)" : "Free for all (allow any main mission)",
+                                    &ffa_disp, s, is_trade_cr);
+                    if (!is_trade_cr) cr_ffa = ffa_disp;
+                    ImGui::Dummy(ImVec2(0, 4 * s));
                     char star_lbl[64];
                     uint32_t my_rank = g_online_profile.team_rank <= 10 ? g_online_profile.team_rank : 10;
                     snprintf(star_lbl, sizeof star_lbl, "Enforce Galaxy Star Rank (max \xE2\x98\x85%u)", my_rank);
                     online_checkbox("##cr_stars", star_lbl, &cr_stars, s);
                     ImGui::Dummy(ImVec2(0, 4 * s));
                     online_checkbox("##cr_chat", "Chat enabled", &cr_chat, s);
-                    if (cr_type != LOBBY_TRADE) {
-                        ImGui::Dummy(ImVec2(0, 4 * s));
-                        online_checkbox("##cr_mic", "Mic enabled", &cr_mic, s);
-                    } else {
-                        cr_mic = false;
-                    }
+                    ImGui::Dummy(ImVec2(0, 4 * s));
+                    bool mic_disp = is_trade_cr ? false : cr_mic;
+                    online_checkbox("##cr_mic", is_trade_cr ? "Mic enabled (disabled for Trade)" : "Mic enabled",
+                                    &mic_disp, s, is_trade_cr);
+                    if (!is_trade_cr) cr_mic = mic_disp;
 
                     ImGui::Dummy(ImVec2(0, 10 * s));
                     online_field_label("Level cap (1\xE2\x80\x93" "100, optional)", s);
