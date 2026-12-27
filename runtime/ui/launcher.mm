@@ -5720,8 +5720,7 @@ extern "C" void launcher_run(const char *root) {
 #endif
         }
     }
-    // play: hand the window to the game
-    net_lobby_shutdown();
+    // play: hand the window to the game (keep any active Online lobby + voice chat alive in-game!)
     settings_save();
     xbox_layout_before_play();
     // (full screen is not switched on here: nothing redraws the window until the game's first frame, so the start

@@ -14,6 +14,7 @@
 
 #include "imgui.h"
 #include "victor.h"
+#include "../net_lobby.h"
 #include "../net_voice.h"
 extern "C" const char *rt_version(void);
 #include "option_rows.h"
@@ -953,6 +954,162 @@ extern "C" bool menu_ptt_capture_key(int scancode) {
     return true;
 }
 
+static pthread_mutex_t g_online_lock = PTHREAD_MUTEX_INITIALIZER;
+
+extern "C" void menu_online_tick(void) {
+    if (net_lobby_state() == NET_STATE_IDLE) return;
+    bool typing = g_kbd.load() == 1 || (g_open.load() && g_text_busy.load());
+    pthread_mutex_lock(&g_online_lock);
+    bool allowed = net_lobby_voice_allowed();
+    bool tx_active = false;
+    if (allowed && g_settings.mic_enabled) {
+        if (!g_settings.mic_push_to_talk) {
+            tx_active = true;
+        } else if (!typing) {
+            const bool *ks = SDL_GetKeyboardState(NULL);
+            int psc = g_settings.ptt_key;
+            if (ks && psc >= 4 && psc < SDL_SCANCODE_COUNT && ks[psc]) tx_active = true;
+        }
+    }
+    net_voice_set_config(g_settings.mic_enabled, g_settings.mic_device, tx_active, allowed);
+    net_lobby_tick();
+    pthread_mutex_unlock(&g_online_lock);
+}
+
+static void tab_online(float scale) {
+    opt_begin("##online", ImGui::GetFontSize() / 34);
+    pthread_mutex_lock(&g_online_lock);
+    int st = net_lobby_state();
+    NetLobbyInfo al_copy = {};
+    bool has_al = false;
+    if (st == NET_STATE_HOSTING || st == NET_STATE_JOINED) {
+        const NetLobbyInfo *al = net_lobby_active_info();
+        if (al) { al_copy = *al; has_al = true; }
+    }
+    NetLobbyPlayer players[NET_LOBBY_MAX_PLAYERS];
+    int pcount = has_al ? net_lobby_get_players(players, NET_LOBBY_MAX_PLAYERS) : 0;
+    NetChatMsg chat[NET_LOBBY_MAX_CHAT];
+    int ccount = has_al ? net_lobby_get_chat(chat, NET_LOBBY_MAX_CHAT) : 0;
+    bool self_spk = has_al && net_voice_self_speaking();
+    bool peer_spk[NET_LOBBY_MAX_PLAYERS];
+    for (int i = 0; i < pcount; i++)
+        peer_spk[i] = players[i].is_self ? self_spk : net_voice_is_speaking(players[i].uid);
+    pthread_mutex_unlock(&g_online_lock);
+
+    static double s_copied_until = 0.0;
+    static double s_leave_confirm_until = 0.0;
+    double now = SDL_GetTicks() / 1000.0;
+
+    if (!has_al) {
+        opt_section("Online Multiplayer");
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.88f, 0.84f, 0.91f, 1.0f), "You are not currently in an online lobby.");
+        ImGui::TextDisabled("Return to the start screen's Online tab to create or join a lobby.");
+        ImGui::Spacing();
+        opt_section("Voice Chat Quick Settings");
+        if (opt_toggle("Microphone", &g_settings.mic_enabled, false,
+                       "Enable or mute your microphone. Press your Mic on/off key anytime in-game."))
+            settings_save();
+        int vmode = g_settings.mic_push_to_talk ? 1 : 0;
+        const char *vmodes[] = { "Open mic", "Push-to-talk" };
+        if (opt_choice("Voice mode", &vmode, vmodes, 2, 0,
+                       "Open mic talks whenever your mic is on; Push-to-talk transmits while holding your PTT key.")) {
+            g_settings.mic_push_to_talk = (vmode == 1);
+            settings_save();
+        }
+        opt_end();
+        return;
+    }
+
+    const char *tname = (al_copy.type == 1) ? "PvP" : (al_copy.type == 2) ? "Trade" : "Casual";
+    char hdr[96];
+    snprintf(hdr, sizeof hdr, "%s  [%s]  -  ID: %s", al_copy.name, tname, al_copy.id);
+    opt_section(hdr);
+
+    if (ImGui::Button(now < s_copied_until ? "Copied ID" : "Copy Lobby ID")) {
+        SDL_SetClipboardText(al_copy.id);
+        s_copied_until = now + 2.0;
+    }
+    ImGui::SameLine(0, 12 * scale);
+    bool confirm_leave = (now < s_leave_confirm_until);
+    if (confirm_leave) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.25f, 0.25f, 1.0f));
+    if (ImGui::Button(confirm_leave ? "Confirm Leave?" : "Leave Lobby")) {
+        if (confirm_leave) {
+            pthread_mutex_lock(&g_online_lock);
+            net_lobby_leave();
+            pthread_mutex_unlock(&g_online_lock);
+            s_leave_confirm_until = 0.0;
+        } else {
+            s_leave_confirm_until = now + 3.0;
+        }
+    }
+    if (confirm_leave) ImGui::PopStyleColor();
+
+    bool voice_ok = (al_copy.type != 2) && al_copy.mic_enabled;
+    if (voice_ok) {
+        opt_section("Voice Chat");
+        if (opt_toggle("Microphone", &g_settings.mic_enabled, false,
+                       "Enable or mute your microphone. Press your Mic on/off key anytime in-game."))
+            settings_save();
+        int vmode = g_settings.mic_push_to_talk ? 1 : 0;
+        const char *vmodes[] = { "Open mic", "Push-to-talk" };
+        if (opt_choice("Voice mode", &vmode, vmodes, 2, 0,
+                       "Open mic talks whenever your mic is on; Push-to-talk transmits while holding your PTT key.")) {
+            g_settings.mic_push_to_talk = (vmode == 1);
+            settings_save();
+        }
+        const char *pkn = SDL_GetScancodeName((SDL_Scancode)g_settings.ptt_key);
+        const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
+        if (!g_settings.mic_enabled)
+            ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "Mic muted  (Press %s to unmute)", (mkn && *mkn) ? mkn : "M");
+        else if (self_spk)
+            ImGui::TextColored(ImVec4(0.29f, 0.82f, 0.54f, 1.0f), "Speaking...");
+        else if (g_settings.mic_push_to_talk)
+            ImGui::TextDisabled("Listening  (Hold %s to talk, %s to mute)", (pkn && *pkn) ? pkn : "V", (mkn && *mkn) ? mkn : "M");
+        else
+            ImGui::TextDisabled("Open mic ready  (Green dot shows while talking, %s to mute)", (mkn && *mkn) ? mkn : "M");
+    } else if (al_copy.type == 2) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Voice chat is always disabled in Trade lobbies.");
+    } else {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Voice chat is disabled for this lobby.");
+    }
+
+    char p_hdr[48];
+    snprintf(p_hdr, sizeof p_hdr, "Players (%d/%u)", pcount, al_copy.max_players);
+    opt_section(p_hdr);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float fs = ImGui::GetFontSize();
+    for (int i = 0; i < pcount; i++) {
+        ImVec2 row_pos = ImGui::GetCursorScreenPos();
+        if (voice_ok && peer_spk[i]) {
+            dl->AddCircleFilled(ImVec2(row_pos.x + 8 * scale, row_pos.y + fs * 0.55f), 5.0f * scale,
+                                IM_COL32(74, 208, 138, 255), 12);
+        }
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 20 * scale);
+        ImGui::TextUnformatted(players[i].name);
+        if (players[i].is_host) {
+            ImGui::SameLine(0, 10 * scale);
+            ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "[Host]");
+        }
+        if (players[i].is_self) {
+            ImGui::SameLine(0, 8 * scale);
+            ImGui::TextColored(ImVec4(0.50f, 0.90f, 0.88f, 1.0f), "[You]");
+        }
+    }
+
+    if (ccount > 0) {
+        opt_section("Recent Chat");
+        int start = ccount > 12 ? ccount - 12 : 0;
+        for (int i = start; i < ccount; i++) {
+            if (chat[i].is_system) ImGui::TextDisabled("%s", chat[i].text);
+            else ImGui::TextWrapped("%s: %s", chat[i].sender, chat[i].text);
+        }
+    }
+    opt_end();
+}
+
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_section("Voice Chat (Online)");
@@ -1214,10 +1371,10 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     if (prelaunch) tabs[ntabs++] = {"Files", -1, true};
     if (!menu_la_tabs) {
         const char *names[] = {"Controls", "Video",
-                               "Audio", "Cheats", "Quit"};
-        static const int ids[] = {8, 0, 1, 12, 9};  // (12: Cheats - pla_cheats_draw, ui/pla_cheats_ui.mm)
-        for (int i = 0; i < 5; i++)
-            if (ids[i] != 9 || !prelaunch) tabs[ntabs++] = {names[i], ids[i], true};
+                               "Audio", "Cheats", "Online", "Quit"};
+        static const int ids[] = {8, 0, 1, 12, 13, 9};  // (12: Cheats - pla_cheats_draw; 13: Online - in-game lobby/voice)
+        for (int i = 0; i < 6; i++)
+            if ((ids[i] != 9 && ids[i] != 13) || !prelaunch) tabs[ntabs++] = {names[i], ids[i], true};
     } else {
         static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Gameplay",
                                       "Cosmetics", "Controls", "Quit"};
@@ -1343,6 +1500,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 case 8: controls_tab_draw(scale); break;
                 case 9: tab_quit(scale, in_game); break;
                 case 12: pla_cheats_draw(scale); break;
+                case 13: tab_online(scale); break;
                 }
                 static const char *scroll_test = getenv("LARECOMP_MENU_SCROLL");  // test hook: page scroll, 0..1
                 if (scroll_test) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(scroll_test));

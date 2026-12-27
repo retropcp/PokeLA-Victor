@@ -2568,6 +2568,8 @@ int ui_run(void) {
             atomic_store(&ui_beat, SDL_GetTicksNS());
             window_event_log(&e);
             if (e.type == SDL_EVENT_QUIT) {
+                extern void net_lobby_shutdown(void);
+                net_lobby_shutdown();
                 input_rumble_stop();
                 input_led_stop();
                 LOG("window closed\n");
@@ -2588,6 +2590,7 @@ int ui_run(void) {
         if (stall > 0 && SDL_GetTicks() > stall * 1000ull) { stall = 0; atomic_store(&ui_stage, "LARECOMP_TEST_UI_STALL"); SDL_Delay(8000); }
         atomic_store(&ui_stage, "menu_apply_window_requests");
         menu_apply_window_requests(window);
+        menu_online_tick();
         atomic_store(&ui_stage, "input_mouse_update");
         input_mouse_update(window);
         input_rumble_poll();
