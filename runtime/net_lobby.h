@@ -30,6 +30,7 @@ typedef struct {
     bool enforce_stars;   // reject joiners with star rank > star_req (ON by default)
     uint8_t star_req;     // host's Galaxy Star Rank (0..10)
     bool chat_enabled;    // allow chat messages when true (ON by default)
+    bool mic_enabled;     // allow push-to-talk voice chat when true (OFF by default; ALWAYS false for Trade!)
     bool locked_for_edit; // true while newly promoted host reviews/edits settings
     uint16_t report_count;// unique verified reports (capped at 5; 5 means 5+)
     uint8_t report_reasons[5]; // count per report reason category (5 options, no Other)
@@ -89,10 +90,10 @@ bool net_lobby_is_refreshing(void);
 bool net_lobby_create(const char *lobby_id, const char *name, const char *host_name, uint32_t host_tid,
                       uint8_t type, uint8_t max_players, bool is_private, const char *password,
                       bool free_for_all, uint8_t mission_req, uint8_t level_cap,
-                      bool enforce_stars, uint8_t star_req, bool chat_enabled);
+                      bool enforce_stars, uint8_t star_req, bool chat_enabled, bool mic_enabled);
 bool net_lobby_update(const char *name, uint8_t type, uint8_t max_players, bool is_private, const char *password,
                       bool free_for_all, uint8_t mission_req, uint8_t level_cap,
-                      bool enforce_stars, uint8_t star_req, bool chat_enabled);
+                      bool enforce_stars, uint8_t star_req, bool chat_enabled, bool mic_enabled);
 void net_lobby_cancel_edit(void);
 bool net_lobby_take_edit_prompt(void);
 bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_t player_tid, const char *password,
@@ -128,6 +129,10 @@ void net_lobby_mark_dm_read(uint64_t peer_uid);
 int  net_lobby_get_dm_tabs(NetDmTab *out, int cap);
 bool net_lobby_send_dm(uint64_t peer_uid, const char *text);
 int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
+
+// Push-to-talk encrypted voice (libopus + SDL3; strictly disabled in Trade lobbies and when mic_enabled is false)
+bool net_lobby_voice_allowed(void);
+void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len);
 
 // Latest status notification / ban alert (consumed/read by UI)
 const char *net_lobby_status(bool *is_error);

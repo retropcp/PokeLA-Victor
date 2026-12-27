@@ -14,6 +14,7 @@
 
 #include "imgui.h"
 #include "victor.h"
+#include "../net_voice.h"
 extern "C" const char *rt_version(void);
 #include "option_rows.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
@@ -177,10 +178,16 @@ static int kbd_cut(char *s, int max_units) {
 // The game gets no input while this is true (runtime/hle/input.c): menu or name entry up.
 extern "C" bool menu_input_captured(void) { return capturing(); }
 
+static int g_voice_capture = 0;  // 0 = none, 1 = push-to-talk key, 2 = mic on/off key
+extern "C" bool menu_ptt_capturing(void);
+extern "C" bool menu_ptt_capture_key(int scancode);
+
 bool menu_handle_event(const SDL_Event *e) {
     static bool back_down, start_down;
     if (g_open.load() && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
+    if (g_voice_capture && e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat)
+        return menu_ptt_capture_key((int)e->key.scancode);
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
     if (g_kbd.load() == 1 && e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {  // Enter confirms, Esc cancels
         if (e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) { g_kbd = 2; return true; }
@@ -197,6 +204,12 @@ bool menu_handle_event(const SDL_Event *e) {
         if (!e->key.repeat && (e->key.scancode == SDL_SCANCODE_F1 ||
                                (e->key.scancode == SDL_SCANCODE_ESCAPE && !g_open.load()))) {
             if (!typing) set_open(!g_open.load());  // (Esc with the menu open goes to ImGui below: it cancels a field)
+            return true;
+        }
+        if (!e->key.repeat && !typing && g_settings.mic_toggle_key >= 4 &&
+            (int)e->key.scancode == g_settings.mic_toggle_key) {
+            g_settings.mic_enabled = !g_settings.mic_enabled;
+            settings_save();
             return true;
         }
         if (!e->key.repeat && (e->key.scancode == SDL_SCANCODE_F11 ||
@@ -927,8 +940,57 @@ static void tab_cosmetics(void) {
     opt_end();
 }
 
+extern "C" bool menu_ptt_capturing(void) { return g_voice_capture != 0; }
+extern "C" bool menu_ptt_capture_key(int scancode) {
+    if (!g_voice_capture) return false;
+    if (scancode == SDL_SCANCODE_ESCAPE) { g_voice_capture = 0; return true; }
+    if (scancode >= 4 && scancode < 512) {
+        if (g_voice_capture == 1) g_settings.ptt_key = scancode;
+        else if (g_voice_capture == 2) g_settings.mic_toggle_key = scancode;
+        g_voice_capture = 0;
+        settings_save();
+    }
+    return true;
+}
+
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
+    opt_section("Voice Chat (Online)");
+    if (opt_toggle("Microphone", &g_settings.mic_enabled, false,
+                   "Enable your microphone for Online voice chat. Always disabled in Trade lobbies."))
+        settings_save();
+    int vmode = g_settings.mic_push_to_talk ? 1 : 0;
+    const char *vmodes[] = { "Open mic", "Push-to-talk" };
+    if (opt_choice("Voice mode", &vmode, vmodes, 2, 0,
+                   "Choose Open mic to talk normally whenever your mic is on, or Push-to-talk to transmit only while holding a key.")) {
+        g_settings.mic_push_to_talk = (vmode == 1);
+        if (!g_settings.mic_push_to_talk && g_voice_capture == 1) g_voice_capture = 0;
+        settings_save();
+    }
+    int dev_n = net_voice_device_count();
+    if (dev_n > 16) dev_n = 16;
+    const char *dev_ptrs[16];
+    for (int i = 0; i < dev_n; i++) dev_ptrs[i] = net_voice_device_name(i);
+    int dev_idx = net_voice_device_index_by_name(g_settings.mic_device);
+    if (opt_choice("Input device", &dev_idx, dev_ptrs, dev_n, 0,
+                   "Choose your microphone with the arrows. Auto uses your system default recording device.")) {
+        if (dev_idx == 0) g_settings.mic_device[0] = 0;
+        else snprintf(g_settings.mic_device, sizeof g_settings.mic_device, "%s", net_voice_device_name(dev_idx));
+        settings_save();
+    }
+    const char *tkn = (g_voice_capture == 2) ? "Press any key..." : SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
+    if (opt_action("Mic on/off key", (tkn && *tkn) ? tkn : "M",
+                   "Press this key to quickly toggle your microphone on or off. Click or press A to rebind, Esc cancels."))
+        g_voice_capture = (g_voice_capture == 2) ? 0 : 2;
+    if (g_settings.mic_push_to_talk) {
+        const char *kn = (g_voice_capture == 1) ? "Press any key..." : SDL_GetScancodeName((SDL_Scancode)g_settings.ptt_key);
+        if (opt_action("Push-to-talk key", (kn && *kn) ? kn : "V",
+                       "Hold this key in an Online lobby (when mic is enabled) to talk. Click or press A to rebind, Esc cancels."))
+            g_voice_capture = (g_voice_capture == 1) ? 0 : 1;
+    }
+    if (opt_button("Refresh microphones", "Re-scan connected recording devices."))
+        net_voice_refresh_devices();
+
     opt_section("Sound");
     float pct = roundf(g_settings.volume * 100);
     if (opt_slider("Volume", &pct, 0, 300, 10, 100, "%g%%",

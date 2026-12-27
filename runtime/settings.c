@@ -44,6 +44,10 @@ Settings g_settings = {
     .volume = 1.0f,  // (100%: audout normalizes PLA's quiet Wwise mix in float32, audio.c)
     .reverb = true,
     .movie_audio = true,
+    .mic_enabled = false,
+    .mic_push_to_talk = false,
+    .ptt_key = 25,  // SDL_SCANCODE_V
+    .mic_toggle_key = 16,  // SDL_SCANCODE_M
     .rumble = true,
     .rumble_strength = 100,
     .controller_light = true,
@@ -242,6 +246,11 @@ void settings_load(void) {
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
+        else if (!strcmp(key, "mic_enabled")) g_settings.mic_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "mic_push_to_talk")) g_settings.mic_push_to_talk = atoi(val) != 0;
+        else if (!strcmp(key, "mic_device")) snprintf(g_settings.mic_device, sizeof g_settings.mic_device, "%s", val);
+        else if (!strcmp(key, "ptt_key")) { int pk = atoi(val); if (pk >= 4 && pk < 512) g_settings.ptt_key = pk; }
+        else if (!strcmp(key, "mic_toggle_key")) { int mk = atoi(val); if (mk >= 4 && mk < 512) g_settings.mic_toggle_key = mk; }
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
         else if (!strcmp(key, "discord_presence")) g_settings.discord = atoi(val) != 0;
         else if (!strcmp(key, "fps60")) g_settings.fps60 = atoi(val) != 0;
@@ -396,6 +405,11 @@ void settings_save(void) {
     fprintf(f, "volume_v3 = 1\n");  // (100% normalized volume default is active)
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
+    fprintf(f, "mic_enabled = %d\n", g_settings.mic_enabled);
+    fprintf(f, "mic_push_to_talk = %d\n", g_settings.mic_push_to_talk);
+    fprintf(f, "mic_device = %s\n", g_settings.mic_device);
+    fprintf(f, "ptt_key = %d\n", g_settings.ptt_key);
+    fprintf(f, "mic_toggle_key = %d\n", g_settings.mic_toggle_key);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
     fprintf(f, "discord_presence = %d\n", g_settings.discord);
     fprintf(f, "fps60 = %d\n", g_settings.fps60);

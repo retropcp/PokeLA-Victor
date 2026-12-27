@@ -50,6 +50,9 @@ extern "C" {
 #include "input_bind.h"
 #include "xbox_attack_layout.h"
 #include "net_lobby.h"
+#include "net_voice.h"
+extern "C" bool menu_ptt_capture_key(int scancode);
+extern "C" bool menu_ptt_capturing(void);
 bool controls_ui_took_back(void);  // ui/controls_ui.mm: B went back a step on Configure inputs
 void input_mouse_release(SDL_Window *w);   // runtime/hle/input.c
 void ui_window_init(void);
@@ -1552,7 +1555,7 @@ static void panel(ImDrawList *dl, float x, float y, float w, float h, ImU32 fill
 enum Icon { IC_NONE, IC_PLAY, IC_FOLDER, IC_UP_ARROW, IC_DOWN_ARROW, IC_CHECK, IC_CHEV_UP, IC_CHEV_DOWN, IC_TRASH,
             IC_LAYERS, IC_SAVE, IC_RESTORE, IC_GLOBE, IC_GAMEPAD,
             IC_PLUS, IC_REFRESH, IC_FILTER, IC_USERS, IC_LOCK, IC_JOIN, IC_FLAG, IC_CHEV_LEFT, IC_CHEV_RIGHT,
-            IC_COPY, IC_BLOCK, IC_EXIT, IC_KICK, IC_SEND, IC_CROWN, IC_INFO, IC_EDIT, IC_WARN, IC_CLOSE, IC_CHAT, IC_BAN };
+            IC_COPY, IC_BLOCK, IC_EXIT, IC_KICK, IC_SEND, IC_CROWN, IC_INFO, IC_EDIT, IC_WARN, IC_CLOSE, IC_CHAT, IC_BAN, IC_MIC, IC_MIC_OFF };
 static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 col) {
     float u = size / 24, t = 2.0f * u * g_s;
     auto Q = [&](float x, float y) { return P(cx + (x - 12) * u, cy + (y - 12) * u); };
@@ -1713,6 +1716,25 @@ static void icon(ImDrawList *dl, int k, float cx, float cy, float size, ImU32 co
         dl->AddPolyline(p, 6, col, ImDrawFlags_Closed, bt);
         dl->AddLine(Q(9.0f, 9.0f), Q(15.0f, 15.0f), col, 1.6f * u * g_s);
         dl->AddLine(Q(15.0f, 9.0f), Q(9.0f, 15.0f), col, 1.6f * u * g_s);
+        break;
+    }
+    case IC_MIC: {
+        float mt = 1.8f * u * g_s;
+        dl->AddRect(Q(9.0f, 3.0f), Q(15.0f, 13.0f), col, 3.0f * u * g_s, 0, mt);
+        dl->PathArcTo(Q(12.0f, 11.5f), 5.6f * u * g_s, 0.0f, 3.14159f, 16);
+        dl->PathStroke(col, 0, mt);
+        dl->AddLine(Q(12.0f, 17.1f), Q(12.0f, 20.5f), col, mt);
+        dl->AddLine(Q(8.5f, 20.5f), Q(15.5f, 20.5f), col, mt);
+        break;
+    }
+    case IC_MIC_OFF: {
+        float mt = 1.8f * u * g_s;
+        dl->AddRect(Q(9.0f, 3.0f), Q(15.0f, 13.0f), col, 3.0f * u * g_s, 0, mt);
+        dl->PathArcTo(Q(12.0f, 11.5f), 5.6f * u * g_s, 0.0f, 3.14159f, 16);
+        dl->PathStroke(col, 0, mt);
+        dl->AddLine(Q(12.0f, 17.1f), Q(12.0f, 20.5f), col, mt);
+        dl->AddLine(Q(8.5f, 20.5f), Q(15.5f, 20.5f), col, mt);
+        dl->AddLine(Q(4.2f, 4.2f), Q(19.8f, 19.8f), col, mt);
         break;
     }
     }
@@ -2589,6 +2611,8 @@ static int g_online_filter_mission = 0;   // 0 = Any, 1..27 = <= mission (desc)
 static int g_online_filter_rank = -1;     // -1 = Any, 0..10 = <= star rank (desc)
 static char g_online_filter_level[4] = ""; // empty = Any, 1..100 = <= level cap (desc)
 static char g_online_filter_id[8] = "";
+static bool g_online_filter_chat = false;
+static bool g_online_filter_mic = false;
 static std::vector<std::string> g_online_blocked_ids;
 static std::string g_online_copied_id;
 static double g_online_copied_until = 0.0;
@@ -3510,7 +3534,15 @@ extern "C" void launcher_run(const char *root) {
         pthread_mutex_unlock(&g_lock);
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (g_tab == TAB_SETTINGS && e.type == SDL_EVENT_KEY_DOWN && menu_ptt_capturing()) {
+                if (menu_ptt_capture_key((int)e.key.scancode)) continue;
+            }
             if (g_tab == TAB_SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !ui_text_busy() &&
+                g_settings.mic_toggle_key >= 4 && (int)e.key.scancode == g_settings.mic_toggle_key) {
+                g_settings.mic_enabled = !g_settings.mic_enabled;
+                settings_save();
+            }
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {
                 // a file or folder dropped on the window: a mod on the Mods page, a save on the Saves page, the game's
                 // folder on the Play page while it isn't set up
@@ -4096,6 +4128,18 @@ extern "C" void launcher_run(const char *root) {
                     net_lobby_set_save_verifier(pkhex_verify_save_c);
                     net_lobby_init();
                 }
+                bool tx_active = false;
+                if (net_lobby_voice_allowed() && g_settings.mic_enabled) {
+                    if (!g_settings.mic_push_to_talk) {
+                        tx_active = true;
+                    } else if (!ui_text_busy()) {
+                        const bool *ks = SDL_GetKeyboardState(NULL);
+                        int psc = g_settings.ptt_key;
+                        if (ks && psc >= 4 && psc < SDL_SCANCODE_COUNT && ks[psc]) tx_active = true;
+                    }
+                }
+                net_voice_set_config(g_settings.mic_enabled, g_settings.mic_device,
+                                     tx_active, net_lobby_voice_allowed());
                 net_lobby_tick();
                 if (net_lobby_take_banned_alert()) g_show_banned_modal = true;
                 bool nerr = false;
@@ -4166,7 +4210,7 @@ extern "C" void launcher_run(const char *root) {
                 static bool open_filter = false, open_join = false, open_report = false, open_exit = false;
                 static char cr_name[16] = "", cr_pass[32] = "", cr_lvlcap[4] = "", cr_maxp_buf[4] = "4";
                 static int cr_max_players = 4, cr_type = LOBBY_CASUAL;
-                static bool cr_private = false, cr_ffa = false, cr_stars = true, cr_chat = true;
+                static bool cr_private = false, cr_ffa = false, cr_stars = true, cr_chat = true, cr_mic = false;
                 static std::string cr_err;
                 static uint64_t g_active_dm_uid = 0;
                 static NetLobbyInfo join_target;
@@ -4193,6 +4237,7 @@ extern "C" void launcher_run(const char *root) {
                     cr_ffa = src->free_for_all;
                     cr_stars = src->enforce_stars;
                     cr_chat = src->chat_enabled;
+                    cr_mic = (cr_type != LOBBY_TRADE) && src->mic_enabled;
                     cr_err.clear();
                 };
 
@@ -4269,6 +4314,12 @@ extern "C" void launcher_run(const char *root) {
                     online_checkbox("##cr_stars", star_lbl, &cr_stars, s);
                     ImGui::Dummy(ImVec2(0, 4 * s));
                     online_checkbox("##cr_chat", "Chat enabled", &cr_chat, s);
+                    if (cr_type != LOBBY_TRADE) {
+                        ImGui::Dummy(ImVec2(0, 4 * s));
+                        online_checkbox("##cr_mic", "Mic enabled", &cr_mic, s);
+                    } else {
+                        cr_mic = false;
+                    }
 
                     ImGui::Dummy(ImVec2(0, 10 * s));
                     online_field_label("Level cap (1\xE2\x80\x93" "100, optional)", s);
@@ -4319,16 +4370,17 @@ extern "C" void launcher_run(const char *root) {
                             cr_max_players = eff_max_p;
                             bool ffa = (cr_type == LOBBY_TRADE) ? true : cr_ffa;
                             uint8_t mreq = ffa ? 0 : g_online_profile.mission_num;
+                            bool eff_mic = (cr_type != LOBBY_TRADE) && cr_mic;
                             if (is_edit) {
                                 net_lobby_update(nm.c_str(), (uint8_t)cr_type, (uint8_t)cr_max_players, cr_private,
                                                  cr_private ? pw.c_str() : "", ffa, mreq, (uint8_t)parsed_cap, cr_stars,
-                                                 (uint8_t)my_rank, cr_chat);
+                                                 (uint8_t)my_rank, cr_chat, eff_mic);
                                 edit_from_promote = false;
                             } else {
                                 std::string id = online_new_lobby_id();
                                 net_lobby_create(id.c_str(), nm.c_str(), g_online_profile.name, g_online_profile.tid, (uint8_t)cr_type,
                                                  (uint8_t)cr_max_players, cr_private, cr_private ? pw.c_str() : "",
-                                                 ffa, mreq, (uint8_t)parsed_cap, cr_stars, (uint8_t)my_rank, cr_chat);
+                                                 ffa, mreq, (uint8_t)parsed_cap, cr_stars, (uint8_t)my_rank, cr_chat, eff_mic);
                             }
                             ImGui::CloseCurrentPopup();
                         }
@@ -4473,6 +4525,26 @@ extern "C" void launcher_run(const char *root) {
                     float rbx = picon_x + 24 + pc_sz.x + 14;
                     dl->AddRectFilled(P(rbx, picon_y - 11), P(rbx + rb_sz.x + 20, picon_y + 11), IM_COL32(189, 174, 255, 36), 11 * g_s);
                     text(dl, F_LABEL, 12, rbx + 10, picon_y - rb_sz.y / 2, C_LILAC, rbadge);
+                    // Voice mute/unmute toggle (only shown when lobby enables mic and is NOT a Trade lobby)
+                    if (alt != LOBBY_TRADE && al->mic_enabled) {
+                        float vrx = x + players_w - 20 - 34;
+                        float vry = body_y + 20 + ph.y / 2 - 16;
+                        bool self_spk = net_voice_self_speaking();
+                        if (button("##al_mictog", "", vrx, vry, 34, 32,
+                                   g_settings.mic_enabled ? (self_spk ? BTN_PRIMARY : BTN_SECONDARY) : BTN_DANGER, true,
+                                   g_settings.mic_enabled ? IC_MIC : IC_MIC_OFF, F_LABEL, 15)) {
+                            g_settings.mic_enabled = !g_settings.mic_enabled;
+                            settings_save();
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
+                            char mtip[64];
+                            snprintf(mtip, sizeof mtip, "%s (%s)",
+                                     g_settings.mic_enabled ? "Mute mic" : "Unmute mic",
+                                     (mkn && *mkn) ? mkn : "M");
+                            online_mini_tooltip(mtip, g_s);
+                        }
+                    }
 
                     // Smooth vertical slide animation when Host transfers (scrollable for Trade lobbies up to 100 players)
                     static std::unordered_map<uint64_t, float> s_row_y;
@@ -4528,6 +4600,12 @@ extern "C" void launcher_run(const char *root) {
                         ImU32 rbg = glow > 0 ? IM_COL32(255, 137, 111, (int)(16 + 44 * glow)) : IM_COL32(255, 255, 255, 13);
                         ImU32 rbd = glow > 0 ? IM_COL32(255, 152, 128, (int)(120 + 130 * glow)) : C_LINE;
                         panel(pdl, 0, py, row_w, prh, rbg, rbd, 10);
+                        bool pl_spk = (alt != LOBBY_TRADE && al->mic_enabled) &&
+                                      (pl.is_self ? net_voice_self_speaking() : net_voice_is_speaking(pl.uid));
+                        if (pl_spk) {
+                            ImVec2 spc = P(10, py + prh / 2);
+                            pdl->AddCircleFilled(spc, 4.0f * g_s, C_GREEN, 12);
+                        }
                         ImVec2 nsz = text(pdl, F_LABEL, 15, 18, py + (prh - text_size(F_LABEL, 15, "A").y) / 2,
                                           C_TEXT, pl.name);
                         float tag_x = 18 + nsz.x + 10;
@@ -4859,6 +4937,8 @@ extern "C" void launcher_run(const char *root) {
                         }
                         if (g_online_filter_rank >= 0 && (int)l.star_req > g_online_filter_rank) continue;
                         if (flv > 0 && (l.level_cap == 0 || (int)l.level_cap > flv)) continue;
+                        if (g_online_filter_chat && !l.chat_enabled) continue;
+                        if (g_online_filter_mic && (l.type == LOBBY_TRADE || !l.mic_enabled)) continue;
                         filtered.push_back(i);
                     }
                     if (g_online_filter_mission > 0 || g_online_filter_rank >= 0 || flv > 0) {
@@ -4893,7 +4973,8 @@ extern "C" void launcher_run(const char *root) {
                          IM_COL32(127, 230, 224, 255), cnt);
 
                     bool filter_active = g_online_filter_type >= 0 || g_online_filter_vis >= 0 || !fid_q.empty()
-                                      || g_online_filter_mission > 0 || g_online_filter_rank >= 0 || flv > 0;
+                                      || g_online_filter_mission > 0 || g_online_filter_rank >= 0 || flv > 0
+                                      || g_online_filter_chat || g_online_filter_mic;
                     auto btn_w = [&](const char *lbl, float fs, float h) {
                         float isz = fs * 1.15f, pad = h * 0.42f, gap = isz * 0.55f;
                         return text_size(F_LABEL, fs, lbl).x + 2 * pad + isz + gap + 6;
@@ -4921,6 +5002,7 @@ extern "C" void launcher_run(const char *root) {
                         cr_ffa = false;
                         cr_stars = true;
                         cr_chat = true;
+                        cr_mic = false;
                         cr_err.clear();
                         edit_from_promote = false;
                         open_create = true;
@@ -5274,7 +5356,13 @@ extern "C" void launcher_run(const char *root) {
                         if (online_input_styled("##ol_fid", g_online_filter_id, sizeof g_online_filter_id,
                                                 ImGuiInputTextFlags_CharsUppercase, "e.g. H7K2P9", "Lobby ID", cw, 40 * s, s))
                             g_online_page = 0;
-                        ImGui::Dummy(ImVec2(0, 16 * s));
+                        ImGui::Dummy(ImVec2(0, 10 * s));
+
+                        // Row 4b: Chat & Mic enabled checkboxes
+                        if (online_checkbox("##ol_fchat", "Chat enabled", &g_online_filter_chat, s)) g_online_page = 0;
+                        ImGui::SameLine(0, 18 * s);
+                        if (online_checkbox("##ol_fmic", "Mic enabled", &g_online_filter_mic, s)) g_online_page = 0;
+                        ImGui::Dummy(ImVec2(0, 14 * s));
 
                         // Row 5: Clear | Apply (coral primary with shadow)
                         if (online_modal_btn("##ol_fclear", "Clear", hw, 42 * s, false, s)) {
@@ -5284,6 +5372,8 @@ extern "C" void launcher_run(const char *root) {
                             g_online_filter_rank = -1;
                             g_online_filter_level[0] = 0;
                             g_online_filter_id[0] = 0;
+                            g_online_filter_chat = false;
+                            g_online_filter_mic = false;
                             g_online_page = 0;
                         }
                         ImGui::SameLine(0, 12 * s);

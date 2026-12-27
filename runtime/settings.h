@@ -48,6 +48,11 @@ typedef struct {
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
     bool movie_audio;
+    bool mic_enabled;        // Online voice chat microphone toggle (default: false)
+    bool mic_push_to_talk;   // true = Push-to-talk, false = Open mic (default: false)
+    char mic_device[128];    // Selected recording device name ("" = Auto / default)
+    int  ptt_key;            // SDL_Scancode for Push-to-Talk (default: SDL_SCANCODE_V = 25)
+    int  mic_toggle_key;     // SDL_Scancode for Mic on/off toggle (default: SDL_SCANCODE_M = 16)
     bool show_fps;
     bool discord;  // Discord Rich Presence: "Playing PokeLA-Victor" on the player's profile (runtime/discord_presence.c)
     bool fps60;  // Pokémon Z-A: its frame clock at 1/60 s per frame (runtime/hle/framepace.c)

@@ -38,6 +38,7 @@ typedef int net_sock_t;
 #include <string.h>
 
 #include "net_lobby.h"
+#include "net_voice.h"
 #include "../third_party/monocypher/monocypher.h"
 
 #define NET_MAGIC          0x4C564C50u /* "PLVL" LE */
@@ -81,7 +82,8 @@ enum {
     MSG_DM          = 20,
     MSG_DM_REG      = 21,
     MSG_HOST_CLAIM  = 22,
-    MSG_REJOIN      = 23
+    MSG_REJOIN      = 23,
+    MSG_VOICE       = 24
 };
 
 enum {
@@ -675,18 +677,19 @@ static void host_broadcast_beacon(void) {
     p[63] = g.active.chat_enabled ? 1 : 0;
     p[64] = g.active.report_count > 5 ? 5 : (uint8_t)g.active.report_count;
     for (int i = 0; i < 5; i++) p[65 + i] = g.active.report_reasons[i];
+    p[70] = (g.active.type != 2 && g.active.mic_enabled) ? 1 : 0;
 
     struct sockaddr_in bcast = {0};
     bcast.sin_family = AF_INET;
     bcast.sin_port = htons(NET_LOBBY_PORT);
     bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 70);
+    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 71);
 
     struct sockaddr_in mcast = {0};
     mcast.sin_family = AF_INET;
     mcast.sin_port = htons(NET_LOBBY_PORT);
     inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
-    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 70);
+    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 71);
 }
 
 static void write_lobby_meta(uint8_t out[12]) {
@@ -701,6 +704,7 @@ static void write_lobby_meta(uint8_t out[12]) {
     out[7] = g.active.locked_for_edit ? 1 : 0;
     out[8] = g.active.chat_enabled ? 1 : 0;
     put_u16(out + 9, g.active.report_count);
+    out[11] = (g.active.type != 2 && g.active.mic_enabled) ? 1 : 0;
 }
 
 static void read_lobby_meta(const uint8_t in[12]) {
@@ -713,6 +717,7 @@ static void read_lobby_meta(const uint8_t in[12]) {
     g.active.star_req = in[6] <= 10 ? in[6] : 0;
     g.active.locked_for_edit = in[7] != 0;
     g.active.chat_enabled = in[8] != 0;
+    g.active.mic_enabled = (g.active.type != 2) && (in[11] != 0);
 }
 
 static void host_send_state(bool rotate_key) {
@@ -957,6 +962,7 @@ static void handle_beacon(const struct sockaddr_in *from, const uint8_t *p, uint
         info.locked_for_edit = p[62] != 0;
     }
     info.chat_enabled = (len >= 64) ? (p[63] != 0) : true;
+    info.mic_enabled = (info.type != 2 && len >= 71) ? (p[70] != 0) : false;
     apply_reports_to_lobby(&info);
     if (len >= 70) {
         uint16_t b_cnt = p[64] > 5 ? 5 : p[64];
@@ -1723,6 +1729,27 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             return;
         }
+        if (type == MSG_VOICE && len > 48 && len <= 48 + NET_VOICE_MAX_PKT) {
+            if (!net_lobby_voice_allowed()) return;
+            uint64_t src_uid = get_u64(p);
+            if (src_uid != hp->uid) return;
+            // Relay encrypted voice packet to all other peers
+            for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
+                if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
+                send_pkt(g.direct_sock, &g.peers[i].addr, MSG_VOICE, p, len);
+            }
+            if (!net_lobby_is_blocked(src_uid)) {
+                uint8_t ad[15];
+                memcpy(ad, g.active.id, 6);
+                ad[6] = MSG_VOICE;
+                put_u64(ad + 7, src_uid);
+                uint8_t plain[NET_VOICE_MAX_PKT];
+                size_t ct_len = len - 48;
+                if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0)
+                    net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
+            }
+            return;
+        }
         return;
     }
 
@@ -2029,6 +2056,20 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             return;
         }
+        if (type == MSG_VOICE && len > 48 && len <= 48 + NET_VOICE_MAX_PKT) {
+            if (!net_lobby_voice_allowed()) return;
+            uint64_t src_uid = get_u64(p);
+            if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid)) return;
+            uint8_t ad[15];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_VOICE;
+            put_u64(ad + 7, src_uid);
+            uint8_t plain[NET_VOICE_MAX_PKT];
+            size_t ct_len = len - 48;
+            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0)
+                net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
+            return;
+        }
         if (type == MSG_CHAT && len > 40 + 20) {
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
@@ -2215,6 +2256,7 @@ bool net_lobby_init(void) {
 
     g.inited = (g.direct_sock != NET_INVALID_SOCK);
     if (g.inited) {
+        net_voice_set_send_fn(net_lobby_send_voice);
         static bool s_atexit_set = false;
         if (!s_atexit_set) { atexit(net_lobby_shutdown); s_atexit_set = true; }
     }
@@ -2227,6 +2269,7 @@ void net_lobby_tick(void) {
     if (!g.inited) return;
     recv_loop(g.bcast_sock, true);
     recv_loop(g.direct_sock, false);
+    net_voice_tick();
 
     uint64_t t = now_ms();
     // Expire stale discovered lobbies
@@ -2343,7 +2386,7 @@ bool net_lobby_is_refreshing(void) {
 bool net_lobby_create(const char *lobby_id, const char *name, const char *host_name, uint32_t host_tid,
                       uint8_t type, uint8_t max_players, bool is_private, const char *password,
                       bool free_for_all, uint8_t mission_req, uint8_t level_cap,
-                      bool enforce_stars, uint8_t star_req, bool chat_enabled) {
+                      bool enforce_stars, uint8_t star_req, bool chat_enabled, bool mic_enabled) {
     if (!g.inited && !net_lobby_init()) return false;
     uint64_t t = now_ms();
     if (g.last_create_ms > 0 && t - g.last_create_ms < 5000) {
@@ -2374,6 +2417,7 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
     g.active.enforce_stars = enforce_stars;
     g.active.star_req = star_req <= 10 ? star_req : 0;
     g.active.chat_enabled = chat_enabled;
+    g.active.mic_enabled = (g.active.type != 2) && mic_enabled;
     g.active.locked_for_edit = false;
     g.edit_prompt = false;
     g.active.instance_id = g.instance_id;
@@ -2398,7 +2442,7 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
 
 bool net_lobby_update(const char *name, uint8_t type, uint8_t max_players, bool is_private, const char *password,
                       bool free_for_all, uint8_t mission_req, uint8_t level_cap,
-                      bool enforce_stars, uint8_t star_req, bool chat_enabled) {
+                      bool enforce_stars, uint8_t star_req, bool chat_enabled, bool mic_enabled) {
     if (!net_lobby_is_host()) return false;
     if (name && *name) sanitize_text(name, g.active.name, sizeof g.active.name);
     g.active.type = type <= 2 ? type : 0;
@@ -2418,6 +2462,7 @@ bool net_lobby_update(const char *name, uint8_t type, uint8_t max_players, bool 
     g.active.enforce_stars = enforce_stars;
     g.active.star_req = star_req <= 10 ? star_req : 0;
     g.active.chat_enabled = chat_enabled;
+    g.active.mic_enabled = (g.active.type != 2) && mic_enabled;
     g.active.locked_for_edit = false;
     g.edit_prompt = false;
     host_send_state(false);
@@ -2637,6 +2682,7 @@ void net_lobby_leave(void) {
     memset(g.self_dm_pk, 0, sizeof g.self_dm_pk);
     memset(g.dms, 0, sizeof g.dms);
     g.blocked_count = 0;
+    net_voice_stop();
     if (g.reverify_state == 1) g.reverify_state = -1;
     g.state = NET_STATE_IDLE;
     g.is_host = false;
@@ -2869,6 +2915,32 @@ int net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap) {
     int n = d->msg_count < cap ? d->msg_count : cap;
     for (int i = 0; i < n; i++) out[i] = d->msgs[i];
     return n;
+}
+
+bool net_lobby_voice_allowed(void) {
+    return (g.state == NET_STATE_HOSTING || g.state == NET_STATE_JOINED) &&
+           g.active.type != 2 && g.active.mic_enabled;
+}
+
+void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {
+    if (!net_lobby_voice_allowed() || !opus_data || len == 0 || len > NET_VOICE_MAX_PKT) return;
+    uint8_t ad[15];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_VOICE;
+    put_u64(ad + 7, g.instance_id);
+    uint8_t pkt[8 + 24 + 16 + NET_VOICE_MAX_PKT];
+    put_u64(pkt, g.instance_id);
+    random_bytes(pkt + 8, 24);
+    crypto_aead_lock(pkt + 48, pkt + 32, g.room_key, pkt + 8, ad, sizeof ad, opus_data, len);
+    uint16_t plen = (uint16_t)(48 + len);
+    if (g.state == NET_STATE_HOSTING) {
+        for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
+            if (!g.peers[i].active || !g.peers[i].authed) continue;
+            send_pkt(g.direct_sock, &g.peers[i].addr, MSG_VOICE, pkt, plen);
+        }
+    } else {
+        send_pkt(g.direct_sock, &g.host_addr, MSG_VOICE, pkt, plen);
+    }
 }
 
 const char *net_lobby_status(bool *is_error) {
