@@ -46,6 +46,7 @@ typedef struct {
     uint32_t tid;         // 6-digit in-game Trainer ID
     bool is_host;
     bool is_self;
+    bool mic_muted;       // force-muted (mic-banned) by host until unmuted
 } NetLobbyPlayer;
 
 typedef struct {
@@ -110,6 +111,9 @@ const NetLobbyInfo *net_lobby_active_info(void);   // NULL unless HOSTING or JOI
 bool net_lobby_is_host(void);
 int  net_lobby_get_players(NetLobbyPlayer *out, int cap);
 bool net_lobby_make_host(int player_idx);
+bool net_lobby_toggle_mic_mute(int player_idx);
+bool net_lobby_is_mic_muted(uint64_t uid);
+bool net_lobby_self_mic_muted(void);
 bool net_lobby_kick(int player_idx);
 bool net_lobby_ban(int player_idx);
 

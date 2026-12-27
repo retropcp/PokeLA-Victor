@@ -105,6 +105,7 @@ typedef struct {
     bool authed;
     bool auth_pending;
     bool save_verified;
+    bool mic_muted;
     uint64_t uid;
     uint32_t tid;
     char name[16];
@@ -629,6 +630,7 @@ static void host_rebuild_players(void) {
     snprintf(g.players[g.player_count].name, 16, "%s", g.self_name);
     g.players[g.player_count].is_host = true;
     g.players[g.player_count].is_self = true;
+    g.players[g.player_count].mic_muted = false;
     g.player_count++;
     for (int i = 0; i < NET_LOBBY_MAX_PLAYERS && g.player_count < g.active.max_players; i++) {
         if (!g.peers[i].active || !g.peers[i].authed) continue;
@@ -637,6 +639,7 @@ static void host_rebuild_players(void) {
         snprintf(g.players[g.player_count].name, 16, "%s", g.peers[i].name);
         g.players[g.player_count].is_host = false;
         g.players[g.player_count].is_self = false;
+        g.players[g.player_count].mic_muted = g.peers[i].mic_muted;
         g.player_count++;
     }
     g.active.current = (uint8_t)g.player_count;
@@ -739,7 +742,7 @@ static void host_send_state(bool rotate_key) {
         put_u32(plain + off, g.players[i].tid); off += 4;
         memset(plain + off, 0, 17);
         memcpy(plain + off, g.players[i].name, 15);
-        plain[off + 16] = g.players[i].is_host ? 1 : 0;
+        plain[off + 16] = (uint8_t)((g.players[i].is_host ? 1 : 0) | (g.players[i].mic_muted ? 2 : 0));
         off += 17;
     }
 
@@ -1292,7 +1295,7 @@ static void host_complete_join(int slot) {
         put_u32(plain + off, g.players[i].tid); off += 4;
         memset(plain + off, 0, 17);
         memcpy(plain + off, g.players[i].name, 15);
-        plain[off + 16] = g.players[i].is_host ? 1 : 0;
+        plain[off + 16] = (uint8_t)((g.players[i].is_host ? 1 : 0) | (g.players[i].mic_muted ? 2 : 0));
         off += 17;
     }
     uint8_t ad[7];
@@ -1730,10 +1733,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             return;
         }
         if (type == MSG_VOICE && len > 48 && len <= 48 + NET_VOICE_MAX_PKT) {
-            if (!net_lobby_voice_allowed()) return;
+            if (g.active.type == 2 || !g.active.mic_enabled) return;
             uint64_t src_uid = get_u64(p);
-            if (src_uid != hp->uid) return;
-            // Relay encrypted voice packet to all other peers
+            if (src_uid != hp->uid || hp->mic_muted) return;
+            // Relay encrypted voice packet to all other peers (host drop above enforces force-mute for everyone)
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
                 if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
                 send_pkt(g.direct_sock, &g.peers[i].addr, MSG_VOICE, p, len);
@@ -1835,7 +1838,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 raw_pn[15] = 0;
                 sanitize_text(raw_pn, g.players[i].name, sizeof g.players[i].name);
                 if (!g.players[i].name[0]) snprintf(g.players[i].name, sizeof g.players[i].name, "Trainer");
-                g.players[i].is_host = plain[off + 16] != 0;
+                g.players[i].is_host = (plain[off + 16] & 1) != 0;
+                g.players[i].mic_muted = (plain[off + 16] & 2) != 0;
                 g.players[i].is_self = (g.players[i].uid == g.instance_id);
                 g.player_count++;
                 off += 17;
@@ -1993,7 +1997,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 raw_pn[15] = 0;
                 sanitize_text(raw_pn, g.players[i].name, sizeof g.players[i].name);
                 if (!g.players[i].name[0]) snprintf(g.players[i].name, sizeof g.players[i].name, "Trainer");
-                g.players[i].is_host = plain[off + 16] != 0;
+                g.players[i].is_host = (plain[off + 16] & 1) != 0;
+                g.players[i].mic_muted = (plain[off + 16] & 2) != 0;
                 g.players[i].is_self = (g.players[i].uid == g.instance_id);
                 g.player_count++;
                 off += 17;
@@ -2057,9 +2062,9 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             return;
         }
         if (type == MSG_VOICE && len > 48 && len <= 48 + NET_VOICE_MAX_PKT) {
-            if (!net_lobby_voice_allowed()) return;
+            if (g.active.type == 2 || !g.active.mic_enabled) return;
             uint64_t src_uid = get_u64(p);
-            if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid)) return;
+            if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid) || net_lobby_is_mic_muted(src_uid)) return;
             uint8_t ad[15];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_VOICE;
@@ -2734,6 +2739,40 @@ bool net_lobby_kick(int player_idx) {
     return true;
 }
 
+bool net_lobby_toggle_mic_mute(int player_idx) {
+    if (!net_lobby_is_host() || player_idx <= 0) return false;
+    int slot = peer_slot_for_player_idx(player_idx);
+    if (slot < 0) return false;
+    g.peers[slot].mic_muted = !g.peers[slot].mic_muted;
+    char msg[80];
+    snprintf(msg, sizeof msg, "%s was %s by the host.",
+             g.peers[slot].name, g.peers[slot].mic_muted ? "muted" : "unmuted");
+    push_chat("", 0, msg, false, true);
+    host_relay_chat("", 0, msg, -1);
+    host_send_state(false);
+    set_status(msg, false);
+    return true;
+}
+
+bool net_lobby_is_mic_muted(uint64_t uid) {
+    if (g.state == NET_STATE_HOSTING) {
+        for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
+            if (g.peers[i].active && g.peers[i].authed && g.peers[i].uid == uid)
+                return g.peers[i].mic_muted;
+        return false;
+    }
+    for (int i = 0; i < g.player_count; i++)
+        if (g.players[i].uid == uid) return g.players[i].mic_muted;
+    return false;
+}
+
+bool net_lobby_self_mic_muted(void) {
+    if (g.state != NET_STATE_JOINED) return false;
+    for (int i = 0; i < g.player_count; i++)
+        if (g.players[i].is_self) return g.players[i].mic_muted;
+    return false;
+}
+
 bool net_lobby_ban(int player_idx) {
     if (!net_lobby_is_host() || player_idx <= 0) return false;
     int slot = peer_slot_for_player_idx(player_idx);
@@ -2919,7 +2958,7 @@ int net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap) {
 
 bool net_lobby_voice_allowed(void) {
     return (g.state == NET_STATE_HOSTING || g.state == NET_STATE_JOINED) &&
-           g.active.type != 2 && g.active.mic_enabled;
+           g.active.type != 2 && g.active.mic_enabled && !net_lobby_self_mic_muted();
 }
 
 void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {

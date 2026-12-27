@@ -4535,20 +4535,26 @@ extern "C" void launcher_run(const char *root) {
                     if (alt != LOBBY_TRADE && al->mic_enabled) {
                         float vrx = x + players_w - 20 - 34;
                         float vry = body_y + 20 + ph.y / 2 - 16;
-                        bool self_spk = net_voice_self_speaking();
+                        bool force_muted = net_lobby_self_mic_muted();
+                        bool self_spk = !force_muted && net_voice_self_speaking();
+                        bool mic_on_ui = g_settings.mic_enabled && !force_muted;
                         if (button("##al_mictog", "", vrx, vry, 34, 32,
-                                   g_settings.mic_enabled ? (self_spk ? BTN_PRIMARY : BTN_SECONDARY) : BTN_DANGER, true,
-                                   g_settings.mic_enabled ? IC_MIC : IC_MIC_OFF, F_LABEL, 15)) {
+                                   mic_on_ui ? (self_spk ? BTN_PRIMARY : BTN_SECONDARY) : BTN_DANGER, !force_muted,
+                                   mic_on_ui ? IC_MIC : IC_MIC_OFF, F_LABEL, 15)) {
                             g_settings.mic_enabled = !g_settings.mic_enabled;
                             settings_save();
                         }
                         if (ImGui::IsItemHovered()) {
-                            const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
-                            char mtip[64];
-                            snprintf(mtip, sizeof mtip, "%s (%s)",
-                                     g_settings.mic_enabled ? "Mute mic" : "Unmute mic",
-                                     (mkn && *mkn) ? mkn : "M");
-                            online_mini_tooltip(mtip, g_s);
+                            if (force_muted) {
+                                online_mini_tooltip("Muted by host", g_s);
+                            } else {
+                                const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
+                                char mtip[64];
+                                snprintf(mtip, sizeof mtip, "%s (%s)",
+                                         g_settings.mic_enabled ? "Mute mic" : "Unmute mic",
+                                         (mkn && *mkn) ? mkn : "M");
+                                online_mini_tooltip(mtip, g_s);
+                            }
                         }
                     }
 
@@ -4572,7 +4578,7 @@ extern "C" void launcher_run(const char *root) {
                         for (int i = host_pos; i < pcount - 1; i++) order[i] = order[i + 1];
                         order[pcount - 1] = host_pos;
                     }
-                    int kick_idx = -1, ban_idx = -1, host_idx = -1;
+                    int kick_idx = -1, ban_idx = -1, host_idx = -1, mute_idx = -1;
                     uint64_t dm_open_uid = 0, block_uid = 0;
                     char dm_open_name[16] = "", block_name[16] = "";
                     const char *icon_tip = NULL;
@@ -4606,7 +4612,8 @@ extern "C" void launcher_run(const char *root) {
                         ImU32 rbg = glow > 0 ? IM_COL32(255, 137, 111, (int)(16 + 44 * glow)) : IM_COL32(255, 255, 255, 13);
                         ImU32 rbd = glow > 0 ? IM_COL32(255, 152, 128, (int)(120 + 130 * glow)) : C_LINE;
                         panel(pdl, 0, py, row_w, prh, rbg, rbd, 10);
-                        bool pl_spk = (alt != LOBBY_TRADE && al->mic_enabled) &&
+                        bool is_blk = net_lobby_is_blocked(pl.uid);
+                        bool pl_spk = (alt != LOBBY_TRADE && al->mic_enabled) && !pl.mic_muted && (pl.is_self || !is_blk) &&
                                       (pl.is_self ? net_voice_self_speaking() : net_voice_is_speaking(pl.uid));
                         if (pl_spk) {
                             ImVec2 spc = P(10, py + prh / 2);
@@ -4631,7 +4638,14 @@ extern "C" void launcher_run(const char *root) {
                                  IM_COL32(127, 230, 224, 255), "You");
                             tag_x += ybw + 6;
                         }
-                        bool is_blk = net_lobby_is_blocked(pl.uid);
+                        if (pl.mic_muted) {
+                            float mbw = text_size(F_LABEL, 11, "Muted").x + 16;
+                            pdl->AddRectFilled(P(tag_x, py + (prh - 20) / 2), P(tag_x + mbw, py + (prh + 20) / 2),
+                                               IM_COL32(255, 137, 111, 38), 10 * g_s);
+                            text(pdl, F_LABEL, 11, tag_x + 8, py + (prh - text_size(F_LABEL, 11, "Muted").y) / 2,
+                                 C_CORAL_HI, "Muted");
+                            tag_x += mbw + 6;
+                        }
                         if (!pl.is_self && is_blk) {
                             float bbw = text_size(F_LABEL, 11, "Blocked").x + 16;
                             pdl->AddRectFilled(P(tag_x, py + (prh - 20) / 2), P(tag_x + bbw, py + (prh + 20) / 2),
@@ -4645,7 +4659,7 @@ extern "C" void launcher_run(const char *root) {
                             float bx = row_w - 12 - bw_i;
                             float by = py + (prh - bh_i) / 2;
                             if (am_host && !pl.is_host) {
-                                // Host order: [Chat] [Make Host] [Block] [Kick] [Ban]
+                                // Host order: [Chat] [Make Host] [Force Mute*] [Block] [Kick] [Ban]
                                 if (button("##ban", "", bx, by, bw_i, bh_i, BTN_DANGER, true, IC_BAN, F_LABEL, 16)) ban_idx = pi;
                                 if (ImGui::IsItemHovered()) icon_tip = "Ban";
                                 bx -= bw_i + bgap;
@@ -4655,8 +4669,14 @@ extern "C" void launcher_run(const char *root) {
                                 if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 16)) {
                                     block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
                                 }
-                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
+                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block chat & mic";
                                 bx -= bw_i + bgap;
+                                if (alt != LOBBY_TRADE && al->mic_enabled) {
+                                    if (button("##fmute", "", bx, by, bw_i, bh_i, pl.mic_muted ? BTN_DANGER : BTN_SECONDARY, true,
+                                               pl.mic_muted ? IC_MIC_OFF : IC_MIC, F_LABEL, 15)) mute_idx = pi;
+                                    if (ImGui::IsItemHovered()) icon_tip = pl.mic_muted ? "Unmute mic" : "Force mute mic";
+                                    bx -= bw_i + bgap;
+                                }
                                 if (button("##mkhost", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CROWN, F_LABEL, 16)) host_idx = pi;
                                 if (ImGui::IsItemHovered()) icon_tip = "Make Host";
                                 bx -= bw_i + bgap;
@@ -4669,7 +4689,7 @@ extern "C" void launcher_run(const char *root) {
                                 if (button("##blk", "", bx, by, bw_i, bh_i, is_blk ? BTN_DANGER : BTN_SECONDARY, true, IC_BLOCK, F_LABEL, 16)) {
                                     block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
                                 }
-                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block";
+                                if (ImGui::IsItemHovered()) icon_tip = is_blk ? "Unblock" : "Block chat & mic";
                                 bx -= bw_i + bgap;
                                 if (button("##dm", "", bx, by, bw_i, bh_i, BTN_SECONDARY, true, IC_CHAT, F_LABEL, 16)) {
                                     dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
@@ -4691,6 +4711,7 @@ extern "C" void launcher_run(const char *root) {
                         net_lobby_toggle_block(block_uid, block_name);
                         if (g_active_dm_uid == block_uid) g_active_dm_uid = 0;
                     }
+                    else if (mute_idx >= 0) net_lobby_toggle_mic_mute(mute_idx);
                     else if (host_idx >= 0) net_lobby_make_host(host_idx);
                     else if (kick_idx >= 0) net_lobby_kick(kick_idx);
                     else if (ban_idx >= 0) net_lobby_ban(ban_idx);
