@@ -128,6 +128,7 @@ typedef struct {
     uint32_t total;
     uint32_t got;
     uint8_t *buf;
+    uint32_t peer_ip;
     uint64_t start_ms;
 } PendingSaveRx;
 
@@ -215,6 +216,9 @@ static struct {
     // P2P deduplicated reports (lobby_id, reporter_uid) -> reason (capped at 5 per lobby)
     struct { char id[7]; uint64_t uid; uint8_t reason; } reports[256];
     int report_entry_count;
+    // Per-instance record of lobbies we already reported (enforced even after lobby hits 5+ reports)
+    char self_reported[64][7];
+    int self_reported_count;
 
     // Snapshot of players (both host & guest)
     NetLobbyPlayer players[NET_LOBBY_MAX_PLAYERS];
@@ -1338,6 +1342,7 @@ static void tick_save_tcp(void) {
         memset(rx, 0, sizeof *rx);
         rx->sock = cs;
         rx->active = true;
+        rx->peer_ip = ca.sin_addr.s_addr;
         rx->start_ms = t;
     }
     // Drain active TCP uploads
@@ -1370,10 +1375,11 @@ static void tick_save_tcp(void) {
             }
         }
         if (!rx->active || !rx->buf || rx->got < rx->total) continue;
-        // Match upload to exact peer by auth_nonce (either initial JOIN or Play-button re-verify)
+        // Match upload to exact peer by BOTH source IP and auth_nonce (initial JOIN or Play-button re-verify)
         int match = -1;
         for (int p = 0; p < NET_LOBBY_MAX_PLAYERS; p++) {
             if (g.peers[p].active &&
+                g.peers[p].addr.sin_addr.s_addr == rx->peer_ip &&
                 crypto_verify32(g.peers[p].auth_nonce, rx->hdr + 8) == 0) {
                 match = p; break;
             }
@@ -1533,6 +1539,12 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 return;
             }
             int slot = find_peer_by_addr(from);
+            if (slot >= 0 && g.peers[slot].authed) {
+                // Never allow an unauthenticated JOIN_REQ to wipe/hijack a live peer session
+                uint8_t e = ERR_FULL;
+                send_pkt(g.direct_sock, from, MSG_JOIN_ERR, &e, 1);
+                return;
+            }
             if (slot < 0) {
                 for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
                     if (!g.peers[i].active) { slot = i; break; }
@@ -1582,7 +1594,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             hp->authed = false;
             hp->addr = *from;
             hp->last_seen_ms = t;
-            sanitize_text((const char *)(p + 7), hp->name, sizeof hp->name);
+            char raw_jn[16];
+            memcpy(raw_jn, p + 7, 15);
+            raw_jn[15] = 0;
+            sanitize_text(raw_jn, hp->name, sizeof hp->name);
             if (!hp->name[0]) snprintf(hp->name, sizeof hp->name, "Trainer");
             memcpy(hp->client_pk, p + 23, 32);
             hp->uid = get_u64(p + 55);
@@ -1613,7 +1628,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
         HostPeer *hp = &g.peers[slot];
         hp->last_seen_ms = t;
 
-        if (type == MSG_JOIN_AUTH && !hp->authed && len >= 39) {
+        if (type == MSG_JOIN_AUTH && !hp->authed && !hp->auth_pending && len >= 39) {
             if (strncmp((const char *)p, g.active.id, 6) != 0) return;
             if (g.active.is_private) {
                 uint8_t expected[32];
@@ -1960,6 +1975,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             g.state = NET_STATE_HOSTING;
             g.is_host = true;
+            random_bytes(g.host_report_secret, sizeof g.host_report_secret);
+            g.host_joined_count = 0;
+            for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
+                if (g.peers[i].active && g.peers[i].authed) host_add_joined_uid(g.peers[i].uid);
             g.active.locked_for_edit = true;
             g.edit_prompt = true;
             g.active.host_tid = g.self_tid;
@@ -2171,9 +2190,9 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
                     record_report(rid, ruid, rsn);
                     apply_reports_to_lobby(&g.active);
                     host_broadcast_beacon();
-                } else {
-                    record_report(rid, ruid, rsn);
                 }
+                // Non-host clients intentionally ignore unauthenticated broadcast MSG_REPORT packets:
+                // authoritative report counts arrive via the host's verified MSG_BEACON.
             }
         } else {
             handle_direct_pkt(&from, type, buf + 8, plen);
@@ -2499,6 +2518,10 @@ bool net_lobby_has_joined(const char *lobby_id) {
 
 bool net_lobby_has_reported(const char *lobby_id) {
     if (!lobby_id || !lobby_id[0]) return false;
+    for (int i = 0; i < g.self_reported_count; i++) {
+        if (!strcmp(g.self_reported[i], lobby_id))
+            return true;
+    }
     for (int i = 0; i < g.report_entry_count; i++) {
         if (!strcmp(g.reports[i].id, lobby_id) && g.reports[i].uid == g.instance_id)
             return true;
@@ -2508,6 +2531,10 @@ bool net_lobby_has_reported(const char *lobby_id) {
 
 bool net_lobby_report(const char *lobby_id, uint8_t reason_idx) {
     if (!lobby_id || !lobby_id[0] || reason_idx >= 5) return false;
+    if (g.state == NET_STATE_HOSTING && !strcmp(g.active.id, lobby_id)) {
+        set_status("You cannot report your own lobby.", true);
+        return false;
+    }
     uint8_t rcpt[32];
     if (!get_join_receipt(lobby_id, rcpt)) {
         set_status("You can only report a lobby you have joined.", true);
@@ -2523,6 +2550,10 @@ bool net_lobby_report(const char *lobby_id, uint8_t reason_idx) {
         return false;
     }
     g.last_report_ms = t;
+    if (g.self_reported_count < 64) {
+        snprintf(g.self_reported[g.self_reported_count], 7, "%.6s", lobby_id);
+        g.self_reported_count++;
+    }
     record_report(lobby_id, g.instance_id, reason_idx);
     uint8_t rp[48];
     memset(rp, 0, sizeof rp);

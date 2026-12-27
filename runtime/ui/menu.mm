@@ -6,13 +6,19 @@
 #import <Metal/Metal.h>
 #endif
 #include <SDL3/SDL.h>
+#include <ctype.h>
 #include <math.h>
 #include <pthread.h>
 #include <atomic>
+#include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "imgui.h"
+#ifdef IMGUI_ENABLE_FREETYPE
+#include "misc/freetype/imgui_freetype.h"
+#endif
 #include "victor.h"
 #include "../net_lobby.h"
 #include "../net_voice.h"
@@ -183,6 +189,10 @@ static int g_voice_capture = 0;  // 0 = none, 1 = push-to-talk key, 2 = mic on/o
 extern "C" bool menu_ptt_capturing(void);
 extern "C" bool menu_ptt_capture_key(int scancode);
 extern "C" const char *launcher_pla_mission_title(int m);
+// The launcher's online backend setup (save verifier + save path + profile scan); the in-game Online tab calls these
+// since it has no launcher loop (runtime/ui/launcher.mm).
+extern "C" void launcher_online_prepare(void);
+extern "C" void launcher_online_rescan_profile(void);
 extern "C" void launcher_get_online_profile(
     bool *has_save, bool *eligible, bool *save_valid,
     char name_out[16], uint32_t *tid, uint8_t *mission_num,
@@ -334,6 +344,9 @@ static bool g_inited;
 static ImGuiContext *g_ctx;  // ours: the start screen (back to it after a reboot) has its own context
 static ImFont *g_font, *g_font_big;
 static ImFont *g_menu_font, *g_menu_font_big;  // the menu window (Baloo 2); everything else keeps g_font
+// The Online tab's launcher-parity fonts (baked at 2.25x the launcher's nominal 720p sizes, like launcher.mm's F_*):
+// with the menu's io.FontGlobalScale = H/1080 they land on the launcher's pixels at 16:9 (see ol_font_scale).
+static ImFont *LO_F_SMALL, *LO_F_BODY, *LO_F_LABEL, *LO_F_H2, *LO_F_H1, *LO_F_BTN;
 static int g_tab, g_tab_request = -2;  // (-2: no request; -1 is the Prelaunch tab)
 static int g_focus_tab = -99;  // put the nav cursor on this tab next frame (-100: the selected one; -99: none)
 static int g_focus_frames;
@@ -422,14 +435,60 @@ static void init(void) {
     // the menu window itself: Baloo 2 SemiBold, as on the start screen (shipped, OFL), at its Settings window's sizes; the
     // FPS counter, overlays and on-screen keyboard keep the fonts above
     char baloo[1024];
+    bool has_baloo = false;
     if (const char *f = getenv("LARECOMP_MENU_FONT")) strlcpy(baloo, f, sizeof baloo);  // (test) another weight / face
     if (getenv("LARECOMP_MENU_FONT") || rt_resource("Baloo2-SemiBold.ttf", "third_party/fonts/Baloo2/Baloo2-SemiBold.ttf", baloo, sizeof baloo)) {
         g_menu_font = io.Fonts->AddFontFromFileTTF(baloo, 39, &cfg);
         g_menu_font_big = io.Fonts->AddFontFromFileTTF(baloo, 72, &cfg);
+        has_baloo = g_menu_font && g_menu_font_big;
+    }
+    // Online tab: the launcher's own Baloo sizes (F_SMALL..F_H1) with its glyph ranges, so its list, active-lobby view
+    // and modals are 1:1 with the start screen. Baked at units*1.5*1.5 = 2.25x like launcher.mm's F_* (Baloo 2 runs
+    // small: its nominal size needs a 1.5x pixel factor); drawn text uses AddText at units*1.5*ol_u, widgets go through
+    // io.FontGlobalScale = H/1080 = (H/720)/1.5 at 16:9 (equal to the launcher's 2.25u * g_s*0.5 * 4/3 = 1.5u*g_s).
+    static const ImWchar ol_ranges[] = {0x20, 0xFF, 0x2013, 0x2014, 0x2022, 0x2022, 0x2026, 0x2026, 0x2039, 0x203A,
+                                        0x2192, 0x2192, 0x2264, 0x2264, 0x25B8, 0x25B8, 0x2713, 0x2713, 0};
+    static const ImWchar ol_sym_ranges[] = {0x2013, 0x2014, 0x2022, 0x2022, 0x2264, 0x2264, 0x25B8, 0x25B8,
+                                            0x2605, 0x2605, 0x2713, 0x2713, 0};
+    const char *ol_sym = bundled;
+    if (!ol_sym) {
+        if (FILE *sf = fopen("C:/Windows/Fonts/seguisym.ttf", "rb")) { fclose(sf); ol_sym = "C:/Windows/Fonts/seguisym.ttf"; }
+        else if (FILE *sf2 = fopen("C:/Windows/Fonts/segoeui.ttf", "rb")) { fclose(sf2); ol_sym = "C:/Windows/Fonts/segoeui.ttf"; }
+    }
+    auto ol_merge_syms = [&](float units) {
+        if (!ol_sym) return;
+        ImFontConfig scfg;
+        scfg.MergeMode = true;
+        scfg.PixelSnapH = true;
+        io.Fonts->AddFontFromFileTTF(ol_sym, units * 1.5f * 1.45f, &scfg, ol_sym_ranges);
+    };
+    if (has_baloo) {
+        auto ol_add = [&](float units) { return io.Fonts->AddFontFromFileTTF(baloo, units * 1.5f * 1.5f, &cfg, ol_ranges); };
+        LO_F_SMALL = ol_add(13); ol_merge_syms(13);
+        LO_F_BODY = ol_add(15); ol_merge_syms(15);
+        // Windows color emoji (seguiemj.ttf) into F_BODY, as on the start screen (WCHAR32 + FreeType LoadColor)
+        static const ImWchar ol_emoji_ranges[] = {0x2600, 0x27BF, 0x2B00, 0x2BFF, 0x1F000, 0x1FAFF, 0};
+        const char *emoji_font = "C:/Windows/Fonts/seguiemj.ttf";
+        if (FILE *ef = fopen(emoji_font, "rb")) {
+            fclose(ef);
+            ImFontConfig ecfg;
+            ecfg.MergeMode = true;
+            ecfg.PixelSnapH = true;
+#ifdef IMGUI_ENABLE_FREETYPE
+            ecfg.FontBuilderFlags |= ImGuiFreeTypeBuilderFlags_LoadColor;
+#endif
+            ecfg.GlyphOffset = ImVec2(0.0f, 2.0f);
+            io.Fonts->AddFontFromFileTTF(emoji_font, 15 * 1.5f * 1.5f * 0.60f, &ecfg, ol_emoji_ranges);
+        }
+        LO_F_LABEL = ol_add(17); ol_merge_syms(17);
+        LO_F_H2 = ol_add(26);
+        LO_F_BTN = ol_add(28);
+        LO_F_H1 = ol_add(56);
     }
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
+    if (!has_baloo) LO_F_SMALL = LO_F_BODY = LO_F_LABEL = LO_F_H2 = LO_F_BTN = LO_F_H1 = g_menu_font;
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -968,6 +1027,7 @@ extern "C" void menu_online_tick(void) {
     if (!in_online_tab && net_lobby_state() == NET_STATE_IDLE) return;
     bool typing = g_kbd.load() == 1 || (g_open.load() && g_text_busy.load());
     pthread_mutex_lock(&g_online_lock);
+    launcher_online_prepare();
     if (!net_lobby_ready()) net_lobby_init();
     bool allowed = net_lobby_voice_allowed();
     bool tx_active = false;
@@ -985,14 +1045,17 @@ extern "C" void menu_online_tick(void) {
     pthread_mutex_unlock(&g_online_lock);
 }
 
-enum OlIcon { OL_MIC, OL_MIC_OFF, OL_CHAT, OL_CROWN, OL_BLOCK, OL_KICK, OL_BAN,
+enum OlIcon { OL_NONE, OL_MIC, OL_MIC_OFF, OL_CHAT, OL_CHAT_OFF, OL_CROWN, OL_BLOCK, OL_KICK, OL_BAN,
              OL_COPY, OL_CHECK, OL_LOCK, OL_EDIT, OL_FLAG, OL_EXIT, OL_SEND, OL_USERS,
-             OL_STAR, OL_PLUS, OL_REFRESH, OL_FILTER, OL_JOIN, OL_INFO, OL_WARN, OL_CHEV_L, OL_CHEV_R };
+             OL_STAR, OL_PLUS, OL_REFRESH, OL_FILTER, OL_JOIN, OL_INFO, OL_WARN, OL_CHEV_L, OL_CHEV_R,
+             OL_CHEV_D, OL_CLOSE };
 
 static void ol_icon(ImDrawList *dl, OlIcon k, ImVec2 c, float sz, ImU32 col) {
     float u = sz / 24.0f, t = fmaxf(1.4f, 1.9f * u);
     auto Q = [&](float x, float y) { return ImVec2(c.x + (x - 12.0f) * u, c.y + (y - 12.0f) * u); };
     switch (k) {
+    case OL_NONE:
+        break;
     case OL_MIC:
         dl->AddRect(Q(9, 3), Q(15, 13), col, 3.0f * u, 0, t);
         dl->PathArcTo(Q(12, 11.5f), 5.6f * u, 0.0f, 3.14159f, 14);
@@ -1013,6 +1076,14 @@ static void ol_icon(ImDrawList *dl, OlIcon k, ImVec2 c, float sz, ImU32 col) {
         dl->AddPolyline(pts, 7, col, ImDrawFlags_Closed, t);
         dl->AddLine(Q(8, 9), Q(16, 9), col, t * 0.8f);
         dl->AddLine(Q(8, 12.2f), Q(13.5f, 12.2f), col, t * 0.8f);
+        break;
+    }
+    case OL_CHAT_OFF: {
+        ImVec2 pts[] = { Q(4, 5), Q(20, 5), Q(20, 15.5f), Q(10.5f, 15.5f), Q(6, 19.5f), Q(6.6f, 15.5f), Q(4, 15.5f) };
+        dl->AddPolyline(pts, 7, col, ImDrawFlags_Closed, t);
+        dl->AddLine(Q(8, 9), Q(16, 9), col, t * 0.8f);
+        dl->AddLine(Q(8, 12.2f), Q(13.5f, 12.2f), col, t * 0.8f);
+        dl->AddLine(Q(3.5f, 3.5f), Q(20.5f, 20.5f), col, t);
         break;
     }
     case OL_CROWN: {
@@ -1143,6 +1214,14 @@ static void ol_icon(ImDrawList *dl, OlIcon k, ImVec2 c, float sz, ImU32 col) {
         dl->AddLine(Q(9, 6), Q(15, 12), col, t);
         dl->AddLine(Q(15, 12), Q(9, 18), col, t);
         break;
+    case OL_CHEV_D:
+        dl->AddLine(Q(6, 9), Q(12, 15), col, t);
+        dl->AddLine(Q(12, 15), Q(18, 9), col, t);
+        break;
+    case OL_CLOSE:
+        dl->AddLine(Q(6, 6), Q(18, 18), col, t);
+        dl->AddLine(Q(18, 6), Q(6, 18), col, t);
+        break;
     }
 }
 
@@ -1197,28 +1276,582 @@ static void ol_tip(const char *txt, float s) {
     ImGui::PopStyleVar(2);
 }
 
+// ---- Online modal kit: 1:1 with launcher.mm (design units, Baloo 2 sizes, colors). The menu's fonts are baked at
+// 2.25 * units and io.FontGlobalScale = H/1080, so widget text is scaled by g_ol_wfs to land on 1.5 * units * ol_u;
+// drawn text uses AddText at ol_fpx() pixels, independent of FontGlobalScale.
+static const ImU32 OLC_TEXT = IM_COL32(255, 248, 241, 255), OLC_SOFT = IM_COL32(224, 215, 232, 255),
+                   OLC_MUTED = IM_COL32(185, 174, 204, 255), OLC_CORAL = IM_COL32(255, 137, 111, 255),
+                   OLC_CORAL_HI = IM_COL32(255, 198, 143, 255), OLC_LILAC = IM_COL32(189, 174, 255, 255),
+                   OLC_GREEN = IM_COL32(74, 208, 138, 255), OLC_RED = IM_COL32(255, 138, 112, 255),
+                   OLC_INK = IM_COL32(39, 20, 36, 255), OLC_PANEL = IM_COL32(37, 32, 57, 218),
+                   OLC_LINE = IM_COL32(255, 255, 255, 28), OLC_GLASS = IM_COL32(255, 255, 255, 16);
+static float g_ol_u = 1.0f;    // layout pixels per design unit = min(H/720, W/1024) (launcher g_s)
+static float g_ol_wfs = 1.0f;  // widget WindowFontScale (see above)
+static float g_ol_modal_u = 1.0f, g_ol_modal_wfs = 1.0f;  // page scale around modals (which use the display's)
+static void ol_set_scale(float u) {
+    g_ol_u = u;
+    g_ol_wfs = u / fmaxf(1.5f * ImGui::GetIO().FontGlobalScale, 0.0001f);
+}
+static float ol_px(float units) { return units * g_ol_u; }
+static float ol_fpx(float units) { return units * 1.5f * g_ol_u; }
+static ImVec2 ol_calc(ImFont *f, float units, const char *t) {
+    return f->CalcTextSizeA(ol_fpx(units), FLT_MAX, 0, t);
+}
+static void ol_draw(ImDrawList *dl, ImFont *f, float units, float x, float y, ImU32 col, const char *t) {
+    dl->AddText(f, ol_fpx(units), ImVec2(x, y), col, t);
+}
+static void ol_draw_wrap(ImDrawList *dl, ImFont *f, float units, float x, float y, ImU32 col, const char *t, float wrap_px) {
+    dl->AddText(f, ol_fpx(units), ImVec2(x, y), col, t, NULL, wrap_px);
+}
+static void ol_font_scale_widgets(void) { ImGui::SetWindowFontScale(g_ol_wfs); }
+
+static bool ol_begin_modal(const char *id, float width_units = 468.0f) {
+    g_ol_modal_u = g_ol_u; g_ol_modal_wfs = g_ol_wfs;
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ol_set_scale(fminf(ds.y / 720.0f, ds.x / 1024.0f));
+    float s = g_ol_u;
+    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.90f, width_units * s), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 22 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.3f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14 * s, 9 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12 * s, 6 * s));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.039f, 0.031f, 0.086f, 0.61f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.090f, 0.078f, 0.157f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.145f, 0.125f, 0.227f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.176f, 0.153f, 0.275f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.145f, 0.125f, 0.227f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.973f, 0.945f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.157f, 0.137f, 0.243f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.220f, 0.196f, 0.322f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.250f, 0.220f, 0.360f, 1.0f));
+    bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
+    if (open) ol_font_scale_widgets();
+    else {
+        ImGui::PopStyleColor(10);
+        ImGui::PopStyleVar(8);
+        g_ol_u = g_ol_modal_u;
+        g_ol_wfs = g_ol_modal_wfs;
+    }
+    return open;
+}
+static void ol_end_modal(void) {
+    ImGui::EndPopup();
+    ImGui::PopStyleColor(10);
+    ImGui::PopStyleVar(8);
+    g_ol_u = g_ol_modal_u;
+    g_ol_wfs = g_ol_modal_wfs;
+}
+static bool ol_modal_header(const char *title, ImU32 title_col, const char *subtitle, float title_px = 24.0f) {
+    float s = g_ol_u;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    ImVec2 xb_pos(p0.x + avail_w - 22 * s, p0.y - 4 * s);
+    ImGui::SetCursorScreenPos(xb_pos);
+    bool closed = ImGui::InvisibleButton("##modal_close_x", ImVec2(28 * s, 28 * s));
+    bool xhot = ImGui::IsItemHovered();
+    if (xhot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (xhot) dl->AddRectFilled(xb_pos, ImVec2(xb_pos.x + 28 * s, xb_pos.y + 28 * s), IM_COL32(255, 255, 255, 22), 7 * s);
+    ol_icon(dl, OL_CLOSE, ImVec2(xb_pos.x + 14 * s, xb_pos.y + 14 * s), 13 * s,
+            xhot ? OLC_TEXT : OLC_MUTED);
+    ImGui::SetCursorScreenPos(p0);
+    dl->AddText(LO_F_H2, title_px * 1.5f * s, p0, title_col, title);
+    float y_next = p0.y + (title_px + 6) * s;
+    if (subtitle && *subtitle) {
+        dl->AddText(LO_F_SMALL, 13.0f * 1.5f * s, ImVec2(p0.x, y_next), OLC_MUTED, subtitle);
+        y_next += 24 * s;
+    } else {
+        y_next += 8 * s;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, y_next));
+    return closed;
+}
+static void ol_field_label(const char *lbl, float px = 14.0f) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddText(LO_F_LABEL, px * 1.5f * s, p0, OLC_SOFT, lbl);
+    ImGui::Dummy(ImVec2(0, (px + 4) * s));
+}
+static bool ol_modal_btn(const char *id, const char *label, float w, float h, bool primary) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImVec2 sz(w, h);
+    bool pressed = ImGui::InvisibleButton(id, sz);
+    bool hot = ImGui::IsItemHovered();
+    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float rad = 9.0f * s;
+    ImVec2 p1(p0.x + w, p0.y + h);
+    if (primary) {
+        dl->AddRectFilled(ImVec2(p0.x, p0.y + 3 * s), ImVec2(p1.x, p1.y + 3 * s), IM_COL32(142, 55, 67, 255), rad);
+        dl->AddRectFilled(p0, p1, hot ? OLC_CORAL_HI : OLC_CORAL, rad);
+    } else {
+        dl->AddRectFilled(p0, p1, hot ? IM_COL32(56, 50, 82, 255) : IM_COL32(40, 35, 62, 255), rad);
+        dl->AddRect(p0, p1, IM_COL32(78, 70, 108, 255), rad, 0, 1.2f * s);
+    }
+    float fpx = 15.0f * 1.5f * s;
+    ImVec2 ts = LO_F_LABEL->CalcTextSizeA(fpx, FLT_MAX, 0, label);
+    dl->AddText(LO_F_LABEL, fpx, ImVec2(p0.x + (w - ts.x) * 0.5f, p0.y + (h - ts.y) * 0.5f),
+                primary ? OLC_INK : OLC_TEXT, label);
+    return pressed;
+}
+static bool ol_input_styled(const char *id, char *buf, size_t sz, ImGuiInputTextFlags flags, const char *hint,
+                            const char *title, float w, float h) {
+    float s = g_ol_u;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float prev_fws = ImGui::GetCurrentWindow()->FontWindowScale;
+    ol_font_scale_widgets();
+    ImGui::PushFont(LO_F_BODY);
+    float pad_y = fmaxf(3.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14 * s, pad_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::SetNextItemWidth(w);
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+    bool changed = ui_input_text(id, buf, sz, flags, hint, title);
+    bool active = ImGui::IsItemActive();
+    bool hovered = ImGui::IsItemHovered();
+    ImVec2 bg_p0 = ImGui::GetItemRectMin();
+    ImVec2 bg_p1 = ImGui::GetItemRectMax();
+    dl->ChannelsSetCurrent(0);
+    dl->AddRectFilled(bg_p0, bg_p1, (hovered && !active) ? IM_COL32(45, 39, 70, 255) : IM_COL32(37, 32, 58, 255), 9 * s);
+    dl->AddRect(bg_p0, bg_p1, active ? OLC_CORAL : hovered ? IM_COL32(78, 70, 108, 255) : IM_COL32(70, 62, 102, 255),
+                9 * s, 0, (active ? 1.6f : 1.2f) * s);
+    dl->ChannelsMerge();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    ImGui::PopFont();
+    ImGui::SetWindowFontScale(prev_fws);
+    return changed;
+}
+static bool ol_stepper_editable(const char *id, int *val, char *buf, size_t buf_sz, int min_v, int max_v, float w, float h) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + w, p0.y + h);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    bool changed = false;
+    float bw = 30 * s;
+    ImGui::PushID(id);
+    dl->AddRectFilled(p0, p1, IM_COL32(37, 32, 58, 255), 9 * s);
+    dl->AddRect(p0, p1, IM_COL32(70, 62, 102, 255), 9 * s, 0, 1.2f * s);
+    ImGui::SetCursorScreenPos(p0);
+    bool dec_en = *val > min_v;
+    bool dec = ImGui::InvisibleButton("##dec", ImVec2(bw, h)) && dec_en;
+    if (dec_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p0.x + 2 * s, p0.y + 2 * s), ImVec2(p0.x + bw, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    dl->AddLine(ImVec2(p0.x + bw * 0.5f - 4.5f * s, p0.y + h * 0.5f),
+                ImVec2(p0.x + bw * 0.5f + 4.5f * s, p0.y + h * 0.5f),
+                dec_en ? OLC_TEXT : IM_COL32(130, 120, 152, 255), 1.8f * s);
+    if (dec) { (*val)--; snprintf(buf, buf_sz, "%d", *val); changed = true; }
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - bw, p0.y));
+    bool inc_en = *val < max_v;
+    bool inc = ImGui::InvisibleButton("##inc", ImVec2(bw, h)) && inc_en;
+    if (inc_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p1.x - bw, p0.y + 2 * s), ImVec2(p1.x - 2 * s, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    ol_icon(dl, OL_PLUS, ImVec2(p1.x - bw * 0.5f, p0.y + h * 0.5f), 12 * s,
+            inc_en ? OLC_TEXT : IM_COL32(130, 120, 152, 255));
+    if (inc) { (*val)++; snprintf(buf, buf_sz, "%d", *val); changed = true; }
+    float prev_fws = ImGui::GetCurrentWindow()->FontWindowScale;
+    ol_font_scale_widgets();
+    ImGui::PushFont(LO_F_LABEL);
+    float inner_w = w - bw * 2;
+    const char *disp = buf[0] ? buf : "2";
+    ImVec2 dsz = ImGui::CalcTextSize(disp);
+    float pad_x = fmaxf(2.0f * s, (inner_w - dsz.x) * 0.5f);
+    float pad_y = fmaxf(3.0f * s, (h - ImGui::GetFontSize()) * 0.5f);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + bw, p0.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pad_x, pad_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::SetNextItemWidth(inner_w);
+    if (ui_input_text("##num", buf, buf_sz, ImGuiInputTextFlags_CharsDecimal, "2", "Max players")) {
+        int parsed = atoi(buf);
+        if (parsed >= min_v && parsed <= max_v) *val = parsed;
+        changed = true;
+    }
+    if (ImGui::IsItemDeactivated()) {
+        int parsed = atoi(buf);
+        if (parsed < min_v) parsed = min_v;
+        if (parsed > max_v) parsed = max_v;
+        *val = parsed;
+        snprintf(buf, buf_sz, "%d", *val);
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    ImGui::PopFont();
+    ImGui::SetWindowFontScale(prev_fws);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+    ImGui::Dummy(ImVec2(w, 0));
+    ImGui::PopID();
+    return changed;
+}
+static bool ol_checkbox(const char *id, const char *label, bool *val, bool disabled = false) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    float box = 20 * s;
+    ImVec2 ts = ol_calc(LO_F_BODY, 14, label);
+    float total_w = box + 10 * s + ts.x;
+    bool pressed = ImGui::InvisibleButton(id, ImVec2(total_w, fmaxf(box, ts.y) + 4 * s));
+    bool hot = !disabled && ImGui::IsItemHovered();
+    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (disabled) pressed = false;
+    else if (pressed) *val = !*val;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float by = p0.y + (fmaxf(box, ts.y) + 4 * s - box) * 0.5f;
+    ImVec2 b0(p0.x, by), b1(p0.x + box, by + box);
+    if (*val) {
+        ImU32 fill = disabled ? IM_COL32(115, 86, 86, 130) : (hot ? OLC_CORAL_HI : OLC_CORAL);
+        ImU32 chk = disabled ? IM_COL32(220, 200, 200, 150) : OLC_INK;
+        dl->AddRectFilled(b0, b1, fill, 6 * s);
+        ol_icon(dl, OL_CHECK, ImVec2(b0.x + box * 0.5f, b0.y + box * 0.5f), 14 * s, chk);
+    } else {
+        ImU32 fill = disabled ? IM_COL32(30, 26, 46, 170) : (hot ? IM_COL32(45, 39, 70, 255) : IM_COL32(37, 32, 58, 255));
+        ImU32 bd = disabled ? IM_COL32(58, 52, 82, 140) : (hot ? IM_COL32(120, 108, 158, 255) : IM_COL32(78, 70, 108, 255));
+        dl->AddRectFilled(b0, b1, fill, 6 * s);
+        dl->AddRect(b0, b1, bd, 6 * s, 0, 1.3f * s);
+    }
+    dl->AddText(LO_F_BODY, ol_fpx(14), ImVec2(p0.x + box + 10 * s, p0.y + (fmaxf(box, ts.y) + 4 * s - ts.y) * 0.5f),
+                disabled ? IM_COL32(130, 120, 152, 165) : OLC_SOFT, label);
+    return pressed;
+}
+static bool ol_radio_row(const char *id, const char *label, bool selected, float w, float h) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + w, p0.y + h);
+    bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h));
+    bool hot = ImGui::IsItemHovered();
+    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImU32 bg = selected ? IM_COL32(255, 137, 111, 38) : hot ? IM_COL32(58, 50, 88, 180) : IM_COL32(37, 32, 58, 220);
+    ImU32 bd = selected ? IM_COL32(255, 137, 111, 210) : hot ? IM_COL32(105, 95, 145, 255) : IM_COL32(70, 62, 102, 200);
+    dl->AddRectFilled(p0, p1, bg, 8 * s);
+    dl->AddRect(p0, p1, bd, 8 * s, 0, 1.2f * s);
+    ImVec2 rc(p0.x + 17 * s, p0.y + h * 0.5f);
+    if (selected) {
+        dl->AddCircle(rc, 7.0f * s, OLC_CORAL, 20, 1.6f * s);
+        dl->AddCircleFilled(rc, 3.8f * s, OLC_CORAL, 16);
+    } else {
+        dl->AddCircle(rc, 7.0f * s, IM_COL32(130, 120, 152, 255), 20, 1.4f * s);
+    }
+    ImVec2 ts = ol_calc(LO_F_BODY, 14, label);
+    dl->AddText(LO_F_BODY, ol_fpx(14), ImVec2(p0.x + 32 * s, p0.y + (h - ts.y) * 0.5f),
+                selected ? OLC_CORAL_HI : hot ? OLC_TEXT : OLC_SOFT, label);
+    return pressed;
+}
+static bool ol_dropdown(const char *id, const char *const *items, int count, int *sel, float w, float h) {
+    float s = g_ol_u;
+    bool changed = false;
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + w, p0.y + h);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    char pop_id[64];
+    snprintf(pop_id, sizeof pop_id, "%s_pop", id);
+    ImGui::PushID(id);
+    bool is_open = ImGui::IsPopupOpen(pop_id);
+    if (ImGui::InvisibleButton("##ddbtn", ImVec2(w, h))) ImGui::OpenPopup(pop_id);
+    bool hot = ImGui::IsItemHovered();
+    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    dl->AddRectFilled(p0, p1, (hot && !is_open) ? IM_COL32(45, 39, 70, 255) : IM_COL32(37, 32, 58, 255), 9 * s);
+    dl->AddRect(p0, p1, is_open ? OLC_CORAL : hot ? IM_COL32(78, 70, 108, 255) : IM_COL32(70, 62, 102, 255),
+                9 * s, 0, (is_open ? 1.6f : 1.2f) * s);
+    const char *cur = (*sel >= 0 && *sel < count) ? items[*sel] : "";
+    dl->PushClipRect(ImVec2(p0.x + 12 * s, p0.y), ImVec2(p1.x - 32 * s, p1.y), true);
+    ImVec2 ts = ol_calc(LO_F_BODY, 14.5f, cur);
+    dl->AddText(LO_F_BODY, ol_fpx(14.5f), ImVec2(p0.x + 14 * s, p0.y + (h - ts.y) * 0.5f), OLC_TEXT, cur);
+    dl->PopClipRect();
+    ol_icon(dl, OL_CHEV_D, ImVec2(p1.x - 18 * s, p0.y + h * 0.5f), 14 * s, is_open ? OLC_CORAL_HI : OLC_MUTED);
+    ImGui::SetNextWindowPos(ImVec2(p0.x, p1.y + 4 * s));
+    float max_h = fminf((float)count, 7.0f) * 34 * s + 12 * s;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, max_h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6 * s, 6 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.3f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 5 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3 * s);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.122f, 0.106f, 0.196f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(1.0f, 0.537f, 0.435f, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.537f, 0.435f, 0.85f));
+    if (ImGui::BeginPopup(pop_id)) {
+        ImDrawList *pdl = ImGui::GetWindowDrawList();
+        float iw = ImGui::GetContentRegionAvail().x;
+        for (int i = 0; i < count; i++) {
+            ImVec2 rp0 = ImGui::GetCursorScreenPos(), rp1(rp0.x + iw, rp0.y + 32 * s);
+            ImGui::PushID(i);
+            bool clicked = ImGui::InvisibleButton("##opt", ImVec2(iw, 32 * s));
+            bool rhot = ImGui::IsItemHovered();
+            ImGui::PopID();
+            bool rsel = (*sel == i);
+            if (rhot) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); pdl->AddRectFilled(rp0, rp1, IM_COL32(58, 50, 88, 255), 7 * s); }
+            else if (rsel) pdl->AddRectFilled(rp0, rp1, IM_COL32(255, 137, 111, 42), 7 * s);
+            if (rsel) pdl->AddCircleFilled(ImVec2(rp0.x + 12 * s, rp0.y + 16 * s), 3.0f * s, OLC_CORAL, 12);
+            pdl->PushClipRect(ImVec2(rp0.x + (rsel ? 22 : 12) * s, rp0.y), ImVec2(rp1.x - 6 * s, rp1.y), true);
+            ImVec2 ots = ol_calc(LO_F_BODY, 14, items[i]);
+            pdl->AddText(LO_F_BODY, ol_fpx(14), ImVec2(rp0.x + (rsel ? 24 : 12) * s, rp0.y + (32 * s - ots.y) * 0.5f),
+                         rsel ? OLC_CORAL_HI : rhot ? OLC_TEXT : OLC_SOFT, items[i]);
+            pdl->PopClipRect();
+            if (clicked) { *sel = i; changed = true; ImGui::CloseCurrentPopup(); }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar(5);
+    ImGui::PopID();
+    return changed;
+}
+static void ol_mini_tooltip(const char *label, const ImVec2 *anc_min = NULL, const ImVec2 *anc_max = NULL) {
+    float s = g_ol_u;
+    ImVec2 rmin = anc_min ? *anc_min : ImGui::GetItemRectMin();
+    ImVec2 rmax = anc_max ? *anc_max : ImGui::GetItemRectMax();
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    float gap = 8.0f * s;
+    float tw = LO_F_SMALL ? (ol_calc(LO_F_SMALL, 13.0f, label).x + 18.0f * s) : 80.0f * s;
+    float tx = (rmin.x + rmax.x) * 0.5f;
+    if (tx - tw * 0.5f < 8.0f) tx = 8.0f + tw * 0.5f;
+    if (tx + tw * 0.5f > ds.x - 8.0f) tx = ds.x - 8.0f - tw * 0.5f;
+    bool below = (rmax.y + gap + 30.0f * s <= ds.y);
+    ImGui::SetNextWindowPos(ImVec2(tx, below ? (rmax.y + gap) : (rmin.y - gap)), ImGuiCond_Always,
+                            ImVec2(0.5f, below ? 0.0f : 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.094f, 0.078f, 0.157f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.55f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 7 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9 * s, 4 * s));
+    ImGui::BeginTooltip();
+    ol_font_scale_widgets();
+    ImGui::PushFont(LO_F_SMALL);
+    ImGui::TextColored(ImVec4(1.0f, 0.776f, 0.561f, 1.0f), "%s", label);
+    ImGui::PopFont();
+    ImGui::EndTooltip();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
+static bool ol_stepper(const char *id, int *val, int min_v, int max_v, float w, float h) {
+    float s = g_ol_u;
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + w, p0.y + h);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    bool changed = false;
+    float bw = 34 * s;
+    ImGui::PushID(id);
+    dl->AddRectFilled(p0, p1, IM_COL32(37, 32, 58, 255), 9 * s);
+    dl->AddRect(p0, p1, IM_COL32(70, 62, 102, 255), 9 * s, 0, 1.2f * s);
+    ImGui::SetCursorScreenPos(p0);
+    bool dec_en = *val > min_v;
+    bool dec = ImGui::InvisibleButton("##dec", ImVec2(bw, h)) && dec_en;
+    if (dec_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p0.x + 2 * s, p0.y + 2 * s), ImVec2(p0.x + bw, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    dl->AddLine(ImVec2(p0.x + bw * 0.5f - 5 * s, p0.y + h * 0.5f), ImVec2(p0.x + bw * 0.5f + 5 * s, p0.y + h * 0.5f),
+                dec_en ? OLC_TEXT : IM_COL32(130, 120, 152, 255), 1.8f * s);
+    if (dec) { (*val)--; changed = true; }
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - bw, p0.y));
+    bool inc_en = *val < max_v;
+    bool inc = ImGui::InvisibleButton("##inc", ImVec2(bw, h)) && inc_en;
+    if (inc_en && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRectFilled(ImVec2(p1.x - bw, p0.y + 2 * s), ImVec2(p1.x - 2 * s, p1.y - 2 * s), IM_COL32(255, 255, 255, 18), 7 * s);
+    }
+    dl->AddLine(ImVec2(p1.x - bw * 0.5f - 5 * s, p0.y + h * 0.5f), ImVec2(p1.x - bw * 0.5f + 5 * s, p0.y + h * 0.5f),
+                inc_en ? OLC_TEXT : IM_COL32(130, 120, 152, 255), 1.8f * s);
+    dl->AddLine(ImVec2(p1.x - bw * 0.5f, p0.y + h * 0.5f - 5 * s), ImVec2(p1.x - bw * 0.5f, p0.y + h * 0.5f + 5 * s),
+                inc_en ? OLC_TEXT : IM_COL32(130, 120, 152, 255), 1.8f * s);
+    if (inc) { (*val)++; changed = true; }
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", *val);
+    ImVec2 tsz = ol_calc(LO_F_LABEL, 15, buf);
+    dl->AddText(LO_F_LABEL, ol_fpx(15), ImVec2(p0.x + (w - tsz.x) * 0.5f, p0.y + (h - tsz.y) * 0.5f), OLC_TEXT, buf);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+    ImGui::Dummy(ImVec2(w, 0));
+    ImGui::PopID();
+    return changed;
+}
+
+// ---- Page layout helpers (design units, origin at the Online page's top-left, launcher geometry)
+static ImVec2 g_ol_o;
+static ImVec2 ol_P(float x, float y) { return ImVec2(g_ol_o.x + x * g_ol_u, g_ol_o.y + y * g_ol_u); }
+static ImVec2 ol_S(float w, float h) { return ImVec2(w * g_ol_u, h * g_ol_u); }
+static ImVec2 ol_tsz(ImFont *f, float units, const char *t, float wrap = 0) {
+    if (!f) f = LO_F_BODY;
+    ImVec2 v = f->CalcTextSizeA(ol_fpx(units), FLT_MAX, wrap * g_ol_u, t);
+    return ImVec2(v.x / g_ol_u, v.y / g_ol_u);
+}
+static ImVec2 ol_text(ImDrawList *dl, ImFont *f, float units, float x, float y, ImU32 col, const char *t, float wrap = 0) {
+    if (!f) f = LO_F_BODY;
+    dl->AddText(f, ol_fpx(units), ol_P(x, y), col, t, NULL, wrap * g_ol_u);
+    return ol_tsz(f, units, t, wrap);
+}
+static void ol_panel_u(ImDrawList *dl, float x, float y, float w, float h, ImU32 fill = OLC_PANEL,
+                       ImU32 border = OLC_LINE, float r = 9) {
+    dl->AddRectFilled(ol_P(x, y), ol_P(x + w, y + h), fill, r * g_ol_u);
+    if (border) dl->AddRect(ol_P(x, y), ol_P(x + w, y + h), border, r * g_ol_u, 0, 1.2f * g_ol_u);
+}
+static void ol_icon_u(ImDrawList *dl, OlIcon k, float cx, float cy, float size, ImU32 col) {
+    ol_icon(dl, k, ol_P(cx, cy), size * g_ol_u, col);
+}
+static bool ol_item_hot(void) { return ImGui::IsItemHovered() || (ImGui::IsItemFocused() && GImGui->NavCursorVisible); }
+enum { OLB_PRIMARY, OLB_SECONDARY, OLB_GHOST, OLB_DANGER };
+static bool ol_button_u(const char *id, const char *label, float x, float y, float w, float h, int kind, bool enabled = true,
+                        OlIcon ic = OL_NONE, ImFont *f = NULL, float fs = 15, bool default_focus = false) {
+    if (!f) f = LO_F_LABEL;
+    float isz = fs * 1.15f, pad = h * 0.42f;
+    float tw = (label && *label) ? ol_tsz(f, fs, label).x : 0;
+    float gap = (ic != OL_NONE && label && *label) ? isz * 0.55f : 0;
+    if (w <= 0) w = tw + 2 * pad + (ic != OL_NONE ? isz + gap : 0);
+    ImGui::SetCursorScreenPos(ol_P(x, y));
+    ImGui::BeginDisabled(!enabled);
+    bool pressed = ui_invisible_button(id, ol_S(w, h), ImGuiButtonFlags_EnableNav);
+    if (default_focus) ImGui::SetItemDefaultFocus();
+    bool hot = enabled && ol_item_hot();
+    ImGui::EndDisabled();
+    if (hot && ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float r = fminf(9, h * 0.2f);
+    ImU32 fg = OLC_TEXT;
+    if (!enabled && kind == OLB_GHOST) {
+        fg = IM_COL32(185, 174, 204, 70);
+    } else if (!enabled) {
+        dl->AddRectFilled(ol_P(x, y), ol_P(x + w, y + h), IM_COL32(255, 255, 255, 14), r * g_ol_u);
+        dl->AddRect(ol_P(x, y), ol_P(x + w, y + h), IM_COL32(255, 255, 255, 30), r * g_ol_u, 0, 1.2f * g_ol_u);
+        fg = OLC_MUTED;
+    } else if (kind == OLB_PRIMARY) {
+        dl->AddRectFilled(ol_P(x, y + 3), ol_P(x + w, y + h + 3), IM_COL32(142, 55, 67, 255), r * g_ol_u);
+        dl->AddRectFilled(ol_P(x, y), ol_P(x + w, y + h), hot ? OLC_CORAL_HI : OLC_CORAL, r * g_ol_u);
+        fg = OLC_INK;
+    } else if (kind == OLB_SECONDARY || kind == OLB_DANGER) {
+        dl->AddRectFilled(ol_P(x, y), ol_P(x + w, y + h), hot ? IM_COL32(255, 255, 255, 34) : OLC_GLASS, r * g_ol_u);
+        dl->AddRect(ol_P(x, y), ol_P(x + w, y + h),
+                    kind == OLB_DANGER ? IM_COL32(255, 138, 112, hot ? 200 : 120)
+                                       : IM_COL32(255, 255, 255, hot ? 90 : 42), r * g_ol_u, 0, 1.2f * g_ol_u);
+        if (kind == OLB_DANGER) fg = OLC_RED;
+    } else {
+        if (hot) dl->AddRectFilled(ol_P(x, y), ol_P(x + w, y + h), IM_COL32(255, 255, 255, 22), r * g_ol_u);
+        fg = hot ? OLC_TEXT : OLC_SOFT;
+    }
+    float cx = x + (w - tw - (ic != OL_NONE ? isz + gap : 0)) / 2;
+    float th = (label && *label) ? ol_tsz(f, fs, label).y : 0;
+    ImU32 ic_col = (ic == OL_CHECK && enabled && kind != OLB_PRIMARY) ? OLC_GREEN : fg;
+    if (ic != OL_NONE) { ol_icon_u(dl, ic, cx + isz / 2, y + h / 2, isz, ic_col); cx += isz + gap; }
+    if (label && *label) ol_text(dl, f, fs, cx, y + (h - th) / 2, fg, label);
+    return pressed;
+}
+static void ol_tooltip(const char *title, const char *sub1, const char *sub2, const char *sub3 = NULL,
+                       const ImVec2 *anc_min = NULL, const ImVec2 *anc_max = NULL) {
+    float s = g_ol_u;
+    ImVec2 rmin = anc_min ? *anc_min : ImGui::GetIO().MousePos;
+    ImVec2 rmax = anc_max ? *anc_max : ImGui::GetIO().MousePos;
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    float gap = 10.0f * s;
+    float est_w = 240.0f * s;
+    if (LO_F_LABEL && title) est_w = fmaxf(est_w, ol_calc(LO_F_LABEL, 15.0f, title).x + 36.0f * s);
+    if (LO_F_SMALL && sub1) est_w = fmaxf(est_w, ol_calc(LO_F_SMALL, 13.0f, sub1).x + 36.0f * s);
+    float tx = (rmin.x + rmax.x) * 0.5f;
+    if (tx - est_w * 0.5f < 8.0f) tx = 8.0f + est_w * 0.5f;
+    if (tx + est_w * 0.5f > ds.x - 8.0f) tx = ds.x - 8.0f - est_w * 0.5f;
+    bool below = (rmax.y + gap + 88.0f * s <= ds.y);
+    ImGui::SetNextWindowPos(ImVec2(tx, below ? (rmax.y + gap) : (rmin.y - gap)), ImGuiCond_Always,
+                            ImVec2(0.5f, below ? 0.0f : 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.094f, 0.078f, 0.157f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.537f, 0.435f, 0.60f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.3f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16 * s, 10 * s));
+    ImGui::BeginTooltip();
+    ol_font_scale_widgets();
+    ImGui::PushFont(LO_F_LABEL);
+    ImGui::TextColored(ImVec4(1.0f, 0.776f, 0.561f, 1.0f), "%s", title);
+    ImGui::PopFont();
+    ImGui::PushFont(LO_F_SMALL);
+    if (sub1 && *sub1) ImGui::TextColored(ImVec4(0.878f, 0.843f, 0.910f, 1.0f), "%s", sub1);
+    if (sub2 && *sub2) ImGui::TextColored(ImVec4(0.741f, 0.682f, 1.0f, 1.0f), "%s", sub2);
+    if (sub3 && *sub3) ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "%s", sub3);
+    ImGui::PopFont();
+    ImGui::EndTooltip();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+}
+
+static std::string ol_trim(const char *raw) {
+    if (!raw) return "";
+    std::string r = raw;
+    while (!r.empty() && isspace((unsigned char)r.front())) r.erase(r.begin());
+    while (!r.empty() && isspace((unsigned char)r.back())) r.pop_back();
+    return r;
+}
+
 static void tab_online(float scale) {
-    float s = scale;
+    (void)scale;
     static const char *const k_rep_reasons[5] = {
         "Inappropriate lobby name", "Inappropriate host name",
         "Spam or fake lobby", "Harassment or toxic behavior", "Cheating or exploiting"
     };
-    static double s_copied_until = 0.0;
-    static uint64_t s_active_dm_uid = 0;
-    static uint64_t s_last_tab_uid = 0;
+    static const char *const k_type_items[3] = { "Casual", "PvP", "Trade" };
+    static const char *const k_vis_items[2] = { "Public", "Private" };
+    static int s_page = 0;
+    static int s_ftype = -1, s_fvis = -1, s_fmission = 0, s_frank = -1;
+    static char s_flvl[4] = "", s_fid[8] = "";
+    static bool s_fchat = false, s_fmic = false;
+    static std::vector<std::string> s_blocked_ids;
+    static std::string s_list_copied_id, s_active_copied_id;
+    static double s_list_copied_until = 0.0, s_active_copied_until = 0.0;
+    static uint64_t s_active_dm_uid = 0, s_last_dm_tab = 0;
     static uint32_t s_last_pub_seq = 0;
-    static bool s_pub_unread = false;
-    static bool s_dm_init = false;
+    static bool s_pub_unread = false, s_dm_init = false;
     static char s_chat_in[NET_LOBBY_CHAT_LEN + 1] = "";
-    static bool s_open_edit = false, s_open_report = false, s_open_leave = false;
+    static int s_last_chat_cnt = 0;
+    static bool s_open_create = false, s_open_edit = false, s_edit_from_promote = false;
+    static bool s_open_filter = false, s_open_join = false, s_open_report = false, s_open_exit = false, s_open_banned = false;
+    static char s_cr_name[16] = "", s_cr_pass[32] = "", s_cr_lvl[4] = "", s_cr_maxp_buf[4] = "4";
+    static int s_cr_maxp = 4, s_cr_type = 0;
+    static bool s_cr_priv = false, s_cr_ffa = false, s_cr_stars = true, s_cr_chat = true, s_cr_mic = false;
+    static std::string s_cr_err;
+    static NetLobbyInfo s_join_target = {}, s_rep_target = {};
+    static char s_join_pass[32] = "";
+    static std::string s_join_err, s_rep_err;
     static int s_rep_reason = -1;
-    static char s_ed_name[16] = "", s_ed_pass[32] = "", s_ed_lvl[4] = "", s_ed_maxp_buf[4] = "4";
-    static int s_ed_type = 0, s_ed_maxp = 4;
-    static bool s_ed_priv = false, s_ed_ffa = false, s_ed_stars = true, s_ed_chat = true, s_ed_mic = false;
-    static char s_ed_err[96] = "";
+    static std::string s_status_msg;
+    static bool s_status_err = false;
     double now = SDL_GetTicks() / 1000.0;
 
+    ImVec2 top_p = ImGui::GetCursorScreenPos();
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    float u = fminf(avail.x / 1168.0f, avail.y / 592.0f);
+    if (u < 0.45f) u = 0.45f;
+    ol_set_scale(u);
+    g_ol_o = top_p;
+    float W_ = avail.x / u;
+    float H_ = avail.y / u;
+    float x = 0.0f, w = W_, y = 0.0f;
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    bool prof_has = false, prof_elig = false, prof_valid = false;
+    char prof_name[16] = "", prof_err[160] = "";
+    uint32_t prof_tid = 0;
+    uint8_t prof_mission = 0, prof_maxlv = 0, prof_rank = 0, prof_pchk[6 * 18] = {}, prof_pchk_n = 0;
+
     pthread_mutex_lock(&g_online_lock);
+    launcher_online_prepare();
+    if (!net_lobby_ready()) net_lobby_init();
+    launcher_get_online_profile(&prof_has, &prof_elig, &prof_valid, prof_name, &prof_tid,
+                                &prof_mission, &prof_maxlv, &prof_rank, prof_pchk, &prof_pchk_n, prof_err);
+    if (net_lobby_take_banned_alert()) s_open_banned = true;
+    bool nerr = false;
+    const char *ns = net_lobby_status(&nerr);
+    if (ns && *ns) { s_status_msg = ns; s_status_err = nerr; net_lobby_clear_status(); }
     int st = net_lobby_state();
     NetLobbyInfo al_copy = {};
     bool has_al = false;
@@ -1228,25 +1861,33 @@ static void tab_online(float scale) {
     }
     bool am_host = has_al && net_lobby_is_host();
     bool has_reported = has_al && net_lobby_has_reported(al_copy.id);
+    auto load_edit = [&](const NetLobbyInfo &src) {
+        snprintf(s_cr_name, sizeof s_cr_name, "%s", src.name);
+        s_cr_pass[0] = 0;
+        if (src.level_cap > 0) snprintf(s_cr_lvl, sizeof s_cr_lvl, "%u", src.level_cap);
+        else s_cr_lvl[0] = 0;
+        s_cr_maxp = src.max_players;
+        snprintf(s_cr_maxp_buf, sizeof s_cr_maxp_buf, "%d", s_cr_maxp);
+        s_cr_type = src.type;
+        s_cr_priv = src.is_private;
+        s_cr_ffa = src.free_for_all;
+        s_cr_stars = src.enforce_stars;
+        s_cr_chat = src.chat_enabled;
+        s_cr_mic = (src.type != 2) && src.mic_enabled;
+        s_cr_err.clear();
+    };
     if (has_al && net_lobby_take_edit_prompt()) {
+        load_edit(al_copy);
+        s_edit_from_promote = true;
         s_open_edit = true;
-        snprintf(s_ed_name, sizeof s_ed_name, "%s", al_copy.name);
-        s_ed_type = al_copy.type; s_ed_maxp = al_copy.max_players;
-        snprintf(s_ed_maxp_buf, sizeof s_ed_maxp_buf, "%d", s_ed_maxp);
-        s_ed_priv = al_copy.is_private; s_ed_pass[0] = 0;
-        s_ed_ffa = al_copy.free_for_all; s_ed_stars = al_copy.enforce_stars;
-        s_ed_chat = al_copy.chat_enabled; s_ed_mic = (al_copy.type != 2) && al_copy.mic_enabled;
-        if (al_copy.level_cap > 0) snprintf(s_ed_lvl, sizeof s_ed_lvl, "%u", al_copy.level_cap);
-        else s_ed_lvl[0] = 0;
-        s_ed_err[0] = 0;
     }
-    NetLobbyPlayer players[NET_LOBBY_MAX_PLAYERS];
-    int pcount = has_al ? net_lobby_get_players(players, NET_LOBBY_MAX_PLAYERS) : 0;
-    NetDmTab dmtabs[NET_LOBBY_MAX_DM_TABS];
-    int dm_count = has_al ? net_lobby_get_dm_tabs(dmtabs, NET_LOBBY_MAX_DM_TABS) : 0;
-    bool dm_valid = false;
-    for (int i = 0; i < dm_count; i++) if (dmtabs[i].peer_uid == s_active_dm_uid) dm_valid = true;
-    if (!dm_valid) s_active_dm_uid = 0;
+    NetLobbyPlayer plist[NET_LOBBY_MAX_PLAYERS];
+    int pcount = has_al ? net_lobby_get_players(plist, NET_LOBBY_MAX_PLAYERS) : 0;
+    NetDmTab dm_tabs[NET_LOBBY_MAX_DM_TABS];
+    int dm_count = has_al ? net_lobby_get_dm_tabs(dm_tabs, NET_LOBBY_MAX_DM_TABS) : 0;
+    bool dm_found = false;
+    for (int i = 0; i < dm_count; i++) if (dm_tabs[i].peer_uid == s_active_dm_uid) dm_found = true;
+    if (!dm_found) s_active_dm_uid = 0;
     if (s_active_dm_uid != 0) net_lobby_mark_dm_read(s_active_dm_uid);
     uint32_t pub_seq = has_al ? net_lobby_chat_seq() : 0;
     if (!s_dm_init || !has_al) { s_last_pub_seq = pub_seq; s_pub_unread = false; s_dm_init = true; }
@@ -1261,924 +1902,1006 @@ static void tab_online(float scale) {
                            : net_lobby_get_dm_chat(s_active_dm_uid, chat, NET_LOBBY_MAX_CHAT)) : 0;
     bool self_muted = has_al && net_lobby_self_mic_muted();
     bool self_spk = has_al && !self_muted && net_voice_self_speaking();
-    bool peer_spk[NET_LOBBY_MAX_PLAYERS], peer_blk[NET_LOBBY_MAX_PLAYERS];
+    bool peer_blk[NET_LOBBY_MAX_PLAYERS], peer_spk[NET_LOBBY_MAX_PLAYERS];
     for (int i = 0; i < pcount; i++) {
-        peer_blk[i] = !players[i].is_self && net_lobby_is_blocked(players[i].uid);
-        peer_spk[i] = !players[i].mic_muted && (players[i].is_self ? self_spk : (!peer_blk[i] && net_voice_is_speaking(players[i].uid)));
+        peer_blk[i] = !plist[i].is_self && net_lobby_is_blocked(plist[i].uid);
+        peer_spk[i] = !plist[i].mic_muted && (plist[i].is_self ? self_spk : (!peer_blk[i] && net_voice_is_speaking(plist[i].uid)));
+    }
+    NetLobbyInfo raw_lobbies[NET_LOBBY_MAX_LIST];
+    int raw_count = has_al ? 0 : net_lobby_get_lobbies(raw_lobbies, NET_LOBBY_MAX_LIST);
+    bool refreshing = has_al ? false : net_lobby_is_refreshing();
+    bool joined_hist[NET_LOBBY_MAX_LIST], rep_hist[NET_LOBBY_MAX_LIST];
+    for (int i = 0; i < raw_count; i++) {
+        joined_hist[i] = net_lobby_has_joined(raw_lobbies[i].id);
+        rep_hist[i] = net_lobby_has_reported(raw_lobbies[i].id);
     }
     pthread_mutex_unlock(&g_online_lock);
 
-    if (!has_al) {
-        s_active_dm_uid = 0;
-        static int s_page = 0;
-        static int s_ftype = -1, s_fvis = -1, s_fmission = 0, s_frank = -1;
-        static char s_flvl[4] = "", s_fid[8] = "";
-        static bool s_fchat = false, s_fmic = false;
-        static std::vector<std::string> s_blocked_ids;
-        static char s_list_copied_id[8] = "";
-        static double s_list_copied_until = 0.0;
-        static bool s_open_create = false, s_open_filter = false, s_open_join_pw = false, s_open_list_rep = false, s_open_banned = false;
-        static NetLobbyInfo s_join_target = {}, s_rep_target = {};
-        static char s_join_pw[32] = "", s_join_err[80] = "";
-        static std::string s_list_msg;
-        static bool s_list_msg_err = false;
-        static const char *const k_types[] = { "Casual", "PvP", "Trade" };
-
-        bool prof_has = false, prof_elig = false, prof_valid = false;
-        char prof_name[16] = "", prof_err[160] = "";
-        uint32_t prof_tid = 0;
-        uint8_t prof_mission = 0, prof_maxlv = 0, prof_rank = 0, prof_pchk[6 * 18] = {}, prof_pchk_n = 0;
-        launcher_get_online_profile(&prof_has, &prof_elig, &prof_valid, prof_name, &prof_tid,
-                                    &prof_mission, &prof_maxlv, &prof_rank, prof_pchk, &prof_pchk_n, prof_err);
-
-        pthread_mutex_lock(&g_online_lock);
-        if (!net_lobby_ready()) net_lobby_init();
-        if (net_lobby_take_banned_alert()) s_open_banned = true;
-        bool nerr = false;
-        const char *ns = net_lobby_status(&nerr);
-        if (ns && *ns) { s_list_msg = ns; s_list_msg_err = nerr; net_lobby_clear_status(); }
-        NetLobbyInfo all[NET_LOBBY_MAX_LIST];
-        int nall = net_lobby_get_lobbies(all, NET_LOBBY_MAX_LIST);
-        bool refreshing = net_lobby_is_refreshing();
-        bool joined_hist[NET_LOBBY_MAX_LIST], rep_hist[NET_LOBBY_MAX_LIST];
-        for (int i = 0; i < nall; i++) {
-            joined_hist[i] = net_lobby_has_joined(all[i].id);
-            rep_hist[i] = net_lobby_has_reported(all[i].id);
-        }
-        pthread_mutex_unlock(&g_online_lock);
-
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        float avail_w = ImGui::GetContentRegionAvail().x;
-        float avail_h = ImGui::GetContentRegionAvail().y;
-        ImVec2 top_p = ImGui::GetCursorScreenPos();
-        float fs = ImGui::GetFontSize();
-
-        if (!prof_has || !prof_elig || !prof_valid) {
-            const char *t_msg = !prof_has ? "No save data found"
-                              : !prof_elig ? "Complete the tutorial to unlock Online"
-                                           : "Save data verification failed";
-            ImVec2 tsz = ImGui::CalcTextSize(t_msg);
-            float cy = top_p.y + avail_h * 0.42f;
-            dl->AddText(ImVec2(top_p.x + (avail_w - tsz.x) * 0.5f, cy), IM_COL32(255, 248, 241, 255), t_msg);
-            const char *sub = !prof_has ? "Start and save your game before using Online Multiplayer."
-                            : !prof_elig ? "You need at least 1 Pok\xC3\xA9mon in your party and to join the Galaxy Team."
-                                         : (prof_err[0] ? prof_err : "Invalid save or illegal Pok\xC3\xA9mon detected.");
-            ImVec2 ssz = ImGui::CalcTextSize(sub);
-            dl->AddText(ImVec2(top_p.x + (avail_w - ssz.x) * 0.5f, cy + tsz.y + 12 * s), IM_COL32(185, 174, 204, 255), sub);
-            return;
-        }
-
-        // Filter & sort (matches launcher 1:1)
-        std::string fid_q;
-        for (int k = 0; s_fid[k]; k++) {
-            char c = s_fid[k];
-            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-            if (c != ' ') fid_q.push_back(c);
-        }
-        int flv = s_flvl[0] ? atoi(s_flvl) : 0;
-        if (flv < 1 || flv > 100) flv = 0;
-        std::vector<int> filtered;
-        for (int i = 0; i < nall; i++) {
-            const NetLobbyInfo &l = all[i];
-            bool blk = false;
-            for (const auto &bid : s_blocked_ids) if (bid == l.id) { blk = true; break; }
-            if (blk) continue;
-            if (s_ftype >= 0 && l.type != s_ftype) continue;
-            if (s_fvis == 0 && l.is_private) continue;
-            if (s_fvis == 1 && !l.is_private) continue;
-            if (!fid_q.empty() && strstr(l.id, fid_q.c_str()) == NULL) continue;
-            if (s_fmission > 0) {
-                int lm = (l.type == 2 || l.free_for_all) ? 0 : l.mission_req;
-                if (lm > s_fmission) continue;
-            }
-            if (s_frank >= 0 && l.star_req > s_frank) continue;
-            if (flv > 0 && (l.level_cap == 0 || l.level_cap > flv)) continue;
-            if (s_fchat && !l.chat_enabled) continue;
-            if (s_fmic && (l.type == 2 || !l.mic_enabled)) continue;
-            filtered.push_back(i);
-        }
-        int total = (int)filtered.size();
-        int total_pages = (total + 9) / 10; if (total_pages < 1) total_pages = 1;
-        if (s_page >= total_pages) s_page = total_pages - 1;
-        if (s_page < 0) s_page = 0;
-
-        // ---- Header row: Online Multiplayer + [X lobbies] + Create | Refresh | Filter
-        ImGui::PushFont(g_menu_font_big ? g_menu_font_big : g_menu_font);
-        ImVec2 hsz = ImGui::CalcTextSize("Online Multiplayer");
-        dl->AddText(top_p, IM_COL32(255, 248, 241, 255), "Online Multiplayer");
-        ImGui::PopFont();
-        char cbuf[32]; snprintf(cbuf, sizeof cbuf, total == 1 ? "1 lobby" : "%d lobbies", total);
-        ImVec2 csz = ImGui::CalcTextSize(cbuf);
-        float cph = fs * 1.1f;
-        ImVec2 cp0(top_p.x + hsz.x + 14 * s, top_p.y + (hsz.y - cph) * 0.5f);
-        dl->AddRectFilled(cp0, ImVec2(cp0.x + csz.x + 24 * s, cp0.y + cph), IM_COL32(189, 174, 255, 40), cph * 0.5f);
-        dl->AddText(ImVec2(cp0.x + 12 * s, cp0.y + (cph - csz.y) * 0.5f), IM_COL32(127, 230, 224, 255), cbuf);
-
-        bool filter_active = s_ftype >= 0 || s_fvis >= 0 || !fid_q.empty() || s_fmission > 0 || s_frank >= 0 || flv > 0 || s_fchat || s_fmic;
-        float hbtn_h = fmaxf(44 * s, fs * 1.45f), hbtn_y = top_p.y + (hsz.y - hbtn_h) * 0.5f;
-        float rx = top_p.x + avail_w;
-        float bw_f = ImGui::CalcTextSize("Filter").x + 58 * s; rx -= bw_f;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##igl_flt", "Filter", OL_FILTER, true, bw_f, hbtn_h, 0, true, s)) s_open_filter = true;
-        if (filter_active) dl->AddCircleFilled(ImVec2(rx + bw_f - 10 * s, hbtn_y + 10 * s), 4.5f * s, IM_COL32(255, 137, 111, 255));
-        rx -= 10 * s;
-        float bw_r = ImGui::CalcTextSize("Refresh").x + 58 * s; rx -= bw_r;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##igl_ref", "Refresh", OL_REFRESH, true, bw_r, hbtn_h, 0, true, s)) {
-            pthread_mutex_lock(&g_online_lock); net_lobby_refresh(); pthread_mutex_unlock(&g_online_lock);
-        }
-        rx -= 10 * s;
-        float bw_c = ImGui::CalcTextSize("Create").x + 58 * s; rx -= bw_c;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##igl_cr", "Create", OL_PLUS, true, bw_c, hbtn_h, 1, true, s)) {
-            s_ed_name[0] = 0; s_ed_pass[0] = 0; s_ed_lvl[0] = 0;
-            s_ed_maxp = 4; snprintf(s_ed_maxp_buf, sizeof s_ed_maxp_buf, "4");
-            s_ed_type = 0; s_ed_priv = false; s_ed_ffa = false; s_ed_stars = true; s_ed_chat = true; s_ed_mic = false; s_ed_err[0] = 0;
-            s_open_create = true;
-        }
-
-        float table_y = top_p.y + fmaxf(hsz.y, hbtn_h) + 18 * s;
-        float foot_h = fmaxf(48 * s, fs * 1.55f);
-        float list_h = fmaxf(120 * s, (top_p.y + avail_h) - table_y - foot_h - 10 * s);
-
-        if (refreshing) {
-            float cy = table_y + list_h * 0.45f, cx = top_p.x + avail_w * 0.5f;
-            float phase = (float)fmod(now * 3.0, 3.0);
-            for (int d = 0; d < 3; d++) {
-                float dist = fabsf(phase - d);
-                float lift = dist < 0.7f ? (1.0f - dist / 0.7f) : 0.0f;
-                float dh = (12.0f + 16.0f * lift) * s;
-                dl->AddRectFilled(ImVec2(cx + (d - 1) * 24 * s - 5 * s, cy - dh * 0.5f),
-                                  ImVec2(cx + (d - 1) * 24 * s + 5 * s, cy + dh * 0.5f),
-                                  IM_COL32(255, 198, 143, 180 + (int)(75 * lift)), 5 * s);
-            }
-            const char *lt = "Scanning local LAN...";
-            ImVec2 lsz = ImGui::CalcTextSize(lt);
-            dl->AddText(ImVec2(cx - lsz.x * 0.5f, cy + 24 * s), IM_COL32(185, 174, 204, 255), lt);
-        } else if (total == 0) {
-            const char *nt = "No lobbies found";
-            ImVec2 nsz = ImGui::CalcTextSize(nt);
-            dl->AddText(ImVec2(top_p.x + (avail_w - nsz.x) * 0.5f, table_y + list_h * 0.42f), IM_COL32(255, 248, 241, 255), nt);
-            const char *ns2 = "Create a lobby or click Refresh to scan your local / private virtual LAN.";
-            ImVec2 ns2z = ImGui::CalcTextSize(ns2);
-            dl->AddText(ImVec2(top_p.x + (avail_w - ns2z.x) * 0.5f, table_y + list_h * 0.42f + nsz.y + 10 * s), IM_COL32(185, 174, 204, 255), ns2);
-        } else {
-            float f_sm = fs * 0.76f;
-            float col_lock = 14 * s, col_name = 42 * s, col_type = avail_w * 0.25f, col_req = avail_w * 0.34f;
-            float col_host = avail_w * 0.52f, col_id = avail_w * 0.66f, col_pl = avail_w * 0.78f;
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_name, table_y), IM_COL32(185, 174, 204, 255), "LOBBY");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_type, table_y), IM_COL32(185, 174, 204, 255), "TYPE");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_req, table_y), IM_COL32(185, 174, 204, 255), "REQUIREMENT");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_host, table_y), IM_COL32(185, 174, 204, 255), "HOST");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_id, table_y), IM_COL32(185, 174, 204, 255), "LOBBY ID");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + col_pl, table_y), IM_COL32(185, 174, 204, 255), "PLAYERS");
-            ImVec2 act_sz = g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, "ACTIONS");
-            dl->AddText(g_menu_font, f_sm, ImVec2(top_p.x + avail_w - 18 * s - act_sz.x, table_y), IM_COL32(185, 174, 204, 255), "ACTIONS");
-
-            float row_top = table_y + f_sm + 10 * s;
-            int start = s_page * 10, end = start + 10; if (end > total) end = total;
-            ImGui::SetCursorScreenPos(ImVec2(top_p.x, row_top));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-            ImGui::BeginChild("##igl_rows", ImVec2(avail_w, (top_p.y + avail_h) - foot_h - 10 * s - row_top), 0);
-            ImDrawList *rdl = ImGui::GetWindowDrawList();
-            float rw = ImGui::GetContentRegionAvail().x - 2 * s, rh = fmaxf(50 * s, fs * 1.65f);
-            const char *row_tip = NULL;
-            char req_tip_buf[160] = "";
-            for (int r = start; r < end; r++) {
-                int idx = filtered[r];
-                const NetLobbyInfo &l = all[idx];
-                ImVec2 rp0 = ImGui::GetCursorScreenPos(), rp1(rp0.x + rw, rp0.y + rh);
-                float rcy = rp0.y + rh * 0.5f;
-                rdl->AddRectFilled(rp0, rp1, IM_COL32(37, 32, 57, 215), 11 * s);
-                rdl->AddRect(rp0, rp1, IM_COL32(255, 255, 255, 26), 11 * s, 0, 1.0f * s);
-                if (l.is_private) ol_icon(rdl, OL_LOCK, ImVec2(rp0.x + col_lock + 6 * s, rcy), fs * 0.65f, IM_COL32(255, 198, 143, 255));
-                rdl->AddText(ImVec2(rp0.x + col_name, rcy - fs * 0.5f), IM_COL32(255, 248, 241, 255), l.name);
-                if (l.report_count > 2) {
-                    ImVec2 nsz = ImGui::CalcTextSize(l.name);
-                    char rb[16]; snprintf(rb, sizeof rb, l.report_count >= 5 ? "5+" : "%u", l.report_count);
-                    float rwx = rp0.x + col_name + nsz.x + 10 * s;
-                    float rbw = 26 * s + g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, rb).x;
-                    ImVec2 w0(rwx, rcy - 13 * s), w1(rwx + rbw, rcy + 13 * s);
-                    rdl->AddRectFilled(w0, w1, IM_COL32(255, 116, 120, 44), 13 * s);
-                    ol_icon(rdl, OL_WARN, ImVec2(rwx + 12 * s, rcy), 14 * s, IM_COL32(255, 138, 112, 255));
-                    rdl->AddText(g_menu_font, f_sm, ImVec2(rwx + 21 * s, rcy - f_sm * 0.5f), IM_COL32(255, 198, 143, 255), rb);
-                }
-                const char *tn = l.type == 1 ? "PvP" : l.type == 2 ? "Trade" : "Casual";
-                ImU32 tbg = l.type == 1 ? IM_COL32(255, 137, 111, 46) : l.type == 2 ? IM_COL32(127, 230, 224, 38) : IM_COL32(189, 174, 255, 42);
-                ImU32 tfg = l.type == 1 ? IM_COL32(255, 198, 143, 255) : l.type == 2 ? IM_COL32(127, 230, 224, 255) : IM_COL32(189, 174, 255, 255);
-                ImVec2 tsz = g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, tn);
-                rdl->AddRectFilled(ImVec2(rp0.x + col_type, rcy - 13 * s), ImVec2(rp0.x + col_type + tsz.x + 22 * s, rcy + 13 * s), tbg, 13 * s);
-                rdl->AddText(g_menu_font, f_sm, ImVec2(rp0.x + col_type + 11 * s, rcy - tsz.y * 0.5f), tfg, tn);
-
-                // Requirement with crisp vector star (no '?' glyph)
-                float qx = rp0.x + col_req;
-                char r1[48];
-                if (l.type == 2 || l.free_for_all || l.mission_req == 0) snprintf(r1, sizeof r1, "FFA");
-                else snprintf(r1, sizeof r1, "M#%u", l.mission_req);
-                if (l.level_cap > 0) snprintf(r1 + strlen(r1), sizeof r1 - strlen(r1), " \xC2\xB7 Lv.%u", l.level_cap);
-                ImVec2 r1z = g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, r1);
-                rdl->AddText(g_menu_font, f_sm, ImVec2(qx, rcy - r1z.y * 0.5f), IM_COL32(224, 215, 232, 255), r1);
-                qx += r1z.x + 6 * s;
-                if (l.enforce_stars) {
-                    rdl->AddText(g_menu_font, f_sm, ImVec2(qx, rcy - r1z.y * 0.5f), IM_COL32(185, 174, 204, 255), "\xC2\xB7");
-                    qx += g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, "\xC2\xB7").x + 6 * s;
-                    ol_icon(rdl, OL_STAR, ImVec2(qx + f_sm * 0.42f, rcy), f_sm * 0.85f, IM_COL32(255, 198, 143, 255));
-                    qx += f_sm * 0.95f;
-                    char sb[12]; snprintf(sb, sizeof sb, "%u", l.star_req);
-                    ImVec2 sbz = g_menu_font->CalcTextSizeA(f_sm, FLT_MAX, 0, sb);
-                    rdl->AddText(g_menu_font, f_sm, ImVec2(qx, rcy - sbz.y * 0.5f), IM_COL32(224, 215, 232, 255), sb);
-                    qx += sbz.x + 6 * s;
-                }
-                if (l.type != 2 && !l.free_for_all && l.mission_req > 0) {
-                    ImGui::SetCursorScreenPos(ImVec2(qx, rcy - 11 * s));
-                    char iid[24]; snprintf(iid, sizeof iid, "##ir_%d", r);
-                    ImGui::InvisibleButton(iid, ImVec2(22 * s, 22 * s));
-                    ol_icon(rdl, OL_INFO, ImVec2(qx + 10 * s, rcy), 16 * s, IM_COL32(189, 174, 255, 255));
-                    if (ImGui::IsItemHovered()) {
-                        snprintf(req_tip_buf, sizeof req_tip_buf, "M#%u: %s", l.mission_req, launcher_pla_mission_title(l.mission_req));
-                        row_tip = req_tip_buf;
-                    }
-                }
-
-                rdl->AddText(g_menu_font, f_sm * 1.05f, ImVec2(rp0.x + col_host, rcy - f_sm * 0.52f), IM_COL32(224, 215, 232, 255), l.host_display);
-                rdl->AddText(g_menu_font, f_sm * 1.05f, ImVec2(rp0.x + col_id, rcy - f_sm * 0.52f), IM_COL32(255, 248, 241, 255), l.id);
-                float idw = g_menu_font->CalcTextSizeA(f_sm * 1.05f, FLT_MAX, 0, l.id).x;
-                bool lcop = (!strcmp(s_list_copied_id, l.id) && now < s_list_copied_until);
-                ImGui::PushID(5000 + r);
-                ImGui::SetCursorScreenPos(ImVec2(rp0.x + col_id + idw + 8 * s, rcy - 15 * s));
-                if (ol_btn("##cp", "", lcop ? OL_CHECK : OL_COPY, true, 30 * s, 30 * s, 0, true, s)) {
-                    SDL_SetClipboardText(l.id);
-                    snprintf(s_list_copied_id, sizeof s_list_copied_id, "%s", l.id);
-                    s_list_copied_until = now + 2.0;
-                }
-                if (ImGui::IsItemHovered()) row_tip = lcop ? "Copied!" : "Copy ID";
-
-                ol_icon(rdl, OL_USERS, ImVec2(rp0.x + col_pl + 9 * s, rcy), fs * 0.65f, IM_COL32(189, 174, 255, 255));
-                char pbuf[24]; snprintf(pbuf, sizeof pbuf, "%u/%u", l.current, l.max_players);
-                rdl->AddText(g_menu_font, f_sm * 1.05f, ImVec2(rp0.x + col_pl + 24 * s, rcy - f_sm * 0.52f), IM_COL32(224, 215, 232, 255), pbuf);
-
-                float bsz = fmaxf(34 * s, rh * 0.68f), bx = rp1.x - 12 * s - bsz, by = rcy - bsz * 0.5f;
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##blk", "", OL_BLOCK, true, bsz, bsz, 0, true, s)) s_blocked_ids.push_back(l.id);
-                if (ImGui::IsItemHovered()) row_tip = "Hide lobby";
-                bx -= bsz + 6 * s;
-                if (joined_hist[idx] && !rep_hist[idx]) {
-                    ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                    if (ol_btn("##rep", "", OL_FLAG, true, bsz, bsz, 0, true, s)) { s_rep_target = l; s_rep_reason = -1; s_open_list_rep = true; }
-                    if (ImGui::IsItemHovered()) row_tip = "Report lobby";
-                    bx -= bsz + 6 * s;
-                }
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##join", "", OL_JOIN, true, bsz, bsz, 1, l.current < l.max_players, s)) {
-                    if (l.is_private) { s_join_target = l; s_join_pw[0] = 0; s_join_err[0] = 0; s_open_join_pw = true; }
-                    else {
-                        pthread_mutex_lock(&g_online_lock);
-                        net_lobby_join(&l, prof_name, prof_tid, "", prof_mission, prof_maxlv, prof_rank, prof_valid, prof_pchk, prof_pchk_n);
-                        pthread_mutex_unlock(&g_online_lock);
-                    }
-                }
-                if (ImGui::IsItemHovered()) row_tip = l.current < l.max_players ? "Join lobby" : "Lobby full";
-                ImGui::PopID();
-                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp1.y + 8 * s));
-                ImGui::Dummy(ImVec2(1, 1));
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-            if (row_tip) ol_tip(row_tip, s);
-
-            // Pagination footer
-            float fy = top_p.y + avail_h - foot_h;
-            dl->AddRectFilled(ImVec2(top_p.x, fy), ImVec2(top_p.x + avail_w, fy + foot_h), IM_COL32(37, 32, 57, 175), 10 * s);
-            dl->AddRect(ImVec2(top_p.x, fy), ImVec2(top_p.x + avail_w, fy + foot_h), IM_COL32(255, 255, 255, 24), 10 * s, 0, 1.0f * s);
-            char rg[48]; snprintf(rg, sizeof rg, "Showing %d\xE2\x80\x93%d of %d", start + 1, end, total);
-            dl->AddText(g_menu_font, f_sm * 1.05f, ImVec2(top_p.x + 16 * s, fy + (foot_h - f_sm * 1.05f) * 0.5f), IM_COL32(185, 174, 204, 255), rg);
-            float pbw = 104 * s, pbh = foot_h - 14 * s, pby = fy + 7 * s, prx = top_p.x + avail_w - 12 * s - pbw;
-            ImGui::SetCursorScreenPos(ImVec2(prx, pby));
-            if (ol_btn("##igl_nx", "Next", OL_CHEV_R, true, pbw, pbh, 0, s_page + 1 < total_pages, s)) s_page++;
-            char pgt[32]; snprintf(pgt, sizeof pgt, "Page %d / %d", s_page + 1, total_pages);
-            ImVec2 pgz = g_menu_font->CalcTextSizeA(f_sm * 1.05f, FLT_MAX, 0, pgt);
-            prx -= pgz.x + 22 * s;
-            dl->AddText(g_menu_font, f_sm * 1.05f, ImVec2(prx + 4 * s, fy + (foot_h - pgz.y) * 0.5f), IM_COL32(255, 248, 241, 255), pgt);
-            prx -= pbw + 12 * s;
-            ImGui::SetCursorScreenPos(ImVec2(prx, pby));
-            if (ol_btn("##igl_pv", "Prev", OL_CHEV_L, true, pbw, pbh, 0, s_page > 0, s)) s_page--;
-        }
-
-        if (!s_list_msg.empty() && total == 0) {
-            ImVec2 mz = ImGui::CalcTextSize(s_list_msg.c_str());
-            dl->AddText(ImVec2(top_p.x + (avail_w - mz.x) * 0.5f, top_p.y + avail_h - 32 * s),
-                        s_list_msg_err ? IM_COL32(255, 138, 112, 255) : IM_COL32(74, 208, 138, 255), s_list_msg.c_str());
-        }
-
-        // Listing modals: Create, Join Password, Filter, Report, Banned
-        if (s_open_create) { ImGui::OpenPopup("##ig_create_modal"); s_open_create = false; }
-        if (s_open_filter) { ImGui::OpenPopup("##ig_filter_modal"); s_open_filter = false; }
-        if (s_open_join_pw) { ImGui::OpenPopup("##ig_joinpw_modal"); s_open_join_pw = false; }
-        if (s_open_list_rep) { ImGui::OpenPopup("##ig_lrep_modal"); s_open_list_rep = false; }
-        if (s_open_banned) { ImGui::OpenPopup("##ig_banned_modal"); s_open_banned = false; }
-
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.078f, 0.157f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.45f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14 * s);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26 * s, 22 * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9 * s);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f * s);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.145f, 0.125f, 0.227f, 1.0f));
-
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("##ig_create_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-            ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Create Lobby");
-            ImGui::Spacing();
-            ImGui::SetNextItemWidth(420 * s); ImGui::InputText("Lobby name (5-15)", s_ed_name, sizeof s_ed_name);
-            ImGui::SetNextItemWidth(180 * s); ImGui::Combo("Type", &s_ed_type, k_types, 3);
-            int max_cap = (s_ed_type == 2) ? 100 : 5;
-            if (s_ed_maxp < 2) s_ed_maxp = 2; if (s_ed_maxp > max_cap) s_ed_maxp = max_cap;
-            ImGui::SetNextItemWidth(180 * s); ImGui::SliderInt("Max players", &s_ed_maxp, 2, max_cap);
-            ImGui::Checkbox("Private lobby", &s_ed_priv);
-            if (s_ed_priv) { ImGui::SetNextItemWidth(420 * s); ImGui::InputText("Password (required)", s_ed_pass, sizeof s_ed_pass, ImGuiInputTextFlags_Password); }
-            bool tr = (s_ed_type == 2), ffa_d = tr ? true : s_ed_ffa, mic_d = tr ? false : s_ed_mic;
-            ImGui::BeginDisabled(tr);
-            if (ImGui::Checkbox(tr ? "Free for all (always on for Trade)" : "Free for all", &ffa_d) && !tr) s_ed_ffa = ffa_d;
-            ImGui::EndDisabled();
-            ImGui::Checkbox("Enforce Galaxy Star Rank", &s_ed_stars);
-            ImGui::Checkbox("Chat enabled", &s_ed_chat);
-            ImGui::BeginDisabled(tr);
-            if (ImGui::Checkbox(tr ? "Mic enabled (disabled for Trade)" : "Mic enabled", &mic_d) && !tr) s_ed_mic = mic_d;
-            ImGui::EndDisabled();
-            ImGui::SetNextItemWidth(140 * s); ImGui::InputText("Level cap (1-100)", s_ed_lvl, sizeof s_ed_lvl, ImGuiInputTextFlags_CharsDecimal);
-            if (s_ed_err[0]) ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", s_ed_err);
-            ImGui::Spacing();
-            if (ol_btn("##cr_go", "Create Lobby", OL_PLUS, true, 200 * s, 46 * s, 1, true, s)) {
-                size_t nl = strlen(s_ed_name); int lcap = s_ed_lvl[0] ? atoi(s_ed_lvl) : 0;
-                if (nl < 5 || nl > 15) snprintf(s_ed_err, sizeof s_ed_err, "Lobby name must be 5 to 15 characters.");
-                else if (s_ed_priv && !s_ed_pass[0]) snprintf(s_ed_err, sizeof s_ed_err, "Password is required for private lobbies.");
-                else if (s_ed_lvl[0] && (lcap < 1 || lcap > 100)) snprintf(s_ed_err, sizeof s_ed_err, "Level cap must be 1 to 100.");
-                else {
-                    static const char *alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-                    uint64_t seed = SDL_GetTicksNS() ^ ((uint64_t)prof_tid * 2654435761ull);
-                    char id[7]; for (int k = 0; k < 6; k++) { seed = seed * 6364136223846793005ull + 1; id[k] = alpha[(seed >> 32) % 32]; } id[6] = 0;
-                    pthread_mutex_lock(&g_online_lock);
-                    net_lobby_create(id, s_ed_name, prof_name, prof_tid, (uint8_t)s_ed_type, (uint8_t)s_ed_maxp, s_ed_priv,
-                                     s_ed_priv ? s_ed_pass : "", tr ? true : s_ed_ffa, (tr || s_ed_ffa) ? 0 : prof_mission,
-                                     (uint8_t)lcap, s_ed_stars, prof_rank, s_ed_chat, !tr && s_ed_mic);
-                    pthread_mutex_unlock(&g_online_lock);
-                    ImGui::CloseCurrentPopup();
-                }
-            }
-            ImGui::SameLine(0, 12 * s);
-            if (ol_btn("##cr_no", "Cancel", OL_CHECK, false, 160 * s, 46 * s, 0, true, s)) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("##ig_joinpw_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-            ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Private Lobby");
-            ImGui::TextDisabled("%s  (%s)", s_join_target.name, s_join_target.id);
-            ImGui::Spacing();
-            ImGui::SetNextItemWidth(360 * s); ImGui::InputText("Password", s_join_pw, sizeof s_join_pw, ImGuiInputTextFlags_Password);
-            if (s_join_err[0]) ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", s_join_err);
-            ImGui::Spacing();
-            if (ol_btn("##jp_go", "Join", OL_JOIN, true, 170 * s, 44 * s, 1, true, s)) {
-                if (!s_join_pw[0]) snprintf(s_join_err, sizeof s_join_err, "Please enter the password.");
-                else {
-                    pthread_mutex_lock(&g_online_lock);
-                    net_lobby_join(&s_join_target, prof_name, prof_tid, s_join_pw, prof_mission, prof_maxlv, prof_rank, prof_valid, prof_pchk, prof_pchk_n);
-                    pthread_mutex_unlock(&g_online_lock);
-                    ImGui::CloseCurrentPopup();
-                }
-            }
-            ImGui::SameLine(0, 12 * s);
-            if (ol_btn("##jp_no", "Cancel", OL_CHECK, false, 170 * s, 44 * s, 0, true, s)) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("##ig_filter_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-            static const char *const k_ft[] = { "All", "Casual", "PvP", "Trade" };
-            static const char *const k_fv[] = { "All", "Public", "Private" };
-            ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Filter Lobbies");
-            ImGui::Spacing();
-            int ft = s_ftype + 1, fv = s_fvis + 1, fr = s_frank + 1;
-            ImGui::SetNextItemWidth(180 * s); if (ImGui::Combo("Type", &ft, k_ft, 4)) s_ftype = ft - 1;
-            ImGui::SetNextItemWidth(180 * s); if (ImGui::Combo("Visibility", &fv, k_fv, 3)) s_fvis = fv - 1;
-            ImGui::SetNextItemWidth(180 * s); ImGui::SliderInt("Max mission (0=Any)", &s_fmission, 0, 27);
-            ImGui::SetNextItemWidth(180 * s); if (ImGui::SliderInt("Galaxy rank (-1=Any)", &fr, 0, 11)) s_frank = fr - 1;
-            ImGui::SetNextItemWidth(140 * s); ImGui::InputText("Level cap (1-100)", s_flvl, sizeof s_flvl, ImGuiInputTextFlags_CharsDecimal);
-            ImGui::SetNextItemWidth(220 * s); ImGui::InputText("Lobby ID", s_fid, sizeof s_fid, ImGuiInputTextFlags_CharsUppercase);
-            ImGui::Checkbox("Chat enabled", &s_fchat); ImGui::SameLine(0, 18 * s); ImGui::Checkbox("Mic enabled", &s_fmic);
-            ImGui::Spacing();
-            if (ol_btn("##fl_clr", "Clear", OL_CHECK, false, 170 * s, 44 * s, 0, true, s)) {
-                s_ftype = -1; s_fvis = -1; s_fmission = 0; s_frank = -1; s_flvl[0] = 0; s_fid[0] = 0; s_fchat = false; s_fmic = false; s_page = 0;
-            }
-            ImGui::SameLine(0, 12 * s);
-            if (ol_btn("##fl_ok", "Apply", OL_CHECK, true, 170 * s, 44 * s, 1, true, s)) { s_page = 0; ImGui::CloseCurrentPopup(); }
-            ImGui::EndPopup();
-        }
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("##ig_lrep_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-            ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Report Lobby");
-            ImGui::TextDisabled("%s  (%s)", s_rep_target.name, s_rep_target.id);
-            ImGui::Spacing();
-            for (int r = 0; r < 5; r++) if (ImGui::RadioButton(k_rep_reasons[r], s_rep_reason == r)) s_rep_reason = r;
-            ImGui::Spacing();
-            if (ol_btn("##lr_go", "Submit Report", OL_FLAG, true, 200 * s, 44 * s, 1, s_rep_reason >= 0, s)) {
-                pthread_mutex_lock(&g_online_lock); net_lobby_report(s_rep_target.id, (uint8_t)s_rep_reason); pthread_mutex_unlock(&g_online_lock);
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine(0, 12 * s);
-            if (ol_btn("##lr_no", "Cancel", OL_CHECK, false, 160 * s, 44 * s, 0, true, s)) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("##ig_banned_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-            ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "Banned");
-            ImGui::Spacing();
-            ImGui::Text("You are banned from this lobby.");
-            ImGui::Spacing();
-            if (ol_btn("##bn_ok", "OK", OL_CHECK, false, 240 * s, 44 * s, 1, true, s)) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
-        ImGui::PopStyleColor(3);
-        ImGui::PopStyleVar(4);
-        return;
-    }
-
-    bool voice_ok = (al_copy.type != 2) && al_copy.mic_enabled;
-    const char *tname = (al_copy.type == 1) ? "PvP" : (al_copy.type == 2) ? "Trade" : "Casual";
-    ImU32 tbg = al_copy.type == 1 ? IM_COL32(255, 137, 111, 46)
-              : al_copy.type == 2 ? IM_COL32(127, 230, 224, 38)
-                                  : IM_COL32(189, 174, 255, 42);
-    ImU32 tfg = al_copy.type == 1 ? IM_COL32(255, 198, 143, 255)
-              : al_copy.type == 2 ? IM_COL32(127, 230, 224, 255)
-                                  : IM_COL32(189, 174, 255, 255);
-
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    float avail_w = ImGui::GetContentRegionAvail().x;
-    float avail_h = ImGui::GetContentRegionAvail().y;
-    ImVec2 top_p = ImGui::GetCursorScreenPos();
-    float fs = ImGui::GetFontSize();
-
-    // ---- Header row: Lobby name + Type pill + [Edit] [Report] [Exit]
-    ImGui::PushFont(g_menu_font_big ? g_menu_font_big : g_menu_font);
-    ImVec2 hsz = ImGui::CalcTextSize(al_copy.name);
-    dl->AddText(top_p, IM_COL32(255, 248, 241, 255), al_copy.name);
-    ImGui::PopFont();
-    ImVec2 tsz = ImGui::CalcTextSize(tname);
-    float pill_h = fs * 1.15f, pill_w = tsz.x + 28 * s;
-    ImVec2 bp0(top_p.x + hsz.x + 16 * s, top_p.y + (hsz.y - pill_h) * 0.5f);
-    dl->AddRectFilled(bp0, ImVec2(bp0.x + pill_w, bp0.y + pill_h), tbg, pill_h * 0.5f);
-    dl->AddText(ImVec2(bp0.x + 14 * s, bp0.y + (pill_h - tsz.y) * 0.5f), tfg, tname);
-
-    float hbtn_h = fmaxf(44 * s, fs * 1.45f);
-    float hbtn_y = top_p.y + (hsz.y - hbtn_h) * 0.5f;
-    float rx = top_p.x + avail_w;
-    if (!am_host && !has_reported) {
-        float bw = ImGui::CalcTextSize("Report").x + 56 * s;
-        rx -= bw;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##ig_rep", "Report", OL_FLAG, true, bw, hbtn_h, 0, true, s)) { s_rep_reason = -1; s_open_report = true; }
-        rx -= 10 * s;
-    }
-    {
-        float bw = ImGui::CalcTextSize("Exit").x + 56 * s;
-        rx -= bw;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##ig_exit", "Exit", OL_EXIT, true, bw, hbtn_h, 2, true, s)) s_open_leave = true;
-        rx -= 10 * s;
-    }
-    if (am_host) {
-        float bw = ImGui::CalcTextSize("Edit").x + 56 * s;
-        rx -= bw;
-        ImGui::SetCursorScreenPos(ImVec2(rx, hbtn_y));
-        if (ol_btn("##ig_edit", "Edit", OL_EDIT, true, bw, hbtn_h, 0, true, s)) {
-            snprintf(s_ed_name, sizeof s_ed_name, "%s", al_copy.name);
-            s_ed_type = al_copy.type; s_ed_maxp = al_copy.max_players;
-            snprintf(s_ed_maxp_buf, sizeof s_ed_maxp_buf, "%d", s_ed_maxp);
-            s_ed_priv = al_copy.is_private; s_ed_pass[0] = 0;
-            s_ed_ffa = al_copy.free_for_all; s_ed_stars = al_copy.enforce_stars;
-            s_ed_chat = al_copy.chat_enabled; s_ed_mic = (al_copy.type != 2) && al_copy.mic_enabled;
-            if (al_copy.level_cap > 0) snprintf(s_ed_lvl, sizeof s_ed_lvl, "%u", al_copy.level_cap);
-            else s_ed_lvl[0] = 0;
-            s_ed_err[0] = 0;
-            s_open_edit = true;
-        }
-    }
-
-    float body_y = top_p.y + fmaxf(hsz.y, hbtn_h) + 18 * s;
-    float body_h = fmaxf(240 * s, (top_p.y + avail_h) - body_y);
-    float col_gap = 20 * s;
-    float right_w = fmaxf(360 * s, avail_w * 0.37f);
-    float players_w = avail_w - right_w - col_gap;
-
-    // ---- Left column: Players card
-    ImVec2 pc0(top_p.x, body_y), pc1(pc0.x + players_w, body_y + body_h);
-    dl->AddRectFilled(pc0, pc1, IM_COL32(37, 32, 57, 215), 14 * s);
-    dl->AddRect(pc0, pc1, IM_COL32(255, 255, 255, 28), 14 * s, 0, 1.2f * s);
-    ImVec2 phead_pos(pc0.x + 22 * s, pc0.y + 18 * s);
-    dl->AddText(phead_pos, IM_COL32(255, 248, 241, 255), "Players");
-    float pw_t = ImGui::CalcTextSize("Players").x;
-    float ic_x = phead_pos.x + pw_t + 22 * s, ic_y = phead_pos.y + fs * 0.5f;
-    ol_icon(dl, OL_USERS, ImVec2(ic_x, ic_y), fs * 0.85f, IM_COL32(189, 174, 255, 255));
-    char cnt_buf[24]; snprintf(cnt_buf, sizeof cnt_buf, "%d/%u", pcount, al_copy.max_players);
-    dl->AddText(ImVec2(ic_x + fs * 0.65f, phead_pos.y), IM_COL32(224, 215, 232, 255), cnt_buf);
-    float rbx = ic_x + fs * 0.65f + ImGui::CalcTextSize(cnt_buf).x + 14 * s;
-    char rbadge[96] = "";
-    size_t rpos = 0;
-    if (al_copy.type == 2) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "FFA");
-    else if (al_copy.free_for_all || al_copy.mission_req == 0) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "Free for all");
-    else rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "Mission %u", al_copy.mission_req);
-    if (al_copy.level_cap > 0) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, " \xC2\xB7 Lv.%u", al_copy.level_cap);
-    float f_rb = fs * 0.80f;
-    ImVec2 rbsz = g_menu_font->CalcTextSizeA(f_rb, FLT_MAX, 0, rbadge);
-    float star_extra = 0.0f;
-    char st_txt[16] = "";
-    ImVec2 st_sz(0, 0);
-    if (al_copy.enforce_stars) {
-        snprintf(st_txt, sizeof st_txt, "%u", al_copy.star_req);
-        st_sz = g_menu_font->CalcTextSizeA(f_rb, FLT_MAX, 0, st_txt);
-        star_extra = g_menu_font->CalcTextSizeA(f_rb, FLT_MAX, 0, " \xC2\xB7 ").x + f_rb * 0.95f + 3 * s + st_sz.x;
-    }
-    float rbh = f_rb * 1.38f;
-    dl->AddRectFilled(ImVec2(rbx, ic_y - rbh * 0.5f), ImVec2(rbx + rbsz.x + star_extra + 20 * s, ic_y + rbh * 0.5f),
-                      IM_COL32(189, 174, 255, 36), rbh * 0.5f);
-    dl->AddText(g_menu_font, f_rb, ImVec2(rbx + 10 * s, ic_y - rbsz.y * 0.5f), IM_COL32(189, 174, 255, 255), rbadge);
-    if (al_copy.enforce_stars) {
-        float sx = rbx + 10 * s + rbsz.x;
-        ImVec2 dotz = g_menu_font->CalcTextSizeA(f_rb, FLT_MAX, 0, " \xC2\xB7 ");
-        dl->AddText(g_menu_font, f_rb, ImVec2(sx, ic_y - dotz.y * 0.5f), IM_COL32(189, 174, 255, 255), " \xC2\xB7 ");
-        sx += dotz.x;
-        ol_icon(dl, OL_STAR, ImVec2(sx + f_rb * 0.42f, ic_y), f_rb * 0.88f, IM_COL32(255, 198, 143, 255));
-        sx += f_rb * 0.95f + 3 * s;
-        dl->AddText(g_menu_font, f_rb, ImVec2(sx, ic_y - st_sz.y * 0.5f), IM_COL32(189, 174, 255, 255), st_txt);
-    }
-
-    if (voice_ok) {
-        float mbtn_sz = fmaxf(40 * s, fs * 1.3f);
-        ImGui::SetCursorScreenPos(ImVec2(pc1.x - 20 * s - mbtn_sz, ic_y - mbtn_sz * 0.5f));
-        bool mic_on_ui = g_settings.mic_enabled && !self_muted;
-        if (ol_btn("##ig_mictog", "", mic_on_ui ? OL_MIC : OL_MIC_OFF, true, mbtn_sz, mbtn_sz,
-                   mic_on_ui ? (self_spk ? 1 : 0) : 2, !self_muted, s)) {
-            g_settings.mic_enabled = !g_settings.mic_enabled;
-            settings_save();
-        }
-        if (ImGui::IsItemHovered()) {
-            if (self_muted) ol_tip("Muted by host", s);
-            else {
-                const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
-                char mtip[64];
-                snprintf(mtip, sizeof mtip, "%s (%s)", g_settings.mic_enabled ? "Mute mic" : "Unmute mic",
-                         (mkn && *mkn) ? mkn : "M");
-                ol_tip(mtip, s);
-            }
-        }
-    }
-
-    int act_kick = -1, act_ban = -1, act_host = -1, act_mute = -1;
-    uint64_t act_dm_uid = 0, act_blk_uid = 0;
-    char act_dm_name[16] = "", act_blk_name[16] = "";
-    const char *hover_tip = NULL;
-
-    float list_top = pc0.y + 26 * s + fmaxf(fs * 1.3f, 44 * s);
-    ImGui::SetCursorScreenPos(ImVec2(pc0.x + 16 * s, list_top));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##ig_players", ImVec2(players_w - 32 * s, pc1.y - list_top - 14 * s), 0);
-    ImDrawList *pdl = ImGui::GetWindowDrawList();
-    float row_h = fmaxf(52 * s, fs * 1.72f);
-    float row_w = ImGui::GetContentRegionAvail().x;
-    for (int i = 0; i < pcount; i++) {
-        const NetLobbyPlayer &pl = players[i];
-        ImVec2 rp0 = ImGui::GetCursorScreenPos(), rp1(rp0.x + row_w, rp0.y + row_h);
-        pdl->AddRectFilled(rp0, rp1, pl.is_host ? IM_COL32(255, 137, 111, 20) : IM_COL32(255, 255, 255, 13), 10 * s);
-        pdl->AddRect(rp0, rp1, IM_COL32(255, 255, 255, 24), 10 * s, 0, 1.0f * s);
-        float rcy = rp0.y + row_h * 0.5f;
-        if (voice_ok && peer_spk[i])
-            pdl->AddCircleFilled(ImVec2(rp0.x + 14 * s, rcy), 5.5f * s, IM_COL32(74, 208, 138, 255), 12);
-        float tx = rp0.x + 28 * s;
-        ImVec2 nsz = ImGui::CalcTextSize(pl.name);
-        pdl->AddText(ImVec2(tx, rcy - nsz.y * 0.5f), IM_COL32(255, 248, 241, 255), pl.name);
-        tx += nsz.x + 12 * s;
-        auto draw_tag = [&](const char *txt, ImU32 bgc, ImU32 fgc) {
-            ImVec2 sz = ImGui::CalcTextSize(txt);
-            float th = sz.y + 6 * s, tw = sz.x + 18 * s;
-            pdl->AddRectFilled(ImVec2(tx, rcy - th * 0.5f), ImVec2(tx + tw, rcy + th * 0.5f), bgc, th * 0.5f);
-            pdl->AddText(ImVec2(tx + 9 * s, rcy - sz.y * 0.5f), fgc, txt);
-            tx += tw + 8 * s;
-        };
-        if (pl.is_host) draw_tag("Host", IM_COL32(255, 137, 111, 44), IM_COL32(255, 198, 143, 255));
-        if (pl.is_self) draw_tag("You", IM_COL32(127, 230, 224, 38), IM_COL32(127, 230, 224, 255));
-        if (pl.mic_muted) draw_tag("Muted", IM_COL32(255, 137, 111, 38), IM_COL32(255, 198, 143, 255));
-        if (peer_blk[i]) draw_tag("Blocked", IM_COL32(255, 116, 120, 38), IM_COL32(255, 138, 112, 255));
-
-        if (!pl.is_self) {
-            ImGui::PushID(2000 + i);
-            float bsz = fmaxf(38 * s, row_h * 0.68f), bgap = 7 * s;
-            float bx = rp1.x - 12 * s - bsz, by = rcy - bsz * 0.5f;
-            if (am_host && !pl.is_host) {
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##ban", "", OL_BAN, true, bsz, bsz, 2, true, s)) act_ban = i;
-                if (ImGui::IsItemHovered()) hover_tip = "Ban";
-                bx -= bsz + bgap;
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##kick", "", OL_KICK, true, bsz, bsz, 0, true, s)) act_kick = i;
-                if (ImGui::IsItemHovered()) hover_tip = "Kick";
-                bx -= bsz + bgap;
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##blk", "", OL_BLOCK, true, bsz, bsz, peer_blk[i] ? 2 : 0, true, s)) {
-                    act_blk_uid = pl.uid; snprintf(act_blk_name, sizeof act_blk_name, "%s", pl.name);
-                }
-                if (ImGui::IsItemHovered()) hover_tip = peer_blk[i] ? "Unblock" : "Block chat & mic";
-                bx -= bsz + bgap;
-                if (voice_ok) {
-                    ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                    if (ol_btn("##fmute", "", pl.mic_muted ? OL_MIC_OFF : OL_MIC, true, bsz, bsz, pl.mic_muted ? 2 : 0, true, s))
-                        act_mute = i;
-                    if (ImGui::IsItemHovered()) hover_tip = pl.mic_muted ? "Unmute mic" : "Force mute mic";
-                    bx -= bsz + bgap;
-                }
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##mkh", "", OL_CROWN, true, bsz, bsz, 0, true, s)) act_host = i;
-                if (ImGui::IsItemHovered()) hover_tip = "Make Host";
-                bx -= bsz + bgap;
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##dm", "", OL_CHAT, true, bsz, bsz, 0, true, s)) {
-                    act_dm_uid = pl.uid; snprintf(act_dm_name, sizeof act_dm_name, "%s", pl.name);
-                }
-                if (ImGui::IsItemHovered()) hover_tip = "Chat";
-            } else {
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##blk", "", OL_BLOCK, true, bsz, bsz, peer_blk[i] ? 2 : 0, true, s)) {
-                    act_blk_uid = pl.uid; snprintf(act_blk_name, sizeof act_blk_name, "%s", pl.name);
-                }
-                if (ImGui::IsItemHovered()) hover_tip = peer_blk[i] ? "Unblock" : "Block chat & mic";
-                bx -= bsz + bgap;
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                if (ol_btn("##dm", "", OL_CHAT, true, bsz, bsz, 0, true, s)) {
-                    act_dm_uid = pl.uid; snprintf(act_dm_name, sizeof act_dm_name, "%s", pl.name);
-                }
-                if (ImGui::IsItemHovered()) hover_tip = "Chat";
-            }
-            ImGui::PopID();
-        }
-        ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp1.y + 8 * s));
-        ImGui::Dummy(ImVec2(1, 1));
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-    if (hover_tip) ol_tip(hover_tip, s);
-
-    if (act_dm_uid || act_blk_uid || act_mute >= 0 || act_host >= 0 || act_kick >= 0 || act_ban >= 0) {
-        pthread_mutex_lock(&g_online_lock);
-        if (act_dm_uid) { if (net_lobby_open_dm(act_dm_uid, act_dm_name)) s_active_dm_uid = act_dm_uid; }
-        else if (act_blk_uid) { net_lobby_toggle_block(act_blk_uid, act_blk_name); if (s_active_dm_uid == act_blk_uid) s_active_dm_uid = 0; }
-        else if (act_mute >= 0) net_lobby_toggle_mic_mute(act_mute);
-        else if (act_host >= 0) net_lobby_make_host(act_host);
-        else if (act_kick >= 0) net_lobby_kick(act_kick);
-        else if (act_ban >= 0) net_lobby_ban(act_ban);
-        pthread_mutex_unlock(&g_online_lock);
-    }
-
-    // ---- Right top: Lobby ID card
-    float rx0 = top_p.x + players_w + col_gap;
-    float id_h = al_copy.is_private ? (128 * s) : (104 * s);
-    ImVec2 ic0(rx0, body_y), ic1(rx0 + right_w, body_y + id_h);
-    dl->AddRectFilled(ic0, ic1, IM_COL32(37, 32, 57, 215), 14 * s);
-    dl->AddRect(ic0, ic1, IM_COL32(255, 255, 255, 28), 14 * s, 0, 1.2f * s);
-    dl->AddText(ImVec2(ic0.x + 20 * s, ic0.y + 14 * s), IM_COL32(189, 174, 255, 255), "LOBBY ID");
-    ImGui::PushFont(g_menu_font_big ? g_menu_font_big : g_menu_font);
-    dl->AddText(ImVec2(ic0.x + 20 * s, ic0.y + 14 * s + fs * 0.9f), IM_COL32(255, 248, 241, 255), al_copy.id);
-    ImGui::PopFont();
-    bool id_copied = now < s_copied_until;
-    float cp_sz = fmaxf(44 * s, fs * 1.4f);
-    ImGui::SetCursorScreenPos(ImVec2(ic1.x - 20 * s - cp_sz, ic0.y + (id_h - cp_sz) * 0.5f));
-    if (ol_btn("##ig_cpid", "", id_copied ? OL_CHECK : OL_COPY, true, cp_sz, cp_sz, 0, true, s)) {
-        SDL_SetClipboardText(al_copy.id);
-        s_copied_until = now + 2.0;
-    }
-    if (al_copy.is_private) {
-        ol_icon(dl, OL_LOCK, ImVec2(ic0.x + 28 * s, ic1.y - 22 * s), 18 * s, IM_COL32(255, 198, 143, 255));
-        dl->AddText(ImVec2(ic0.x + 44 * s, ic1.y - 22 * s - fs * 0.5f), IM_COL32(224, 215, 232, 255), "Private lobby");
-    }
-
-    // ---- Right bottom: Chat card (bottom aligned with Players card)
-    float chat_y = body_y + id_h + 16 * s;
-    float chat_h = (body_y + body_h) - chat_y;
-    ImVec2 cc0(rx0, chat_y), cc1(rx0 + right_w, chat_y + chat_h);
-    dl->AddRectFilled(cc0, cc1, IM_COL32(37, 32, 57, 215), 14 * s);
-    dl->AddRect(cc0, cc1, IM_COL32(255, 255, 255, 28), 14 * s, 0, 1.2f * s);
-
-    float tab_row_y = cc0.y + 12 * s, tab_h = fmaxf(34 * s, fs * 1.15f);
-    uint64_t close_dm_uid = 0;
-    if (dm_count == 0) {
-        dl->AddText(ImVec2(cc0.x + 18 * s, tab_row_y + (tab_h - fs) * 0.5f), IM_COL32(255, 248, 241, 255), "Chat");
-    } else {
-        ImGui::SetCursorScreenPos(ImVec2(cc0.x + 14 * s, tab_row_y));
-        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 0.0f);
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-        ImGui::BeginChild("##ig_dmtabs", ImVec2(right_w - 28 * s, tab_h + 2 * s), 0, ImGuiWindowFlags_HorizontalScrollbar);
-        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::GetIO().MouseWheel != 0.0f)
-            ImGui::SetScrollX(ImGui::GetScrollX() - ImGui::GetIO().MouseWheel * 48.0f * s);
-        ImDrawList *tdl = ImGui::GetWindowDrawList();
-        auto dm_tab_btn = [&](const char *tid, const char *tlabel, bool active, bool unread, bool closable, bool *closed_out) {
-            ImVec2 sz = ImGui::CalcTextSize(tlabel);
-            float tw = sz.x + 22 * s + (unread ? 12 * s : 0) + (closable ? 20 * s : 0);
-            ImVec2 tp0 = ImGui::GetCursorScreenPos(), tp1(tp0.x + tw, tp0.y + tab_h);
-            bool click = ImGui::InvisibleButton(tid, ImVec2(tw, tab_h));
-            bool hot = ImGui::IsItemHovered();
-            tdl->AddRectFilled(tp0, tp1, active ? IM_COL32(255, 137, 111, 52) : (hot ? IM_COL32(255, 255, 255, 28) : IM_COL32(255, 255, 255, 12)), 8 * s);
-            if (active) tdl->AddRect(tp0, tp1, IM_COL32(255, 137, 111, 180), 8 * s, 0, 1.0f * s);
-            tdl->AddText(ImVec2(tp0.x + 11 * s, tp0.y + (tab_h - sz.y) * 0.5f), active ? IM_COL32(255, 198, 143, 255) : IM_COL32(224, 215, 232, 255), tlabel);
-            if (unread) tdl->AddCircleFilled(ImVec2(tp0.x + 11 * s + sz.x + 8 * s, tp0.y + tab_h * 0.5f), 4.0f * s, IM_COL32(255, 116, 120, 255), 10);
-            if (closable && closed_out) {
-                ImVec2 mp = ImGui::GetIO().MousePos;
-                if (click && mp.x > tp1.x - 22 * s) { *closed_out = true; click = false; }
-                tdl->AddText(ImVec2(tp1.x - 18 * s, tp0.y + (tab_h - sz.y) * 0.5f), IM_COL32(185, 174, 204, 255), "\xC3\x97");
-            }
-            ImGui::SameLine(0, 6 * s);
-            return click;
-        };
-        if (dm_tab_btn("##ig_tab_pub", "Public", s_active_dm_uid == 0, s_pub_unread, false, NULL)) s_active_dm_uid = 0;
-        for (int ti = 0; ti < dm_count; ti++) {
-            char tid[32]; snprintf(tid, sizeof tid, "##ig_dm_%d", ti);
-            bool cl = false;
-            if (dm_tab_btn(tid, dmtabs[ti].peer_name, s_active_dm_uid == dmtabs[ti].peer_uid, dmtabs[ti].unread > 0, true, &cl))
-                s_active_dm_uid = dmtabs[ti].peer_uid;
-            if (cl) close_dm_uid = dmtabs[ti].peer_uid;
-        }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-        ImGui::PopStyleVar();
-    }
-    if (close_dm_uid) {
-        pthread_mutex_lock(&g_online_lock);
-        net_lobby_close_dm(close_dm_uid);
-        pthread_mutex_unlock(&g_online_lock);
-        if (s_active_dm_uid == close_dm_uid) s_active_dm_uid = 0;
-    }
-
-    float msg_top = tab_row_y + tab_h + 10 * s;
-    float input_h = fmaxf(44 * s, fs * 1.45f);
-    float msg_h = fmaxf(60 * s, (cc1.y - 16 * s - input_h - 12 * s) - msg_top);
-    dl->AddLine(ImVec2(cc0.x + 14 * s, msg_top - 4 * s), ImVec2(cc1.x - 14 * s, msg_top - 4 * s), IM_COL32(255, 255, 255, 24), 1.0f * s);
-    ImGui::SetCursorScreenPos(ImVec2(cc0.x + 14 * s, msg_top));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##ig_chatlog", ImVec2(right_w - 28 * s, msg_h), 0);
-    for (int i = 0; i < ccount; i++) {
-        if (chat[i].is_system) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.73f, 0.68f, 0.80f, 1.0f));
-            ImGui::TextWrapped("%s", chat[i].text);
-            ImGui::PopStyleColor();
-        } else {
-            ImVec4 nc = chat[i].is_self ? ImVec4(1.0f, 0.77f, 0.56f, 1.0f) : ImVec4(0.74f, 0.68f, 1.0f, 1.0f);
-            ImGui::TextColored(nc, "%s:", chat[i].sender);
-            ImGui::SameLine(0, 8 * s);
-            ImGui::TextWrapped("%s", chat[i].text);
-        }
-    }
-    static int s_last_ccount = 0;
-    if (ccount > s_last_ccount || s_last_tab_uid != s_active_dm_uid) ImGui::SetScrollHereY(1.0f);
-    s_last_ccount = ccount;
-    s_last_tab_uid = s_active_dm_uid;
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-
-    float iy = cc1.y - 14 * s - input_h;
-    bool chat_on = (s_active_dm_uid != 0) || al_copy.chat_enabled;
-    float send_w = chat_on ? input_h : 0.0f;
-    float in_w = right_w - 28 * s - (chat_on ? send_w + 8 * s : 0.0f);
-    ImGui::SetCursorScreenPos(ImVec2(cc0.x + 14 * s, iy));
-    ImGui::BeginDisabled(!chat_on);
-    ImGui::SetNextItemWidth(in_w);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, chat_on ? ImVec4(0.145f, 0.125f, 0.227f, 1.0f) : ImVec4(0.11f, 0.095f, 0.17f, 0.8f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.29f, 0.25f, 0.42f, chat_on ? 0.95f : 0.45f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10 * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.3f * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14 * s, fmaxf(6 * s, (input_h - fs) * 0.5f)));
-    bool enter_send = ImGui::InputTextWithHint("##ig_chatin",
-                                               chat_on ? (s_active_dm_uid ? "Message player..." : "Type a message...") : "Chat disabled by host",
-                                               s_chat_in, sizeof s_chat_in, ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(2);
-    ImGui::EndDisabled();
-    bool do_send = chat_on && enter_send;
-    if (chat_on) {
-        ImGui::SetCursorScreenPos(ImVec2(cc0.x + 14 * s + in_w + 8 * s, iy));
-        if (ol_btn("##ig_send", "", OL_SEND, true, send_w, input_h, 1, true, s)) do_send = true;
-    }
-    if (do_send && s_chat_in[0]) {
-        pthread_mutex_lock(&g_online_lock);
-        bool ok = (s_active_dm_uid == 0) ? net_lobby_send_chat(s_chat_in) : net_lobby_send_dm(s_active_dm_uid, s_chat_in);
-        pthread_mutex_unlock(&g_online_lock);
-        if (ok) s_chat_in[0] = 0;
-    }
-
-    // ---- In-game modals: Edit Lobby, Report Lobby, Leave Lobby?
-    if (s_open_edit) { ImGui::OpenPopup("##ig_edit_modal"); s_open_edit = false; }
-    if (s_open_report) { ImGui::OpenPopup("##ig_rep_modal"); s_open_report = false; }
-    if (s_open_leave) { ImGui::OpenPopup("##ig_leave_modal"); s_open_leave = false; }
-
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.078f, 0.157f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.54f, 0.44f, 0.45f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14 * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26 * s, 22 * s));
-
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("##ig_leave_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Leave Lobby?");
-        ImGui::Spacing();
-        ImGui::Text("Are you sure you want to leave \"%s\"?", al_copy.name);
-        ImGui::Spacing();
-        if (ol_btn("##lv_yes", "Leave", OL_EXIT, true, 170 * s, 46 * s, 1, true, s)) {
-            pthread_mutex_lock(&g_online_lock);
-            net_lobby_leave();
-            pthread_mutex_unlock(&g_online_lock);
-            s_active_dm_uid = 0;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine(0, 12 * s);
-        if (ol_btn("##lv_no", "Cancel", OL_CHECK, false, 170 * s, 46 * s, 0, true, s)) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("##ig_rep_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Report Lobby");
-        ImGui::TextDisabled("%s  (%s)", al_copy.name, al_copy.id);
-        ImGui::Spacing();
+    auto ltype_lbl = [](int t) { return t == 1 ? "PvP" : t == 2 ? "Trade" : "Casual"; };
+    auto ltype_fg = [](int t) { return t == 1 ? OLC_CORAL_HI : t == 2 ? IM_COL32(127, 230, 224, 255) : OLC_LILAC; };
+    auto ltype_bg = [](int t) {
+        return t == 1 ? IM_COL32(255, 137, 111, 42)
+             : t == 2 ? IM_COL32(127, 230, 224, 34)
+                      : IM_COL32(189, 174, 255, 38);
+    };
+    auto btn_w = [&](const char *lbl, float fs_u, float h_u) {
+        float isz = fs_u * 1.15f, pad = h_u * 0.42f, gap = isz * 0.55f;
+        return ol_tsz(LO_F_LABEL, fs_u, lbl).x + 2 * pad + isz + gap + 6;
+    };
+    auto render_report_modal = [&](const char *pop_id) {
+        if (!ol_begin_modal(pop_id, 460.0f)) return;
+        float s = g_ol_u;
+        char rsub[48]; snprintf(rsub, sizeof rsub, "%s  (%s)", s_rep_target.name, s_rep_target.id);
+        bool x_closed = ol_modal_header("Report Lobby", OLC_CORAL_HI, rsub);
+        float cw = ImGui::GetContentRegionAvail().x;
+        ol_field_label("Select a reason");
         for (int r = 0; r < 5; r++) {
-            if (ImGui::RadioButton(k_rep_reasons[r], s_rep_reason == r)) s_rep_reason = r;
+            char rid[24]; snprintf(rid, sizeof rid, "##rp_opt_%d", r);
+            if (ol_radio_row(rid, k_rep_reasons[r], s_rep_reason == r, cw, 32 * s)) {
+                s_rep_reason = r; s_rep_err.clear();
+            }
+            if (r < 4) ImGui::Dummy(ImVec2(0, 3 * s));
         }
-        ImGui::Spacing();
-        if (ol_btn("##rp_go", "Submit Report", OL_FLAG, true, 200 * s, 46 * s, 1, s_rep_reason >= 0, s)) {
-            pthread_mutex_lock(&g_online_lock);
-            net_lobby_report(al_copy.id, (uint8_t)s_rep_reason);
-            pthread_mutex_unlock(&g_online_lock);
-            ImGui::CloseCurrentPopup();
+        if (!s_rep_err.empty()) {
+            ImGui::Dummy(ImVec2(0, 4 * s));
+            ol_font_scale_widgets();
+            ImGui::PushFont(LO_F_SMALL);
+            ImGui::TextColored(ImVec4(1.0f, 0.541f, 0.439f, 1.0f), "%s", s_rep_err.c_str());
+            ImGui::PopFont();
         }
-        ImGui::SameLine(0, 12 * s);
-        if (ol_btn("##rp_no", "Cancel", OL_CHECK, false, 160 * s, 46 * s, 0, true, s)) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("##ig_edit_modal", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.77f, 0.56f, 1.0f), "Edit Lobby");
-        ImGui::Spacing();
-        ImGui::SetNextItemWidth(420 * s);
-        ImGui::InputText("Lobby name (5-15)", s_ed_name, sizeof s_ed_name);
-        static const char *const k_types[] = { "Casual", "PvP", "Trade" };
-        ImGui::SetNextItemWidth(180 * s);
-        ImGui::Combo("Type", &s_ed_type, k_types, 3);
-        int min_p = pcount > 2 ? pcount : 2;
-        int max_cap = (s_ed_type == 2) ? 100 : (min_p > 5 ? min_p : 5);
-        if (s_ed_maxp < min_p) s_ed_maxp = min_p;
-        if (s_ed_maxp > max_cap) s_ed_maxp = max_cap;
-        ImGui::SetNextItemWidth(180 * s);
-        ImGui::SliderInt("Max players", &s_ed_maxp, min_p, max_cap);
-        ImGui::Checkbox("Private lobby", &s_ed_priv);
-        if (s_ed_priv) {
-            ImGui::SetNextItemWidth(420 * s);
-            ImGui::InputText("New password (blank = keep)", s_ed_pass, sizeof s_ed_pass, ImGuiInputTextFlags_Password);
-        }
-        bool tr = (s_ed_type == 2);
-        bool ffa_d = tr ? true : s_ed_ffa;
-        ImGui::BeginDisabled(tr);
-        if (ImGui::Checkbox(tr ? "Free for all (always on for Trade)" : "Free for all", &ffa_d) && !tr) s_ed_ffa = ffa_d;
-        ImGui::EndDisabled();
-        ImGui::Checkbox("Enforce Galaxy Star Rank", &s_ed_stars);
-        ImGui::Checkbox("Chat enabled", &s_ed_chat);
-        bool mic_d = tr ? false : s_ed_mic;
-        ImGui::BeginDisabled(tr);
-        if (ImGui::Checkbox(tr ? "Mic enabled (disabled for Trade)" : "Mic enabled", &mic_d) && !tr) s_ed_mic = mic_d;
-        ImGui::EndDisabled();
-        ImGui::SetNextItemWidth(140 * s);
-        ImGui::InputText("Level cap (1-100)", s_ed_lvl, sizeof s_ed_lvl, ImGuiInputTextFlags_CharsDecimal);
-        if (s_ed_err[0]) ImGui::TextColored(ImVec4(1.0f, 0.54f, 0.44f, 1.0f), "%s", s_ed_err);
-        ImGui::Spacing();
-        if (ol_btn("##ed_save", "Save Changes", OL_CHECK, true, 200 * s, 46 * s, 1, true, s)) {
-            size_t nl = strlen(s_ed_name);
-            int lcap = s_ed_lvl[0] ? atoi(s_ed_lvl) : 0;
-            if (nl < 5 || nl > 15) snprintf(s_ed_err, sizeof s_ed_err, "Lobby name must be 5 to 15 characters.");
-            else if (s_ed_lvl[0] && (lcap < 1 || lcap > 100)) snprintf(s_ed_err, sizeof s_ed_err, "Level cap must be 1 to 100.");
+        ImGui::Dummy(ImVec2(0, 12 * s));
+        float abw = (cw - 12 * s) * 0.5f;
+        if (ol_modal_btn("##rp_sub", "Submit Report", abw, 42 * s, true)) {
+            if (s_rep_reason < 0) s_rep_err = "Please select a reason.";
             else {
                 pthread_mutex_lock(&g_online_lock);
-                net_lobby_update(s_ed_name, (uint8_t)s_ed_type, (uint8_t)s_ed_maxp, s_ed_priv,
-                                 s_ed_priv ? s_ed_pass : "", tr ? true : s_ed_ffa,
-                                 (tr || s_ed_ffa) ? 0 : al_copy.mission_req, (uint8_t)lcap,
-                                 s_ed_stars, al_copy.star_req, s_ed_chat, !tr && s_ed_mic);
+                bool ok = net_lobby_report(s_rep_target.id, (uint8_t)s_rep_reason);
+                bool rerr = true;
+                const char *rs = ok ? NULL : net_lobby_status(&rerr);
+                if (!ok && rs && *rs) { s_status_msg = rs; s_status_err = true; net_lobby_clear_status(); }
+                else if (ok) { s_status_msg = std::string("Report submitted for \"") + s_rep_target.name + "\" (" + s_rep_target.id + ")"; s_status_err = false; }
                 pthread_mutex_unlock(&g_online_lock);
                 ImGui::CloseCurrentPopup();
             }
         }
         ImGui::SameLine(0, 12 * s);
-        if (ol_btn("##ed_no", "Cancel", OL_CHECK, false, 160 * s, 46 * s, 0, true, s)) {
-            pthread_mutex_lock(&g_online_lock);
-            net_lobby_cancel_edit();
-            pthread_mutex_unlock(&g_online_lock);
+        if (ol_modal_btn("##rp_can", "Cancel", abw, 42 * s, false) || x_closed ||
+            (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+            ImGui::CloseCurrentPopup();
+        ol_end_modal();
+    };
+    auto render_create_edit_modal = [&](const char *pop_id, bool is_edit) {
+        if (!ol_begin_modal(pop_id, 468.0f)) return;
+        float s = g_ol_u;
+        const char *hdr = is_edit ? (s_edit_from_promote ? "You are now Host \xE2\x80\x94 Review Settings" : "Edit Lobby") : "Create Lobby";
+        const char *sub = is_edit ? (s_edit_from_promote ? "Joins are paused until you save or cancel." : "Update lobby rules for incoming players.")
+                                  : "Visible to players on your local or virtual LAN.";
+        bool x_closed = ol_modal_header(hdr, OLC_CORAL_HI, sub, is_edit && s_edit_from_promote ? 19.0f : 24.0f);
+        float cw = ImGui::GetContentRegionAvail().x;
+        ol_field_label("Lobby name (5\xE2\x80\x93" "15 characters)");
+        ol_input_styled("##cr_name", s_cr_name, sizeof s_cr_name, 0, "e.g. Hisui Hangout", "Lobby name", cw, 40 * s);
+        ImGui::Dummy(ImVec2(0, 12 * s));
+
+        float gap_c = 12 * s;
+        float col1_w = 136 * s;
+        float col2_w = (cw - col1_w - gap_c * 2) * 0.5f;
+        float col3_w = cw - col1_w - col2_w - gap_c * 2;
+        int min_p = is_edit ? (pcount > 2 ? pcount : 2) : 2;
+        int vis_idx = s_cr_priv ? 1 : 0;
+
+        ImGui::BeginGroup();
+        if (s_cr_type == 2) {
+            ol_field_label("Max players (2\xE2\x80\x93" "100)");
+            if (s_cr_maxp < min_p) { s_cr_maxp = min_p; snprintf(s_cr_maxp_buf, sizeof s_cr_maxp_buf, "%d", s_cr_maxp); }
+            ol_stepper_editable("##cr_maxp_tr", &s_cr_maxp, s_cr_maxp_buf, sizeof s_cr_maxp_buf, min_p, 100, col1_w, 40 * s);
+        } else {
+            ol_field_label("Max players (2\xE2\x80\x93" "5)");
+            if (s_cr_maxp < min_p) s_cr_maxp = min_p;
+            int norm_cap = min_p > 5 ? min_p : 5;
+            if (s_cr_maxp > norm_cap) s_cr_maxp = norm_cap;
+            snprintf(s_cr_maxp_buf, sizeof s_cr_maxp_buf, "%d", s_cr_maxp);
+            ol_stepper("##cr_maxp", &s_cr_maxp, min_p, norm_cap, col1_w, 40 * s);
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(0, gap_c);
+        ImGui::BeginGroup();
+        ol_field_label("Type");
+        if (ol_dropdown("##cr_type", k_type_items, 3, &s_cr_type, col2_w, 40 * s)) {
+            int tcap = (s_cr_type == 2) ? 100 : (min_p > 5 ? min_p : 5);
+            if (s_cr_maxp > tcap) s_cr_maxp = tcap;
+            snprintf(s_cr_maxp_buf, sizeof s_cr_maxp_buf, "%d", s_cr_maxp);
+            s_cr_err.clear();
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(0, gap_c);
+        ImGui::BeginGroup();
+        ol_field_label("Visibility");
+        if (ol_dropdown("##cr_vis", k_vis_items, 2, &vis_idx, col3_w, 40 * s)) {
+            s_cr_priv = (vis_idx == 1);
+            if (!s_cr_priv) s_cr_pass[0] = 0;
+            s_cr_err.clear();
+        }
+        ImGui::EndGroup();
+
+        if (s_cr_priv) {
+            ImGui::Dummy(ImVec2(0, 12 * s));
+            ol_field_label(is_edit ? "Password (leave blank to keep current)" : "Password (required)");
+            ol_input_styled("##cr_pass", s_cr_pass, sizeof s_cr_pass, ImGuiInputTextFlags_Password,
+                            "Enter lobby password", "Password", cw, 40 * s);
+        }
+
+        ImGui::Dummy(ImVec2(0, 12 * s));
+        bool is_tr = (s_cr_type == 2);
+        bool ffa_d = is_tr ? true : s_cr_ffa;
+        ol_checkbox("##cr_ffa", is_tr ? "Free for all (always on for Trade)" : "Free for all (allow any main mission)", &ffa_d, is_tr);
+        if (!is_tr) s_cr_ffa = ffa_d;
+        ImGui::Dummy(ImVec2(0, 4 * s));
+        char star_lbl[64];
+        snprintf(star_lbl, sizeof star_lbl, "Enforce Galaxy Star Rank (max \xE2\x98\x85%u)", prof_rank);
+        ol_checkbox("##cr_stars", star_lbl, &s_cr_stars);
+        ImGui::Dummy(ImVec2(0, 4 * s));
+        ol_checkbox("##cr_chat", "Chat enabled", &s_cr_chat);
+        ImGui::Dummy(ImVec2(0, 4 * s));
+        bool mic_d = is_tr ? false : s_cr_mic;
+        ol_checkbox("##cr_mic", is_tr ? "Mic enabled (disabled for Trade)" : "Mic enabled", &mic_d, is_tr);
+        if (!is_tr) s_cr_mic = mic_d;
+
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        ol_field_label("Level cap (1\xE2\x80\x93" "100, optional)");
+        ol_input_styled("##cr_lvlcap", s_cr_lvl, sizeof s_cr_lvl, ImGuiInputTextFlags_CharsDecimal, "No cap", "Level cap", 148 * s, 40 * s);
+        ImGui::SameLine(0, 12 * s);
+        ImVec2 hp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddText(LO_F_SMALL, ol_fpx(12.5f),
+            ImVec2(hp.x, hp.y + (40 * s - ol_fpx(12.5f)) * 0.5f), OLC_MUTED, "Checks Party & Boxes");
+        ImGui::Dummy(ImVec2(140 * s, 0));
+
+        if (!s_cr_err.empty()) {
+            ImGui::Dummy(ImVec2(0, 6 * s));
+            ol_font_scale_widgets();
+            ImGui::PushFont(LO_F_SMALL);
+            ImGui::TextColored(ImVec4(1.0f, 0.541f, 0.439f, 1.0f), "%s", s_cr_err.c_str());
+            ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(0, 14 * s));
+        float abw = (cw - 12 * s) * 0.5f;
+        if (ol_modal_btn("##cr_submit", is_edit ? "Save Changes" : "Create Lobby", abw, 44 * s, true)) {
+            std::string nm = ol_trim(s_cr_name), pw = ol_trim(s_cr_pass), lc = ol_trim(s_cr_lvl);
+            int parsed_cap = 0; bool bad_cap = false;
+            if (!lc.empty()) {
+                for (char c : lc) if (c < '0' || c > '9') bad_cap = true;
+                if (!bad_cap) { parsed_cap = atoi(lc.c_str()); if (parsed_cap < 1 || parsed_cap > 100) bad_cap = true; }
+            }
+            int eff_max_p = s_cr_maxp; bool bad_maxp = false;
+            if (is_tr) {
+                std::string mps = ol_trim(s_cr_maxp_buf);
+                if (mps.empty()) bad_maxp = true;
+                for (char c : mps) if (c < '0' || c > '9') bad_maxp = true;
+                if (!bad_maxp) { eff_max_p = atoi(mps.c_str()); if (eff_max_p < min_p || eff_max_p > 100) bad_maxp = true; }
+            }
+            if (nm.size() < 5 || nm.size() > 15) s_cr_err = "Lobby name must be 5 to 15 characters.";
+            else if (bad_maxp) {
+                char em[80]; snprintf(em, sizeof em, "Max players must be a whole number from %d to 100.", min_p);
+                s_cr_err = em;
+            } else if (!is_edit && s_cr_priv && pw.empty()) s_cr_err = "Password is required for private lobbies.";
+            else if (bad_cap) s_cr_err = "Level cap must be a whole number from 1 to 100.";
+            else {
+                s_cr_maxp = eff_max_p;
+                bool ffa = is_tr ? true : s_cr_ffa;
+                uint8_t mreq = ffa ? 0 : prof_mission;
+                bool eff_mic = !is_tr && s_cr_mic;
+                pthread_mutex_lock(&g_online_lock);
+                if (is_edit) {
+                    net_lobby_update(nm.c_str(), (uint8_t)s_cr_type, (uint8_t)s_cr_maxp, s_cr_priv,
+                                     s_cr_priv ? pw.c_str() : "", ffa, mreq, (uint8_t)parsed_cap, s_cr_stars,
+                                     prof_rank, s_cr_chat, eff_mic);
+                    s_edit_from_promote = false;
+                } else {
+                    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+                    uint64_t seed = SDL_GetTicksNS() ^ ((uint64_t)prof_tid * 2654435761ull);
+                    char id[7]; for (int k = 0; k < 6; k++) { seed = seed * 6364136223846793005ull + 1; id[k] = alpha[(seed >> 32) % 32]; } id[6] = 0;
+                    net_lobby_create(id, nm.c_str(), prof_name, prof_tid, (uint8_t)s_cr_type,
+                                     (uint8_t)s_cr_maxp, s_cr_priv, s_cr_priv ? pw.c_str() : "",
+                                     ffa, mreq, (uint8_t)parsed_cap, s_cr_stars, prof_rank, s_cr_chat, eff_mic);
+                }
+                pthread_mutex_unlock(&g_online_lock);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine(0, 12 * s);
+        if (ol_modal_btn("##cr_cancel", "Cancel", abw, 44 * s, false) || x_closed ||
+            (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+            if (is_edit) {
+                pthread_mutex_lock(&g_online_lock); net_lobby_cancel_edit(); pthread_mutex_unlock(&g_online_lock);
+                s_edit_from_promote = false;
+            }
             ImGui::CloseCurrentPopup();
         }
-        ImGui::EndPopup();
+        ol_end_modal();
+    };
+
+    // ---- Save Gate (matches launcher 1:1)
+    if (!prof_has || !prof_elig || !prof_valid) {
+        ol_text(dl, LO_F_H1, 34, x, y + 2, OLC_TEXT, "Online Multiplayer");
+        float area_y = y + 66, area_h = H_ - area_y;
+        const char *t_msg = !prof_has ? "No save data found"
+                          : !prof_elig ? "Complete the tutorial to unlock Online"
+                                       : "Save verification failed";
+        char s_msg[256];
+        if (!prof_has) snprintf(s_msg, sizeof s_msg, "Start Pok\xC3\xA9mon Legends: Arceus and save your game before using Online Multiplayer.");
+        else if (!prof_elig) snprintf(s_msg, sizeof s_msg, "You need at least 1 Pok\xC3\xA9mon in your party and to officially join the Galaxy Team (no star required).");
+        else snprintf(s_msg, sizeof s_msg, "Your save file did not pass integrity and Pok\xC3\xA9mon legality checks.\n%s",
+                      prof_err[0] ? prof_err : "Invalid save or illegal Pok\xC3\xA9mon detected.");
+        ImVec2 tsz = ol_tsz(LO_F_H2, 22, t_msg);
+        ImVec2 ssz = ol_tsz(LO_F_BODY, 14, s_msg, w - 120);
+        float block_h = tsz.y + 12 + ssz.y + 52;
+        float cy0 = area_y + (area_h - block_h) / 2.0f;
+        ol_text(dl, LO_F_H2, 22, x + (w - tsz.x) / 2.0f, cy0, OLC_TEXT, t_msg);
+        ol_text(dl, LO_F_BODY, 14, x + (w - ssz.x) / 2.0f, cy0 + tsz.y + 12, OLC_MUTED, s_msg, w - 120);
+        if (ol_button_u("##ol_rescan", "Check again", x + (w - 150) / 2.0f, cy0 + tsz.y + 12 + ssz.y + 18, 150, 38,
+                        OLB_SECONDARY, true, OL_REFRESH, LO_F_LABEL, 13)) {
+            pthread_mutex_lock(&g_online_lock); launcher_online_rescan_profile(); pthread_mutex_unlock(&g_online_lock);
+        }
+        return;
     }
 
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
+    if (has_al) {
+        // ---- Active Lobby View (1:1 copy of launcher)
+        int alt = al_copy.type;
+        ImVec2 ts = ol_text(dl, LO_F_H1, 34, x, y + 2, OLC_TEXT, al_copy.name);
+        const char *tl = ltype_lbl(alt);
+        ImVec2 tsz = ol_tsz(LO_F_LABEL, 13, tl);
+        float cw_b = tsz.x + 24;
+        dl->AddRectFilled(ol_P(x + ts.x + 14, y + ts.y / 2 - 11), ol_P(x + ts.x + 14 + cw_b, y + ts.y / 2 + 15),
+                          ltype_bg(alt), 13 * u);
+        ol_text(dl, LO_F_LABEL, 13, x + ts.x + 26, y + ts.y / 2 + 2 - tsz.y / 2, ltype_fg(alt), tl);
+
+        float bw_rep = fmaxf(108, btn_w("Report", 14, 40));
+        float bw_exit = fmaxf(92, btn_w("Exit", 14, 40));
+        float bw_edit = fmaxf(90, btn_w("Edit", 14, 40));
+        float rx = x + w;
+        if (!am_host && !has_reported) {
+            rx -= bw_rep;
+            if (ol_button_u("##al_report", "Report", rx, y + 3, bw_rep, 40, OLB_SECONDARY, true, OL_FLAG, LO_F_LABEL, 14)) {
+                s_rep_target = al_copy; s_rep_reason = -1; s_rep_err.clear(); s_open_report = true;
+            }
+            rx -= 8;
+        }
+        rx -= bw_exit;
+        if (ol_button_u("##al_exit", "Exit", rx, y + 3, bw_exit, 40, OLB_DANGER, true, OL_EXIT, LO_F_LABEL, 14))
+            s_open_exit = true;
+        if (am_host) {
+            rx -= bw_edit + 8;
+            if (ol_button_u("##al_edit", "Edit", rx, y + 3, bw_edit, 40, OLB_SECONDARY, true, OL_EDIT, LO_F_LABEL, 14)) {
+                load_edit(al_copy); s_edit_from_promote = false; s_open_edit = true;
+            }
+        }
+
+        float status_h = 26.0f;
+        float body_y = y + 66, right_w = fmaxf(320.0f, w * 0.34f), gap_col = 20.0f;
+        float players_w = w - right_w - gap_col, body_h = H_ - status_h - 6 - body_y;
+
+        // Players panel
+        ol_panel_u(dl, x, body_y, players_w, body_h, OLC_PANEL, OLC_LINE, 14);
+        ImVec2 ph = ol_text(dl, LO_F_H2, 22, x + 24, body_y + 20, OLC_TEXT, "Players");
+        char pcnt[32]; snprintf(pcnt, sizeof pcnt, "%d/%u", pcount, al_copy.max_players);
+        float picon_x = x + 24 + ph.x + 16, picon_y = body_y + 20 + ph.y / 2;
+        ol_icon_u(dl, OL_USERS, picon_x + 8, picon_y, 18, OLC_LILAC);
+        ImVec2 pc_sz = ol_text(dl, LO_F_LABEL, 15, picon_x + 24, picon_y - ol_tsz(LO_F_LABEL, 15, "A").y / 2, OLC_SOFT, pcnt);
+        char rbadge[96] = "";
+        size_t rpos = 0;
+        if (alt == 2) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "FFA");
+        else if (al_copy.free_for_all || al_copy.mission_req == 0) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "Free for all");
+        else rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, "Mission %u", al_copy.mission_req);
+        if (al_copy.level_cap > 0) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, " \xC2\xB7 Lv.%u", al_copy.level_cap);
+        if (al_copy.enforce_stars) rpos += snprintf(rbadge + rpos, sizeof rbadge - rpos, " \xC2\xB7 \xE2\x98\x85%u", al_copy.star_req);
+        ImVec2 rb_sz = ol_tsz(LO_F_LABEL, 12, rbadge);
+        float rbx = picon_x + 24 + pc_sz.x + 14;
+        dl->AddRectFilled(ol_P(rbx, picon_y - 11), ol_P(rbx + rb_sz.x + 20, picon_y + 11), IM_COL32(189, 174, 255, 36), 11 * u);
+        ol_text(dl, LO_F_LABEL, 12, rbx + 10, picon_y - rb_sz.y / 2, OLC_LILAC, rbadge);
+
+        bool voice_ok = (alt != 2) && al_copy.mic_enabled;
+        if (voice_ok) {
+            float vrx = x + players_w - 20 - 34, vry = body_y + 20 + ph.y / 2 - 16;
+            bool mic_on_ui = g_settings.mic_enabled && !self_muted;
+            if (ol_button_u("##al_mictog", "", vrx, vry, 34, 32,
+                            mic_on_ui ? (self_spk ? OLB_PRIMARY : OLB_SECONDARY) : OLB_DANGER, !self_muted,
+                            mic_on_ui ? OL_MIC : OL_MIC_OFF, LO_F_LABEL, 15)) {
+                g_settings.mic_enabled = !g_settings.mic_enabled; settings_save();
+            }
+            if (ImGui::IsItemHovered()) {
+                if (self_muted) ol_mini_tooltip("Muted by host");
+                else {
+                    const char *mkn = SDL_GetScancodeName((SDL_Scancode)g_settings.mic_toggle_key);
+                    char mtip[64]; snprintf(mtip, sizeof mtip, "%s (%s)", g_settings.mic_enabled ? "Mute mic" : "Unmute mic", (mkn && *mkn) ? mkn : "M");
+                    ol_mini_tooltip(mtip);
+                }
+            }
+        }
+
+        float prh = 48, list_px = x + 20, list_py = body_y + 66, list_pw = players_w - 40, list_ph = body_h - 84;
+        float total_list_h = pcount * (prh + 8) - 8;
+        float row_w = total_list_h > list_ph ? list_pw - 12 : list_pw - 2;
+        int order[NET_LOBBY_MAX_PLAYERS];
+        for (int i = 0; i < pcount; i++) order[i] = i;
+        int host_pos = -1;
+        for (int i = 0; i < pcount; i++) if (plist[i].is_host) host_pos = i;
+        if (host_pos >= 0 && host_pos != pcount - 1) {
+            for (int i = host_pos; i < pcount - 1; i++) order[i] = order[i + 1];
+            order[pcount - 1] = host_pos;
+        }
+        // Smooth vertical slide animation when Host transfers (matches launcher.mm)
+        static std::unordered_map<uint64_t, float> s_ig_row_y;
+        static std::unordered_map<uint64_t, double> s_ig_host_glow;
+        static std::unordered_map<uint64_t, bool> s_ig_was_host;
+        float dt = ImGui::GetIO().DeltaTime;
+        if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
+        float ease = 1.0f - expf(-dt * 14.0f);
+        double now_sec = ImGui::GetTime();
+        int kick_idx = -1, ban_idx = -1, host_idx = -1, mute_idx = -1;
+        uint64_t dm_open_uid = 0, block_uid = 0;
+        char dm_open_name[16] = "", block_name[16] = "";
+        const char *icon_tip = NULL;
+        ImVec2 tip_p0(0, 0), tip_p1(0, 0);
+        auto set_icon_tip = [&](const char *t) {
+            icon_tip = t;
+            tip_p0 = ImGui::GetItemRectMin();
+            tip_p1 = ImGui::GetItemRectMax();
+        };
+
+        ImGui::SetCursorScreenPos(ol_P(list_px, list_py));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.11f, 0.09f, 0.19f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.33f, 0.52f, 0.72f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.54f, 0.44f, 0.80f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * u);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * u);
+        ImGui::BeginChild("##ol_ig_players", ol_S(list_pw, list_ph), 0, ImGuiWindowFlags_None);
+        ImDrawList *pdl = ImGui::GetWindowDrawList();
+        ImVec2 save_o = g_ol_o;
+        g_ol_o = ImGui::GetCursorScreenPos();
+        for (int oi = 0; oi < pcount; oi++) {
+            int pi = order[oi];
+            const NetLobbyPlayer &pl = plist[pi];
+            float target_y = pi * (prh + 8);
+            if (!s_ig_row_y.count(pl.uid)) s_ig_row_y[pl.uid] = target_y;
+            float &cur_y = s_ig_row_y[pl.uid];
+            cur_y += (target_y - cur_y) * ease;
+            if (fabsf(target_y - cur_y) < 0.4f) cur_y = target_y;
+            if (pl.is_host && !s_ig_was_host[pl.uid]) s_ig_host_glow[pl.uid] = now_sec + 0.9;
+            s_ig_was_host[pl.uid] = pl.is_host;
+            float py = cur_y;
+            float glow = 0.0f;
+            if (s_ig_host_glow.count(pl.uid) && now_sec < s_ig_host_glow[pl.uid])
+                glow = (float)((s_ig_host_glow[pl.uid] - now_sec) / 0.9);
+            ImU32 rbg = glow > 0 ? IM_COL32(255, 137, 111, (int)(16 + 44 * glow)) : IM_COL32(255, 255, 255, 13);
+            ImU32 rbd = glow > 0 ? IM_COL32(255, 152, 128, (int)(120 + 130 * glow)) : OLC_LINE;
+            ol_panel_u(pdl, 0, py, row_w, prh, rbg, rbd, 10);
+            if (voice_ok && peer_spk[pi])
+                pdl->AddCircleFilled(ol_P(10, py + prh / 2), 4.0f * u, OLC_GREEN, 12);
+            ImVec2 nsz = ol_text(pdl, LO_F_LABEL, 15, 18, py + (prh - ol_tsz(LO_F_LABEL, 15, "A").y) / 2, OLC_TEXT, pl.name);
+            float tag_x = 18 + nsz.x + 10;
+            auto draw_tag = [&](const char *txt, ImU32 bgc, ImU32 fgc, float h_u, float f_u) {
+                ImVec2 sz = ol_tsz(LO_F_LABEL, f_u, txt);
+                float tw = sz.x + 16;
+                pdl->AddRectFilled(ol_P(tag_x, py + (prh - h_u) / 2), ol_P(tag_x + tw, py + (prh + h_u) / 2), bgc, (h_u * 0.5f) * u);
+                ol_text(pdl, LO_F_LABEL, f_u, tag_x + 8, py + (prh - sz.y) / 2, fgc, txt);
+                tag_x += tw + 6;
+            };
+            if (pl.is_host) draw_tag("Host", IM_COL32(255, 137, 111, 44), OLC_CORAL_HI, 22, 12);
+            if (pl.is_self) draw_tag("You", IM_COL32(127, 230, 224, 38), IM_COL32(127, 230, 224, 255), 22, 12);
+            if (pl.mic_muted) draw_tag("Muted", IM_COL32(255, 137, 111, 38), OLC_CORAL_HI, 20, 11);
+            if (peer_blk[pi]) draw_tag("Blocked", IM_COL32(255, 116, 120, 38), OLC_RED, 20, 11);
+            if (!pl.is_self) {
+                ImGui::PushID(1000 + pi);
+                const float bw_i = 34, bh_i = 32, bgap = 6;
+                float bx = row_w - 12 - bw_i, by = py + (prh - bh_i) / 2;
+                if (am_host && !pl.is_host) {
+                    if (ol_button_u("##ban", "", bx, by, bw_i, bh_i, OLB_DANGER, true, OL_BAN, LO_F_LABEL, 16)) ban_idx = pi;
+                    if (ImGui::IsItemHovered()) set_icon_tip("Ban");
+                    bx -= bw_i + bgap;
+                    if (ol_button_u("##kick", "", bx, by, bw_i, bh_i, OLB_SECONDARY, true, OL_KICK, LO_F_LABEL, 16)) kick_idx = pi;
+                    if (ImGui::IsItemHovered()) set_icon_tip("Kick");
+                    bx -= bw_i + bgap;
+                    if (ol_button_u("##blk", "", bx, by, bw_i, bh_i, peer_blk[pi] ? OLB_DANGER : OLB_SECONDARY, true, OL_BLOCK, LO_F_LABEL, 16)) {
+                        block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
+                    }
+                    if (ImGui::IsItemHovered()) set_icon_tip(peer_blk[pi] ? "Unblock" : "Block chat & mic");
+                    bx -= bw_i + bgap;
+                    if (voice_ok) {
+                        if (ol_button_u("##fmute", "", bx, by, bw_i, bh_i, pl.mic_muted ? OLB_DANGER : OLB_SECONDARY, true,
+                                        pl.mic_muted ? OL_MIC_OFF : OL_MIC, LO_F_LABEL, 15)) mute_idx = pi;
+                        if (ImGui::IsItemHovered()) set_icon_tip(pl.mic_muted ? "Unmute mic" : "Force mute mic");
+                        bx -= bw_i + bgap;
+                    }
+                    if (ol_button_u("##mkh", "", bx, by, bw_i, bh_i, OLB_SECONDARY, true, OL_CROWN, LO_F_LABEL, 16)) host_idx = pi;
+                    if (ImGui::IsItemHovered()) set_icon_tip("Make Host");
+                    bx -= bw_i + bgap;
+                    if (ol_button_u("##dm", "", bx, by, bw_i, bh_i, OLB_SECONDARY, true, OL_CHAT, LO_F_LABEL, 16)) {
+                        dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
+                    }
+                    if (ImGui::IsItemHovered()) set_icon_tip("Chat");
+                } else {
+                    if (ol_button_u("##blk", "", bx, by, bw_i, bh_i, peer_blk[pi] ? OLB_DANGER : OLB_SECONDARY, true, OL_BLOCK, LO_F_LABEL, 16)) {
+                        block_uid = pl.uid; snprintf(block_name, sizeof block_name, "%s", pl.name);
+                    }
+                    if (ImGui::IsItemHovered()) set_icon_tip(peer_blk[pi] ? "Unblock" : "Block chat & mic");
+                    bx -= bw_i + bgap;
+                    if (ol_button_u("##dm", "", bx, by, bw_i, bh_i, OLB_SECONDARY, true, OL_CHAT, LO_F_LABEL, 16)) {
+                        dm_open_uid = pl.uid; snprintf(dm_open_name, sizeof dm_open_name, "%s", pl.name);
+                    }
+                    if (ImGui::IsItemHovered()) set_icon_tip("Chat");
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::SetCursorScreenPos(ol_P(0, total_list_h > 0 ? total_list_h : 1));
+        ImGui::Dummy(ol_S(row_w, 4));
+        g_ol_o = save_o;
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(5);
+        if (icon_tip) ol_mini_tooltip(icon_tip, &tip_p0, &tip_p1);
+        if (dm_open_uid || block_uid || mute_idx >= 0 || host_idx >= 0 || kick_idx >= 0 || ban_idx >= 0) {
+            pthread_mutex_lock(&g_online_lock);
+            if (dm_open_uid) { if (net_lobby_open_dm(dm_open_uid, dm_open_name)) s_active_dm_uid = dm_open_uid; }
+            else if (block_uid) { net_lobby_toggle_block(block_uid, block_name); if (s_active_dm_uid == block_uid) s_active_dm_uid = 0; }
+            else if (mute_idx >= 0) net_lobby_toggle_mic_mute(mute_idx);
+            else if (host_idx >= 0) net_lobby_make_host(host_idx);
+            else if (kick_idx >= 0) net_lobby_kick(kick_idx);
+            else if (ban_idx >= 0) net_lobby_ban(ban_idx);
+            pthread_mutex_unlock(&g_online_lock);
+        }
+
+        // Right top: Lobby ID box
+        float ix = x + players_w + gap_col;
+        float id_h = al_copy.is_private ? 136.0f : 112.0f;
+        ol_panel_u(dl, ix, body_y, right_w, id_h, OLC_PANEL, OLC_LINE, 14);
+        ol_text(dl, LO_F_SMALL, 12, ix + 22, body_y + 18, OLC_LILAC, "LOBBY ID");
+        ol_text(dl, LO_F_H2, 26, ix + 22, body_y + 42, OLC_TEXT, al_copy.id);
+        bool id_copied = (!s_active_copied_id.empty() && s_active_copied_id == al_copy.id && now < s_active_copied_until);
+        if (ol_button_u("##al_copy_id", "", ix + right_w - 22 - 38, body_y + 40, 38, 38, OLB_SECONDARY, true,
+                        id_copied ? OL_CHECK : OL_COPY, LO_F_LABEL, 14)) {
+            SDL_SetClipboardText(al_copy.id);
+            s_active_copied_id = al_copy.id; s_active_copied_until = now + 2.0;
+        }
+        if (al_copy.is_private) {
+            ol_icon_u(dl, OL_LOCK, ix + 30, body_y + 104, 15, OLC_CORAL_HI);
+            ol_text(dl, LO_F_BODY, 13, ix + 44, body_y + 104 - ol_tsz(LO_F_BODY, 13, "A").y / 2, OLC_SOFT, "Private lobby");
+        }
+
+        // Right bottom: Chat card (bottom matches Players card)
+        float chat_y = body_y + id_h + 16.0f;
+        float chat_h = (body_y + body_h) - chat_y;
+        ol_panel_u(dl, ix, chat_y, right_w, chat_h, OLC_PANEL, OLC_LINE, 14);
+        if (dm_count == 0) {
+            ImVec2 ch_t = ol_text(dl, LO_F_H2, 18, ix + 20, chat_y + 14, OLC_TEXT, "Chat");
+            float lock_x = ix + 20 + ch_t.x + 12;
+            ol_icon_u(dl, OL_LOCK, lock_x + 6, chat_y + 14 + ch_t.y / 2, 13, OLC_GREEN);
+            ol_text(dl, LO_F_SMALL, 11, lock_x + 18, chat_y + 14 + ch_t.y / 2 - ol_tsz(LO_F_SMALL, 11, "E").y / 2, OLC_GREEN, "Encrypted");
+        } else {
+            ImGui::SetCursorScreenPos(ol_P(ix + 14, chat_y + 12));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+            ImGui::BeginChild("##ol_ig_ctabs", ol_S(right_w - 28, 30), 0,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ol_font_scale_widgets();
+            if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+                float mw = ImGui::GetIO().MouseWheel;
+                float mwh = ImGui::GetIO().MouseWheelH;
+                if (mw != 0.0f || mwh != 0.0f) {
+                    float next_x = ImGui::GetScrollX() + (mwh != 0.0f ? -mwh : -mw) * 48.0f * u;
+                    float max_x = ImGui::GetScrollMaxX();
+                    if (next_x < 0.0f) next_x = 0.0f;
+                    if (next_x > max_x) next_x = max_x;
+                    ImGui::SetScrollX(next_x);
+                }
+            }
+            ImDrawList *tdl = ImGui::GetWindowDrawList();
+            uint64_t close_dm = 0;
+            auto draw_ctab = [&](const char *tid, const char *lbl, bool act, int unread, bool closable, bool *closed) {
+                ImVec2 p0 = ImGui::GetCursorScreenPos();
+                ImVec2 lsz = ol_calc(LO_F_LABEL, 12.5f, lbl);
+                float tw = lsz.x + (closable ? 36.0f : 20.0f) * u + (unread > 0 && !act ? 10.0f * u : 0.0f);
+                float th = 26.0f * u;
+                ImVec2 p1(p0.x + tw, p0.y + th);
+                bool click = ImGui::InvisibleButton(tid, ImVec2(tw - (closable ? 18 * u : 0), th));
+                bool hot = ImGui::IsItemHovered();
+                if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                tdl->AddRectFilled(p0, p1, act ? IM_COL32(255, 137, 111, 44) : hot ? IM_COL32(255, 255, 255, 22) : IM_COL32(255, 255, 255, 10), 7 * u);
+                if (act) tdl->AddRect(p0, p1, IM_COL32(255, 137, 111, 140), 7 * u, 0, 1.0f * u);
+                tdl->AddText(LO_F_LABEL, ol_fpx(12.5f), ImVec2(p0.x + 10 * u, p0.y + (th - lsz.y) * 0.5f), act ? OLC_CORAL_HI : OLC_SOFT, lbl);
+                if (unread > 0 && !act) tdl->AddCircleFilled(ImVec2(p0.x + 10 * u + lsz.x + 7 * u, p0.y + th * 0.5f), 3.4f * u, OLC_CORAL, 12);
+                if (closable && closed) {
+                    char cid[32]; snprintf(cid, sizeof cid, "%s_x", tid);
+                    ImGui::SetCursorScreenPos(ImVec2(p1.x - 19 * u, p0.y));
+                    *closed = ImGui::InvisibleButton(cid, ImVec2(19 * u, th));
+                    bool xh = ImGui::IsItemHovered();
+                    if (xh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    ol_icon(tdl, OL_CLOSE, ImVec2(p1.x - 9.5f * u, p0.y + th * 0.5f), 9.5f * u, xh ? OLC_RED : OLC_MUTED);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(p1.x + 6 * u, p0.y));
+                return click;
+            };
+            if (draw_ctab("##ct_pub", "Public", s_active_dm_uid == 0, s_pub_unread ? 1 : 0, false, NULL)) s_active_dm_uid = 0;
+            for (int ti = 0; ti < dm_count; ti++) {
+                char tid[24]; snprintf(tid, sizeof tid, "##ct_dm_%d", ti);
+                bool cl = false;
+                if (draw_ctab(tid, dm_tabs[ti].peer_name, s_active_dm_uid == dm_tabs[ti].peer_uid, dm_tabs[ti].unread, true, &cl))
+                    s_active_dm_uid = dm_tabs[ti].peer_uid;
+                if (cl) close_dm = dm_tabs[ti].peer_uid;
+            }
+            ImGui::Dummy(ImVec2(1, 1));
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            if (close_dm) {
+                pthread_mutex_lock(&g_online_lock); net_lobby_close_dm(close_dm); pthread_mutex_unlock(&g_online_lock);
+                if (s_active_dm_uid == close_dm) s_active_dm_uid = 0;
+            }
+        }
+        dl->AddLine(ol_P(ix + 16, chat_y + 46), ol_P(ix + right_w - 16, chat_y + 46), OLC_LINE, 1.0f * u);
+        char active_dm_name[16] = "";
+        for (int ti = 0; ti < dm_count; ti++)
+            if (dm_tabs[ti].peer_uid == s_active_dm_uid) snprintf(active_dm_name, sizeof active_dm_name, "%s", dm_tabs[ti].peer_name);
+        float msgs_y = chat_y + 52, msgs_h = chat_h - 52 - 56;
+        ImGui::SetCursorScreenPos(ol_P(ix + 14, msgs_y));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.11f, 0.09f, 0.19f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.33f, 0.52f, 0.72f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.54f, 0.44f, 0.80f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * u);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * u);
+        ImGui::BeginChild("##ol_ig_msgs", ol_S(right_w - 28, msgs_h), 0, ImGuiWindowFlags_None);
+        ol_font_scale_widgets();
+        ImGui::PushFont(LO_F_BODY);
+        ImGui::PushTextWrapPos(0.0f);
+        if (s_active_dm_uid != 0 && ccount == 0)
+            ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "Private encrypted chat with %s.", active_dm_name);
+        for (int i = 0; i < ccount; i++) {
+            if (chat[i].is_system) {
+                ImGui::TextColored(ImVec4(0.725f, 0.682f, 0.800f, 1.0f), "%s", chat[i].text);
+            } else {
+                ImVec4 nc = chat[i].is_self ? ImVec4(1.0f, 0.776f, 0.561f, 1.0f) : ImVec4(0.741f, 0.682f, 1.0f, 1.0f);
+                ImGui::TextColored(nc, "%s:", chat[i].sender);
+                ImGui::SameLine(0, 5 * u);
+                ImGui::TextWrapped("%s", chat[i].text);
+            }
+            ImGui::Dummy(ImVec2(0, 2 * u));
+        }
+        ImGui::PopTextWrapPos();
+        if (ccount > s_last_chat_cnt || s_last_dm_tab != s_active_dm_uid) ImGui::SetScrollHereY(1.0f);
+        s_last_chat_cnt = ccount; s_last_dm_tab = s_active_dm_uid;
+        ImGui::PopFont();
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(5);
+
+        bool dm_blocked = false;
+        if (s_active_dm_uid != 0) {
+            pthread_mutex_lock(&g_online_lock); dm_blocked = net_lobby_is_blocked(s_active_dm_uid); pthread_mutex_unlock(&g_online_lock);
+        }
+        bool chat_on = al_copy.chat_enabled && (s_active_dm_uid == 0 || !dm_blocked);
+        char dm_hint[48]; snprintf(dm_hint, sizeof dm_hint, "Message %s...", active_dm_name[0] ? active_dm_name : "player");
+        float iy = chat_y + chat_h - 46, in_w = chat_on ? (right_w - 28 - 46) : (right_w - 28);
+        ImGui::SetCursorScreenPos(ol_P(ix + 14, iy));
+        ImGui::BeginDisabled(!chat_on);
+        bool enter_send = ol_input_styled("##ol_ig_chatin", s_chat_in, sizeof s_chat_in, ImGuiInputTextFlags_EnterReturnsTrue,
+                                          !al_copy.chat_enabled ? "Chat is disabled by host"
+                                          : !chat_on ? "Player is blocked"
+                                          : s_active_dm_uid == 0 ? "Type a message..." : dm_hint,
+                                          "Chat", in_w * u, 36 * u);
+        ImGui::EndDisabled();
+        bool do_send = chat_on && enter_send;
+        if (chat_on && ol_button_u("##ol_ig_send", "", ix + 14 + in_w + 8, iy, 38, 36, OLB_PRIMARY, true, OL_SEND, LO_F_LABEL, 14))
+            do_send = true;
+        if (do_send && s_chat_in[0]) {
+            pthread_mutex_lock(&g_online_lock);
+            bool ok = (s_active_dm_uid == 0) ? net_lobby_send_chat(s_chat_in) : net_lobby_send_dm(s_active_dm_uid, s_chat_in);
+            pthread_mutex_unlock(&g_online_lock);
+            if (ok) s_chat_in[0] = 0;
+        }
+        {
+            char sbuf[256];
+            ImU32 scol = s_status_msg.empty() ? OLC_GREEN : (s_status_err ? OLC_RED : OLC_GREEN);
+            if (s_status_msg.empty()) snprintf(sbuf, sizeof sbuf, "In lobby: %s (%s) \xC2\xB7 Encrypted chat", al_copy.name, al_copy.id);
+            else snprintf(sbuf, sizeof sbuf, "%s", s_status_msg.c_str());
+            float sy_b = H_ - status_h + 6;
+            dl->AddCircleFilled(ol_P(x + 6, sy_b + 8), 3.8f * u, scol, 12);
+            ol_text(dl, LO_F_BODY, 13, x + 16, sy_b, scol == OLC_GREEN ? OLC_SOFT : OLC_RED, sbuf);
+        }
+
+        if (s_open_edit) { ImGui::OpenPopup("##ig_edit_pop"); s_open_edit = false; }
+        if (s_open_exit) { ImGui::OpenPopup("##ig_exit_pop"); s_open_exit = false; }
+        if (s_open_report) { ImGui::OpenPopup("##ig_rep_pop"); s_open_report = false; }
+        render_create_edit_modal("##ig_edit_pop", true);
+        render_report_modal("##ig_rep_pop");
+        if (ol_begin_modal("##ig_exit_pop", 420.0f)) {
+            float s = g_ol_u;
+            bool x_closed = ol_modal_header("Leave Lobby?", OLC_CORAL_HI, NULL);
+            float cw = ImGui::GetContentRegionAvail().x;
+            ol_font_scale_widgets();
+            ImGui::PushFont(LO_F_BODY);
+            ImGui::TextWrapped("Are you sure you want to leave \"%s\"?", al_copy.name);
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, 14 * s));
+            float abw = (cw - 12 * s) * 0.5f;
+            if (ol_modal_btn("##ex_yes", "Leave", abw, 42 * s, true)) {
+                std::string left_name = al_copy.name, left_id = al_copy.id;
+                pthread_mutex_lock(&g_online_lock); net_lobby_leave(); pthread_mutex_unlock(&g_online_lock);
+                s_status_msg = "Left lobby \"" + left_name + "\" (" + left_id + ")";
+                s_status_err = false;
+                s_active_dm_uid = 0; ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine(0, 12 * s);
+            if (ol_modal_btn("##ex_no", "Cancel", abw, 42 * s, false) || x_closed ||
+                (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+                ImGui::CloseCurrentPopup();
+            ol_end_modal();
+        }
+        return;
+    }
+
+    // ---- Lobby Browser Listing (1:1 copy of launcher)
+    std::vector<int> filtered;
+    std::string fid_q = ol_trim(s_fid);
+    for (char &c : fid_q) if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    int flv = atoi(s_flvl); if (flv < 1 || flv > 100) flv = 0;
+    for (int i = 0; i < raw_count; i++) {
+        const NetLobbyInfo &l = raw_lobbies[i];
+        bool blk = false;
+        for (const auto &b : s_blocked_ids) if (b == l.id) { blk = true; break; }
+        if (blk) continue;
+        if (s_ftype >= 0 && l.type != s_ftype) continue;
+        if (s_fvis == 0 && l.is_private) continue;
+        if (s_fvis == 1 && !l.is_private) continue;
+        if (!fid_q.empty() && strstr(l.id, fid_q.c_str()) == NULL) continue;
+        if (s_fmission > 0) {
+            int lm = (l.type == 2 || l.free_for_all) ? 0 : l.mission_req;
+            if (lm > s_fmission) continue;
+        }
+        if (s_frank >= 0 && l.star_req > s_frank) continue;
+        if (flv > 0 && (l.level_cap == 0 || l.level_cap > flv)) continue;
+        if (s_fchat && !l.chat_enabled) continue;
+        if (s_fmic && (l.type == 2 || !l.mic_enabled)) continue;
+        filtered.push_back(i);
+    }
+    if (s_fmission > 0 || s_frank >= 0 || flv > 0) {
+        std::stable_sort(filtered.begin(), filtered.end(), [&](int a, int b) {
+            const NetLobbyInfo &la = raw_lobbies[a], &lb = raw_lobbies[b];
+            if (s_fmission > 0) {
+                int ma = (la.type == 2 || la.free_for_all) ? 0 : (int)la.mission_req;
+                int mb = (lb.type == 2 || lb.free_for_all) ? 0 : (int)lb.mission_req;
+                if (ma != mb) return ma > mb;
+            }
+            if (s_frank >= 0 && la.star_req != lb.star_req) return la.star_req > lb.star_req;
+            if (flv > 0 && la.level_cap != lb.level_cap) return la.level_cap > lb.level_cap;
+            return false;
+        });
+    }
+    int total = (int)filtered.size();
+    int total_pages = (total + 9) / 10; if (total_pages < 1) total_pages = 1;
+    if (s_page >= total_pages) s_page = total_pages - 1;
+    if (s_page < 0) s_page = 0;
+
+    ImVec2 ts = ol_text(dl, LO_F_H1, 34, x, y + 2, OLC_TEXT, "Online Multiplayer");
+    char cnt[48]; snprintf(cnt, sizeof cnt, total == 1 ? "1 lobby" : "%d lobbies", total);
+    float cnt_w = ol_tsz(LO_F_LABEL, 13, cnt).x + 24;
+    dl->AddRectFilled(ol_P(x + ts.x + 14, y + ts.y / 2 - 11), ol_P(x + ts.x + 14 + cnt_w, y + ts.y / 2 + 15), IM_COL32(189, 174, 255, 40), 13 * u);
+    ol_text(dl, LO_F_LABEL, 13, x + ts.x + 26, y + ts.y / 2 + 2 - ol_tsz(LO_F_LABEL, 13, cnt).y / 2, IM_COL32(127, 230, 224, 255), cnt);
+
+    bool filter_active = s_ftype >= 0 || s_fvis >= 0 || !fid_q.empty() || s_fmission > 0 || s_frank >= 0 || flv > 0 || s_fchat || s_fmic;
+    float bw_f = fmaxf(104, btn_w("Filter", 14, 40)), bw_r = fmaxf(116, btn_w("Refresh", 14, 40)), bw_c = fmaxf(112, btn_w("Create", 14, 40));
+    float rx = x + w - bw_f;
+    if (ol_button_u("##ol_flt", "Filter", rx, y + 3, bw_f, 40, OLB_SECONDARY, true, OL_FILTER, LO_F_LABEL, 14)) s_open_filter = true;
+    if (filter_active) dl->AddCircleFilled(ol_P(rx + bw_f - 10, y + 11), 4 * u, OLC_CORAL);
+    rx -= bw_r + 8;
+    if (ol_button_u("##ol_ref", "Refresh", rx, y + 3, bw_r, 40, OLB_SECONDARY, true, OL_REFRESH, LO_F_LABEL, 14)) {
+        pthread_mutex_lock(&g_online_lock); net_lobby_refresh(); pthread_mutex_unlock(&g_online_lock);
+    }
+    rx -= bw_c + 8;
+    if (ol_button_u("##ol_cr", "Create", rx, y + 3, bw_c, 40, OLB_PRIMARY, true, OL_PLUS, LO_F_LABEL, 14)) {
+        s_cr_name[0] = 0; s_cr_pass[0] = 0; s_cr_lvl[0] = 0;
+        s_cr_maxp = 4; snprintf(s_cr_maxp_buf, sizeof s_cr_maxp_buf, "4");
+        s_cr_type = 0; s_cr_priv = false; s_cr_ffa = false; s_cr_stars = true; s_cr_chat = true; s_cr_mic = false;
+        s_cr_err.clear(); s_edit_from_promote = false; s_open_create = true;
+    }
+
+    float col_lock = 14, col_name = 40, col_type = w * 0.23f, col_req = w * 0.31f;
+    float col_host = w * 0.45f, col_feat = w * 0.57f, col_id = w * 0.66f, col_pl = w * 0.78f;
+    float hdr_y = y + 52;
+    if (!refreshing && total > 0) {
+        ol_text(dl, LO_F_SMALL, 11, x + col_name, hdr_y, OLC_MUTED, "LOBBY");
+        ol_text(dl, LO_F_SMALL, 11, x + col_type, hdr_y, OLC_MUTED, "TYPE");
+        ol_text(dl, LO_F_SMALL, 11, x + col_req, hdr_y, OLC_MUTED, "REQUIREMENT");
+        ol_text(dl, LO_F_SMALL, 11, x + col_host, hdr_y, OLC_MUTED, "HOST");
+        ol_text(dl, LO_F_SMALL, 11, x + col_feat, hdr_y, OLC_MUTED, "FEATURES");
+        ol_text(dl, LO_F_SMALL, 11, x + col_id, hdr_y, OLC_MUTED, "LOBBY ID");
+        ol_text(dl, LO_F_SMALL, 11, x + col_pl, hdr_y, OLC_MUTED, "PLAYERS");
+        ol_text(dl, LO_F_SMALL, 11, x + w - 16 - ol_tsz(LO_F_SMALL, 11, "ACTIONS").x, hdr_y, OLC_MUTED, "ACTIONS");
+    }
+
+    float list_y = hdr_y + 22, footer_h = 44, status_h = 26.0f;
+    float list_h = fmaxf(120, H_ - status_h - 6 - footer_h - 8 - list_y);
+    if (refreshing) {
+        float cx = x + w * 0.5f, cy = list_y + list_h * 0.45f;
+        float phase = (float)fmod(now * 3.0, 3.0);
+        for (int d = 0; d < 3; d++) {
+            float dist = fabsf(phase - d), lift = dist < 0.7f ? (1.0f - dist / 0.7f) : 0.0f;
+            float dh = 12.0f + 16.0f * lift;
+            dl->AddRectFilled(ol_P(cx + (d - 1) * 22 - 4.5f, cy - dh * 0.5f),
+                              ol_P(cx + (d - 1) * 22 + 4.5f, cy + dh * 0.5f),
+                              IM_COL32(255, 198, 143, 180 + (int)(75 * lift)), 4.5f * u);
+        }
+        ImVec2 lt = ol_tsz(LO_F_BODY, 14, "Scanning local LAN...");
+        ol_text(dl, LO_F_BODY, 14, cx - lt.x * 0.5f, cy + 24, OLC_MUTED, "Scanning local LAN...");
+    } else if (total == 0) {
+        const char *e1 = filter_active ? "No lobbies match your current filter." : "No lobbies found";
+        const char *e2 = filter_active ? "" : "Create a lobby above, or connect with friends on a private network (ZeroTier, Tailscale, Radmin).";
+        ImVec2 s1 = ol_tsz(LO_F_H2, 20, e1), s2 = e2[0] ? ol_tsz(LO_F_BODY, 14, e2) : ImVec2(0, 0);
+        float th_e = s1.y + (e2[0] ? 10 + s2.y : 0);
+        float cy0 = list_y + (list_h - th_e) * 0.5f;
+        ol_text(dl, LO_F_H2, 20, x + (w - s1.x) * 0.5f, cy0, OLC_TEXT, e1);
+        if (e2[0]) ol_text(dl, LO_F_BODY, 14, x + (w - s2.x) * 0.5f, cy0 + s1.y + 10, OLC_MUTED, e2);
+    } else {
+        int start = s_page * 10, end = start + 10; if (end > total) end = total;
+        ImGui::SetCursorScreenPos(ol_P(x, list_y));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.11f, 0.09f, 0.19f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.33f, 0.52f, 0.72f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 0.54f, 0.44f, 0.80f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 0.54f, 0.44f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * u);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * u);
+        ImGui::BeginChild("##ol_ig_list", ol_S(w, list_h), 0, ImGuiWindowFlags_NavFlattened);
+        ImDrawList *cl = ImGui::GetWindowDrawList();
+        ImVec2 save_o = g_ol_o;
+        float rh = 44, rgap = 4;
+        float rw = (end - start) * (rh + rgap) > list_h ? w - 12 : w - 2;
+        for (int r = start; r < end; r++) {
+            int idx = filtered[r];
+            const NetLobbyInfo &l = raw_lobbies[idx];
+            g_ol_o = ol_P(x, list_y + (r - start) * (rh + rgap) - ImGui::GetScrollY() / u);
+            ImGui::SetCursorScreenPos(g_ol_o);
+            ol_panel_u(cl, 0, 0, rw, rh, OLC_PANEL, OLC_LINE, 10);
+            if (l.is_private) ol_icon_u(cl, OL_LOCK, col_lock + 6, rh / 2, 15, OLC_CORAL_HI);
+            float name_max = col_type - col_name - (l.report_count > 2 ? 52 : 12);
+            cl->PushClipRect(ol_P(col_name, 0), ol_P(col_name + name_max, rh), true);
+            ImVec2 nsz = ol_text(cl, LO_F_LABEL, 14, col_name, (rh - ol_tsz(LO_F_LABEL, 14, "A").y) / 2, OLC_TEXT, l.name);
+            cl->PopClipRect();
+            if (l.report_count > 2) {
+                char rb[12]; snprintf(rb, sizeof rb, l.report_count >= 5 ? "5+" : "%u", l.report_count);
+                ImVec2 rlsz = ol_tsz(LO_F_SMALL, 11, rb);
+                float wrx = col_name + fminf(nsz.x, name_max) + 8;
+                float wrw = 20.0f + rlsz.x + 8.0f;
+                float wry = (rh - 22) / 2;
+                ImVec2 mp = ImGui::GetIO().MousePos;
+                ImVec2 wp0 = ol_P(wrx, wry), wp1 = ol_P(wrx + wrw, wry + 22);
+                bool whot = (mp.x >= wp0.x && mp.x <= wp1.x && mp.y >= wp0.y && mp.y <= wp1.y);
+                cl->AddRectFilled(wp0, wp1, whot ? IM_COL32(255, 116, 120, 80) : IM_COL32(255, 116, 120, 42), 9 * u);
+                ol_icon_u(cl, OL_WARN, wrx + 10.5f, rh / 2, 12.0f, OLC_RED);
+                ol_text(cl, LO_F_SMALL, 11, wrx + 20.0f, (rh - rlsz.y) / 2, OLC_RED, rb);
+                if (whot) {
+                    char rt[48], s1[192] = "", s2[192] = "";
+                    snprintf(rt, sizeof rt, l.report_count >= 5 ? "5+ reports on this lobby" : "%u reports on this lobby", l.report_count);
+                    int added = 0; size_t o1 = 0, o2 = 0;
+                    for (int ri = 0; ri < 5; ri++) {
+                        if (!l.report_reasons[ri]) continue;
+                        if (added < 2) o1 += snprintf(s1 + o1, sizeof s1 - o1, "%s\xE2\x80\xA2 %s (%u)", o1 ? "   " : "", k_rep_reasons[ri], l.report_reasons[ri]);
+                        else o2 += snprintf(s2 + o2, sizeof s2 - o2, "%s\xE2\x80\xA2 %s (%u)", o2 ? "   " : "", k_rep_reasons[ri], l.report_reasons[ri]);
+                        added++;
+                    }
+                    if (!o1) snprintf(s1, sizeof s1, "\xE2\x80\xA2 Reported by multiple players");
+                    ImVec2 rp0 = ol_P(wrx, 6), rp1 = ol_P(wrx + wrw, rh - 6);
+                    ol_tooltip(rt, s1, s2[0] ? s2 : NULL, l.report_count >= 5 ? "and more..." : NULL, &rp0, &rp1);
+                }
+            }
+            const char *tl = ltype_lbl(l.type);
+            ImVec2 tsz = ol_tsz(LO_F_LABEL, 12, tl);
+            cl->AddRectFilled(ol_P(col_type, (rh - 22) / 2), ol_P(col_type + tsz.x + 20, (rh + 22) / 2), ltype_bg(l.type), 11 * u);
+            ol_text(cl, LO_F_LABEL, 12, col_type + 10, (rh - tsz.y) / 2, ltype_fg(l.type), tl);
+
+            char req_buf[64] = ""; size_t rq = 0;
+            if (l.type == 2 || l.free_for_all || l.mission_req == 0) rq += snprintf(req_buf + rq, sizeof req_buf - rq, "FFA");
+            else rq += snprintf(req_buf + rq, sizeof req_buf - rq, "M#%u", l.mission_req);
+            if (l.level_cap > 0) rq += snprintf(req_buf + rq, sizeof req_buf - rq, " \xC2\xB7 Lv.%u", l.level_cap);
+            if (l.enforce_stars) rq += snprintf(req_buf + rq, sizeof req_buf - rq, " \xC2\xB7 \xE2\x98\x85%u", l.star_req);
+            ImVec2 rsz = ol_text(cl, LO_F_BODY, 13, col_req, (rh - ol_tsz(LO_F_BODY, 13, "A").y) / 2, OLC_SOFT, req_buf);
+            if (l.type != 2 && !l.free_for_all && l.mission_req >= 1 && l.mission_req <= 27) {
+                float ix_ic = col_req + rsz.x + 12;
+                ImVec2 mp = ImGui::GetIO().MousePos, ic_s = ol_P(ix_ic, rh / 2);
+                bool ihot = fabsf(mp.x - ic_s.x) <= 10 * u && fabsf(mp.y - ic_s.y) <= 10 * u;
+                ol_icon_u(cl, OL_INFO, ix_ic, rh / 2, 14, ihot ? OLC_CORAL_HI : OLC_LILAC);
+                if (ihot) {
+                    char tt[96], s1[96], s2[96] = "";
+                    snprintf(tt, sizeof tt, "Mission %u: %s", l.mission_req, launcher_pla_mission_title(l.mission_req));
+                    snprintf(s1, sizeof s1, "Only players on Mission %u or earlier can join.", l.mission_req);
+                    size_t o2 = 0;
+                    if (l.level_cap > 0) o2 += snprintf(s2 + o2, sizeof s2 - o2, "Lv. %u cap (Party & Boxes)", l.level_cap);
+                    if (l.enforce_stars) o2 += snprintf(s2 + o2, sizeof s2 - o2, "%sMax Galaxy Rank: \xE2\x98\x85%u", o2 ? "  \xC2\xB7  " : "", l.star_req);
+                    ImVec2 ip0 = ol_P(ix_ic - 10, 6), ip1 = ol_P(ix_ic + 10, rh - 6);
+                    ol_tooltip(tt, s1, s2[0] ? s2 : NULL, NULL, &ip0, &ip1);
+                }
+            }
+            cl->PushClipRect(ol_P(col_host, 0), ol_P(col_feat - 10, rh), true);
+            ol_text(cl, LO_F_BODY, 14, col_host, (rh - ol_tsz(LO_F_BODY, 14, "A").y) / 2, OLC_SOFT, l.host_display);
+            cl->PopClipRect();
+            {
+                bool f_chat = l.chat_enabled;
+                bool f_mic = (l.type != 2) && l.mic_enabled;
+                ImVec2 mp = ImGui::GetIO().MousePos;
+                float cx_ch = col_feat + 14, cy_ch = rh / 2;
+                ol_icon_u(cl, f_chat ? OL_CHAT : OL_CHAT_OFF, cx_ch, cy_ch, 16, f_chat ? OLC_GREEN : OLC_RED);
+                ImVec2 ch_p0 = ol_P(cx_ch - 10, 6), ch_p1 = ol_P(cx_ch + 10, rh - 6);
+                if (mp.x >= ch_p0.x && mp.x <= ch_p1.x && mp.y >= ch_p0.y && mp.y <= ch_p1.y)
+                    ol_mini_tooltip(f_chat ? "Chat enabled" : "Chat disabled", &ch_p0, &ch_p1);
+                float cx_mc = col_feat + 42, cy_mc = rh / 2;
+                ol_icon_u(cl, f_mic ? OL_MIC : OL_MIC_OFF, cx_mc, cy_mc, 16, f_mic ? OLC_GREEN : OLC_RED);
+                ImVec2 mc_p0 = ol_P(cx_mc - 10, 6), mc_p1 = ol_P(cx_mc + 10, rh - 6);
+                if (mp.x >= mc_p0.x && mp.x <= mc_p1.x && mp.y >= mc_p0.y && mp.y <= mc_p1.y)
+                    ol_mini_tooltip(f_mic ? "Mic enabled" : "Mic disabled", &mc_p0, &mc_p1);
+            }
+            ImVec2 idsz = ol_text(cl, LO_F_LABEL, 13, col_id, (rh - ol_tsz(LO_F_LABEL, 13, "A").y) / 2, OLC_LILAC, l.id);
+            bool lcop = (!s_list_copied_id.empty() && s_list_copied_id == l.id && now < s_list_copied_until);
+            ImGui::PushID(5000 + r);
+            if (ol_button_u("##cp", "", col_id + idsz.x + 6, (rh - 24) / 2, 24, 24, OLB_GHOST, true, lcop ? OL_CHECK : OL_COPY, LO_F_LABEL, 12)) {
+                SDL_SetClipboardText(l.id); s_list_copied_id = l.id; s_list_copied_until = now + 2.0;
+            }
+            ol_icon_u(cl, OL_USERS, col_pl + 9, rh / 2, 16, OLC_MUTED);
+            char pc[24]; snprintf(pc, sizeof pc, "%u/%u", l.current, l.max_players);
+            ol_text(cl, LO_F_BODY, 14, col_pl + 24, (rh - ol_tsz(LO_F_BODY, 14, "A").y) / 2, OLC_TEXT, pc);
+
+            float bx = rw - 10 - 34, by = (rh - 30) / 2;
+            if (ol_button_u("##blk", "", bx, by, 34, 30, OLB_DANGER, true, OL_BLOCK, LO_F_LABEL, 14)) {
+                s_blocked_ids.push_back(l.id);
+                s_status_msg = std::string("Blocked lobby \"") + l.name + "\" (" + l.id + ")";
+                s_status_err = false;
+            }
+            if (ImGui::IsItemHovered()) ol_mini_tooltip("Hide lobby");
+            bx -= 40;
+            if (joined_hist[idx] && !rep_hist[idx]) {
+                if (ol_button_u("##rep", "", bx, by, 34, 30, OLB_DANGER, true, OL_FLAG, LO_F_LABEL, 14)) {
+                    s_rep_target = l; s_rep_reason = -1; s_rep_err.clear(); s_open_report = true;
+                }
+                if (ImGui::IsItemHovered()) ol_mini_tooltip("Report lobby");
+                bx -= 40;
+            }
+            if (ol_button_u("##join", "", bx, by, 34, 30, OLB_SECONDARY, l.current < l.max_players, OL_JOIN, LO_F_LABEL, 14)) {
+                if (l.is_private) { s_join_target = l; s_join_pass[0] = 0; s_join_err.clear(); s_open_join = true; }
+                else {
+                    pthread_mutex_lock(&g_online_lock);
+                    net_lobby_join(&l, prof_name, prof_tid, "", prof_mission, prof_maxlv, prof_rank, prof_valid, prof_pchk, prof_pchk_n);
+                    pthread_mutex_unlock(&g_online_lock);
+                }
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ol_mini_tooltip(l.current < l.max_players ? "Join lobby" : "Lobby full");
+            ImGui::PopID();
+        }
+        g_ol_o = save_o;
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(5);
+
+        float fy = H_ - status_h - 6 - footer_h;
+        ol_panel_u(dl, x, fy, w, footer_h, IM_COL32(37, 32, 57, 175), OLC_LINE, 10);
+        char range_t[64]; snprintf(range_t, sizeof range_t, "Showing %d\xE2\x80\x93%d of %d", start + 1, end, total);
+        ol_text(dl, LO_F_BODY, 13, x + 16, fy + (footer_h - ol_tsz(LO_F_BODY, 13, "A").y) / 2, OLC_MUTED, range_t);
+        float pbtn_w = 88, pbtn_h = 30, pby = fy + (footer_h - pbtn_h) / 2, prx = x + w - 12 - pbtn_w;
+        if (ol_button_u("##ol_nx", "Next", prx, pby, pbtn_w, pbtn_h, OLB_SECONDARY, s_page + 1 < total_pages, OL_CHEV_R, LO_F_LABEL, 13)) s_page++;
+        char pgt[32]; snprintf(pgt, sizeof pgt, "Page %d / %d", s_page + 1, total_pages);
+        prx -= ol_tsz(LO_F_LABEL, 13, pgt).x + 22;
+        ol_text(dl, LO_F_LABEL, 13, prx + 4, fy + (footer_h - ol_tsz(LO_F_LABEL, 13, "A").y) / 2, OLC_TEXT, pgt);
+        prx -= pbtn_w + 12;
+        if (ol_button_u("##ol_pv", "Prev", prx, pby, pbtn_w, pbtn_h, OLB_SECONDARY, s_page > 0, OL_CHEV_L, LO_F_LABEL, 13)) s_page--;
+    }
+    {
+        const char *stxt = s_status_msg.empty() ? "LAN / private virtual-LAN discovery active" : s_status_msg.c_str();
+        ImU32 scol = s_status_msg.empty() ? OLC_LILAC : (s_status_err ? OLC_RED : OLC_GREEN);
+        float sy_b = H_ - status_h + 6;
+        dl->AddCircleFilled(ol_P(x + 6, sy_b + 8), 3.8f * u, scol, 12);
+        ol_text(dl, LO_F_BODY, 13, x + 16, sy_b, scol == OLC_RED ? OLC_RED : OLC_SOFT, stxt);
+    }
+
+    if (s_open_create) { ImGui::OpenPopup("##ig_create_pop"); s_open_create = false; }
+    if (s_open_filter) { ImGui::OpenPopup("##ig_filter_pop"); s_open_filter = false; }
+    if (s_open_join) { ImGui::OpenPopup("##ig_join_pop"); s_open_join = false; }
+    if (s_open_report) { ImGui::OpenPopup("##ig_lrep_pop"); s_open_report = false; }
+    if (s_open_banned) { ImGui::OpenPopup("##ig_ban_pop"); s_open_banned = false; }
+
+    render_create_edit_modal("##ig_create_pop", false);
+    render_report_modal("##ig_lrep_pop");
+    if (ol_begin_modal("##ig_join_pop", 420.0f)) {
+        float s = g_ol_u;
+        char jsub[128]; snprintf(jsub, sizeof jsub, "%s  (%s)  \xC2\xB7  Host: %s  \xC2\xB7  %u/%u",
+                                 s_join_target.name, s_join_target.id, s_join_target.host_display, s_join_target.current, s_join_target.max_players);
+        bool x_closed = ol_modal_header("Private Lobby", OLC_CORAL_HI, jsub);
+        float cw = ImGui::GetContentRegionAvail().x;
+        ol_field_label("Enter password");
+        bool enter = ol_input_styled("##jp_pw", s_join_pass, sizeof s_join_pass, ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue,
+                                     "Lobby password", "Password", cw, 40 * s);
+        if (!s_join_err.empty()) {
+            ImGui::Dummy(ImVec2(0, 6 * s));
+            ol_font_scale_widgets();
+            ImGui::PushFont(LO_F_SMALL); ImGui::TextColored(ImVec4(1.0f, 0.541f, 0.439f, 1.0f), "%s", s_join_err.c_str()); ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(0, 14 * s));
+        float abw = (cw - 12 * s) * 0.5f;
+        if (enter || ol_modal_btn("##jp_ok", "Join", abw, 42 * s, true)) {
+            std::string pw = ol_trim(s_join_pass);
+            if (pw.empty()) s_join_err = "Please enter the password.";
+            else {
+                pthread_mutex_lock(&g_online_lock);
+                net_lobby_join(&s_join_target, prof_name, prof_tid, pw.c_str(), prof_mission, prof_maxlv, prof_rank, prof_valid, prof_pchk, prof_pchk_n);
+                pthread_mutex_unlock(&g_online_lock);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine(0, 12 * s);
+        if (ol_modal_btn("##jp_no", "Cancel", abw, 42 * s, false) || x_closed || (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+            ImGui::CloseCurrentPopup();
+        ol_end_modal();
+    }
+    if (ol_begin_modal("##ig_filter_pop", 428.0f)) {
+        float s = g_ol_u;
+        bool x_closed = ol_modal_header("Filter Lobbies", OLC_CORAL_HI, NULL);
+        float cw = ImGui::GetContentRegionAvail().x, hw = (cw - 12 * s) * 0.5f;
+        static const char *const k_ft[] = { "All", "Casual", "PvP", "Trade" };
+        static const char *const k_fv[] = { "All", "Public", "Private" };
+        int ft = s_ftype + 1, fv = s_fvis + 1, fr = s_frank + 1;
+        static char mission_buf[28][72]; static const char *mission_ptrs[28]; static bool m_init = false;
+        if (!m_init) {
+            snprintf(mission_buf[0], sizeof mission_buf[0], "Any mission"); mission_ptrs[0] = mission_buf[0];
+            for (int m = 1; m <= 27; m++) { snprintf(mission_buf[m], sizeof mission_buf[m], "M#%d \xE2\x80\x94 %s", m, launcher_pla_mission_title(m)); mission_ptrs[m] = mission_buf[m]; }
+            m_init = true;
+        }
+        static const char *const k_ranks[12] = { "Any rank", "\xE2\x98\x85" "0 Stars", "\xE2\x98\x85" "1 Star", "\xE2\x98\x85" "2 Stars", "\xE2\x98\x85" "3 Stars",
+                                                 "\xE2\x98\x85" "4 Stars", "\xE2\x98\x85" "5 Stars", "\xE2\x98\x85" "6 Stars", "\xE2\x98\x85" "7 Stars", "\xE2\x98\x85" "8 Stars", "\xE2\x98\x85" "9 Stars", "\xE2\x98\x85" "10 Stars" };
+        ImGui::BeginGroup(); ol_field_label("Type"); if (ol_dropdown("##ft_t", k_ft, 4, &ft, hw, 40 * s)) { s_ftype = ft - 1; s_page = 0; } ImGui::EndGroup();
+        ImGui::SameLine(0, 12 * s);
+        ImGui::BeginGroup(); ol_field_label("Visibility"); if (ol_dropdown("##ft_v", k_fv, 3, &fv, hw, 40 * s)) { s_fvis = fv - 1; s_page = 0; } ImGui::EndGroup();
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        ol_field_label("Mission (shows selected & lower)");
+        if (ol_dropdown("##ft_m", mission_ptrs, 28, &s_fmission, cw, 40 * s)) s_page = 0;
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        ImGui::BeginGroup(); ol_field_label("Galaxy Rank (\xE2\x89\xA4)"); if (ol_dropdown("##ft_r", k_ranks, 12, &fr, hw, 40 * s)) { s_frank = fr - 1; s_page = 0; } ImGui::EndGroup();
+        ImGui::SameLine(0, 12 * s);
+        ImGui::BeginGroup(); ol_field_label("Level cap (\xE2\x89\xA4 1\xE2\x80\x93" "100)");
+        if (ol_input_styled("##ft_lv", s_flvl, sizeof s_flvl, ImGuiInputTextFlags_CharsDecimal, "Any (1\xE2\x80\x93" "100)", "Level cap", hw, 40 * s)) {
+            if (atoi(s_flvl) > 100) snprintf(s_flvl, sizeof s_flvl, "100");
+            else if (s_flvl[0] == '0') s_flvl[0] = 0;
+            s_page = 0;
+        }
+        ImGui::EndGroup();
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        ol_field_label("Lobby ID");
+        if (ol_input_styled("##ft_id", s_fid, sizeof s_fid, ImGuiInputTextFlags_CharsUppercase, "e.g. H7K2P9", "Lobby ID", cw, 40 * s)) s_page = 0;
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        if (ol_checkbox("##ft_chat", "Chat enabled", &s_fchat)) s_page = 0;
+        ImGui::SameLine(0, 18 * s);
+        if (ol_checkbox("##ft_mic", "Mic enabled", &s_fmic)) s_page = 0;
+        ImGui::Dummy(ImVec2(0, 14 * s));
+        if (ol_modal_btn("##ft_clr", "Clear", hw, 42 * s, false)) {
+            s_ftype = -1; s_fvis = -1; s_fmission = 0; s_frank = -1; s_flvl[0] = 0; s_fid[0] = 0; s_fchat = false; s_fmic = false; s_page = 0;
+        }
+        ImGui::SameLine(0, 12 * s);
+        if (ol_modal_btn("##ft_ok", "Apply", hw, 42 * s, true) || x_closed || (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+            ImGui::CloseCurrentPopup();
+        ol_end_modal();
+    }
+    if (ol_begin_modal("##ig_ban_pop", 400.0f)) {
+        float s = g_ol_u;
+        bool x_closed = ol_modal_header("Banned", OLC_RED, NULL);
+        float cw = ImGui::GetContentRegionAvail().x;
+        ol_font_scale_widgets();
+        ImGui::PushFont(LO_F_BODY); ImGui::TextColored(ImVec4(0.878f, 0.843f, 0.910f, 1.0f), "You are banned from this lobby."); ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, 14 * s));
+        if (ol_modal_btn("##bn_ok", "OK", cw, 42 * s, true) || x_closed ||
+            (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false))))
+            ImGui::CloseCurrentPopup();
+        ol_end_modal();
+    }
 }
 
 static void tab_audio(void) {
@@ -2916,11 +3639,12 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     }
 
     if (open) {
-        // dim the game behind the menu (towards the start screen's night blue)
+        // Full width & height pause menu (matches the launcher layout and gives the Online tab full room)
         ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(20, 17, 34, 150));
-        float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;  // (all the height: a slim margin)
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImFont *keep_big = g_font_big;  // (the window in the menu's font; header() uses g_font_big)
         g_font_big = g_menu_font_big;
@@ -2966,6 +3690,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::PopFont();
         g_font_big = keep_big;
         ImGui::End();
+        ImGui::PopStyleVar(2);
         osk_draw(g_font_big, scale);  // (a text field activated with the controller)
     }
 
