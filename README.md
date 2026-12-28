@@ -8,7 +8,7 @@
 
 English edition · 30 and 60 FPS modes · Vulkan graphics
 
-<a href="https://recomplauncher.com"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></a>
+<a href="https://recomplauncher.com/game/pokela-victor?view=game&game=pokela-victor"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></a>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ·
 [![Latest release](https://img.shields.io/github/v/release/retropcp/PokeLA-Victor?label=release)](https://github.com/retropcp/PokeLA-Victor/releases/latest) ·
@@ -30,8 +30,6 @@ PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC
 
 ## Improvements
 
-- **AMD graphics on Linux and SteamOS** — Fixed a Vulkan memory mapping error on AMD systems using the RADV driver that could leave dialogue boxes empty or hide characters, scenery and effects.
-- **Steam Deck and Steam Machine** — Automatic settings now distinguish Steam Deck LCD and OLED models from Steam Machines. Only the Deck defaults to handheld mode and Deck button prompts. You can still choose either setting manually.
 - **Better Performance in Jubilife:** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
 - **Working rain and snow:** The weather fixes address particles that hung in the air or stopped falling.
 - **Reduced 90% stutters:** When enough memory is available, the game loads compiled code into memory before play. This can add a little startup time but reduces pauses when you first walk or turn the camera.
@@ -41,6 +39,8 @@ PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC
 - **Frame pacing and audio:** The renderer does less work per draw. Frame generation checks previous frames before reusing them and backs off when audio starts running low.
 - **RecompLauncher Support:** [Easy Setup](#with-recomplauncher) supports installing your own game files, launching directly, managing updates, configuring settings and backing up saves.
 - **New launcher and settings:** The home screen shows your game version, controller, mods and most recent save. Press F1 in game for the matching settings menu. Settings now have more space around the controls.
+- **AMD graphics on Linux and SteamOS**: Fixed a Vulkan memory mapping error on AMD systems using the RADV driver that could leave dialogue boxes empty or hide characters, scenery and effects.
+- **Steam Deck and Steam Machine**: Automatic settings now distinguish Steam Deck LCD and OLED models from Steam Machines. Only the Deck defaults to handheld mode and Deck button prompts. You can still choose either setting manually.
 - **Updates:** The launcher announces each new release once. Choose **View release** to open GitHub or **Later** to keep playing. The download link stays at the bottom.
 - **More battles/move effects:** Startup now prepares more field and battle effects. You may still see a pause the first time you use an unfamiliar move.
 - **Clear Audio:** A fix for the title screen and quiet scenes reduces background hiss.
