@@ -6,7 +6,7 @@ If you used an earlier build from another repository, download this version manu
 
 ## New in v1.2.0
 
-Added the experimental **Online / Multiplayer** tab (early development: serverless LAN / private virtual-LAN UDP lobby browser, Monocypher X25519/BLAKE2b/XChaCha20-Poly1305 encrypted chat, save & `PA8` integrity checks, rules/progression gating, reporting/blocking, and expanded filters). Also includes the `v1.1.2` Vulkan particle buffer reuse fix and 120-frame F9 diagnostics. See [CHANGELOG.md](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v120) for details.
+Added the experimental **Online / Multiplayer** tab (early development: serverless LAN / private virtual-LAN UDP lobby browser, Monocypher X25519/BLAKE2b/XChaCha20-Poly1305 encrypted chat, optional `libopus` voice chat, 1:1 in-game `Online` tab, save & `PA8` integrity checks, rules/progression gating, reporting/blocking, and expanded filters). Also includes all **v1.1.2** fixes (Vulkan campfire flame buffer reuse fix, AMD Linux/SteamOS RADV memory mapping fix, Steam Machine vs Steam Deck detection, controller name entry fix, and 120-frame F9 diagnostics). See [CHANGELOG.md](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v120) for details.
 
 ## Downloads
 

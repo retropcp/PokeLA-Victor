@@ -35,6 +35,9 @@ All notable user-facing changes in PokeLA-Victor are listed here.
 
 ### Fixed
 - **Floating campfire flames** — Fixed a Vulkan buffer reuse bug that could place a flame above the cooking pot. The renderer now recognizes when the game reuses particle memory for a different effect and keeps old GPU positions out of the new effect.
+- **Missing text and scenery on AMD Linux and SteamOS** — Fixed a Vulkan memory mapping error that could leave dialogue boxes empty and hide characters, scenery and effects on systems using the RADV driver.
+- **Controller name entry** — Pressing Start as you select the last letter now includes that letter. Start and OK keep the dialog open if the name is empty.
+- **Steam Machine detection** — Automatic handheld mode and Steam Deck button prompts now apply only to Steam Deck LCD and OLED models. Manual choices still take precedence.
 
 ### Changed
 - **F9 frame dumps** — The log now includes the previous 120 frames of draw counts, skipped draws, texture uploads and shader wait times. Press F9 just after a brief rendering glitch to capture what happened leading up to it.

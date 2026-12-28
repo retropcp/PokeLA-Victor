@@ -211,10 +211,6 @@ bool menu_handle_event(const SDL_Event *e) {
         if (e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) { g_kbd = 2; return true; }
         if (e->key.scancode == SDL_SCANCODE_ESCAPE) { g_kbd = 3; return true; }
     }
-    if (g_kbd.load() == 1 && e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e->gbutton.button == SDL_GAMEPAD_BUTTON_START) {
-        g_kbd = 2;
-        return true;
-    }
     // typing (a text field, the on-screen keyboard, the name entry): keys are text, not menu shortcuts
     bool typing = g_kbd.load() == 1 || (g_open.load() && g_text_busy.load());
     switch (e->type) {
@@ -257,6 +253,8 @@ bool menu_handle_event(const SDL_Event *e) {
         { QEvent q = {}; q.kind = QEvent::TEXT; strlcpy(q.text, e->text.text, sizeof q.text); push(q); }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        // Queue Start with the letter buttons. Confirming here can wake the game
+        // before the on-screen keyboard has processed the last button press.
         bool down = e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) back_down = down;
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_START) start_down = down;
@@ -3068,14 +3066,21 @@ static void keyboard_draw(ImGuiIO &io, float scale) {
                          [](ImGuiInputTextCallbackData *d) -> int { return d->EventChar < 0x20 ? 1 : 0; });
         ImGui::PopFont();
         int units = kbd_cut(g_kbd_text, g_kbd_max);
+        if (units && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false)) g_kbd = 2;
         ImGui::TextDisabled("Enter  confirm      Esc  cancel      (%d / %d)",
                             units, g_kbd_max);
     } else {  // controller: on-screen keyboard (osk.mm, shared with our menus' text fields)
         int r = osk_keys(g_kbd_text, sizeof g_kbd_text, g_kbd_max, appearing, scale, g_font_big);
-        if (r) g_kbd = r > 0 ? 2 : 3;  // (Start / + confirms in menu_handle_event too)
+        if (r < 0) g_kbd = 3;
+        else if (r > 0 && g_kbd_text[0]) g_kbd = 2;
     }
     ImGui::End();
-    if (g_kbd.load() != 1) was_open = false;
+    if (g_kbd.load() != 1) {
+        // Releases after closing go to the game. Don't leave Start or a letter
+        // button held in ImGui when the next dialog opens.
+        io.ClearInputKeys();
+        was_open = false;
+    }
 }
 
 // Game thread (runtime/hle/swkbd.c): show the dialog, re-present the last frame until it's answered.

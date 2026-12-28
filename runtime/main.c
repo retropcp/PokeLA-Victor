@@ -199,6 +199,25 @@ static void boot(const char *root) {
     snprintf(npdm_path, sizeof npdm_path, "%s/main.npdm", exefs);
     if (!g_romfs_dir) g_romfs_dir = strdup(romfs);
 
+    // Linux needs the program ID before preparing Vulkan memory, even on a direct boot.
+    uint32_t stack_size = 0x100000;
+    int prio = 44;
+    FILE *f = fopen(npdm_path, "rb");
+    if (f) {
+        uint8_t meta[0x80];
+        if (fread(meta, 1, sizeof meta, f) == sizeof meta && !memcmp(meta, "META", 4)) {
+            prio = meta[0xE];
+            stack_size = *(uint32_t *)(meta + 0x1C);
+            g_system_resource_size = *(uint32_t *)(meta + 0x14);
+            uint8_t aci0[0x18];  // the program ID: ACI0 (offset at META+0x70) +0x10
+            if (!fseek(f, *(uint32_t *)(meta + 0x70), SEEK_SET) && fread(aci0, 1, sizeof aci0, f) == sizeof aci0 &&
+                !memcmp(aci0, "ACI0", 4))
+                g_program_id = *(uint64_t *)(aci0 + 0x10);
+        }
+        fclose(f);
+    }
+    g_game_is_la = g_program_id == 0x01006BB00C6F0000ull;
+
 #ifdef __linux__
     {   // the window and graphics device first (normally made by the start screen or ui_run), so the guest heap can be
         // the driver's memory before any game thread runs (runtime/nvn/vulkan/exec.c backend_guest_heap_prepare)
@@ -217,23 +236,6 @@ static void boot(const char *root) {
     kernel_init();
     dispatch_init();
 
-    uint32_t stack_size = 0x100000;
-    int prio = 44;
-    FILE *f = fopen(npdm_path, "rb");
-    if (f) {
-        uint8_t meta[0x80];
-        if (fread(meta, 1, sizeof meta, f) == sizeof meta && !memcmp(meta, "META", 4)) {
-            prio = meta[0xE];
-            stack_size = *(uint32_t *)(meta + 0x1C);
-            g_system_resource_size = *(uint32_t *)(meta + 0x14);
-            uint8_t aci0[0x18];  // the program ID: ACI0 (offset at META+0x70) +0x10
-            if (!fseek(f, *(uint32_t *)(meta + 0x70), SEEK_SET) && fread(aci0, 1, sizeof aci0, f) == sizeof aci0 &&
-                !memcmp(aci0, "ACI0", 4))
-                g_program_id = *(uint64_t *)(aci0 + 0x10);
-        }
-        fclose(f);
-    }
-    g_game_is_la = g_program_id == 0x01006BB00C6F0000ull;
     if (!g_game_is_la) LOG("[pla] Pokémon Legends: Arceus native runtime active\n");
     if (!g_game_is_la) { extern void pla_cheats_boot(void); pla_cheats_boot(); }  // (runtime/pla_cheats.c: code cheats' writes in the image)
     { extern void discord_presence_start(void); discord_presence_start(); }  // (runtime/discord_presence.c: its own thread)

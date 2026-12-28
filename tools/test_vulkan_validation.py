@@ -28,8 +28,16 @@ static VkDebugUtilsMessengerEXT messenger;
 static const char *scenario;
 static unsigned instance_calls, callback_calls;
 static bool requested_validation;
+#define ENV(name) getenv(name)
 #define LOG(...) fprintf(stderr,__VA_ARGS__)
 #define FATAL(...) do { fprintf(stderr,__VA_ARGS__); fflush(stderr); _Exit(19); } while (0)
+// Keep optional HDR and address reporting out of the simulated validation instance.
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *count,
+                                                                      VkExtensionProperties *properties) {
+    *count = 0;
+    return VK_SUCCESS;
+}
+static void ab_messenger_create(void) {}
 static const char *const *SDL_Vulkan_GetInstanceExtensions(Uint32 *count) {
     static const char *extensions[]={"VK_KHR_surface"}; *count=1; return extensions;
 }
