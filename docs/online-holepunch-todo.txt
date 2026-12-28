@@ -1,0 +1,245 @@
+ONLINE HOLE-PUNCH / DISCOVERY — TODO
+=====================================
+Goal: lobbies discoverable over the public internet WITHOUT a LAN/VPN.
+The server does the bare minimum (rendezvous only). ALL lobby traffic —
+join handshake, chat, DMs, voice, state, snapshot upload — is peer-to-peer
+between players' own machines, exactly as today over LAN. Nothing in this
+document changes who controls what in a lobby: the host is still the
+moderation authority, peers still control their own DMs/mic/block lists.
+
+Hard rule for the server: it must NEVER receive or be able to derive
+room keys, DM keys, passwords or password proofs, snapshot plaintext,
+chat/DM/voice payloads, or save data. It sees only: public lobby metadata
+(already broadcast in LAN beacons), client IPs/ports, and timing.
+
+--------------------------------------------------------------------------------
+SERVER (new tiny UDP program; Go/Python/C, in-memory state, no DB)
+--------------------------------------------------------------------------------
+[ ] Single UDP listener (port TBD, e.g. 47901). All packets small (<512 B).
+[ ] BINDING: client sends BIND with a client-chosen nonce; server replies
+    nonce + the client's OBSERVED ip:port (source addr of the packet).
+    This is how a client learns its reflexive endpoint. Server never trusts
+    client-claimed addresses — always publish observed ones.
+[ ] REGISTER (host only): {lobby_id, host_pk[32] pin, beacon metadata subset:
+    name, host_display, type, current/max_players, is_private, free_for_all,
+    mission_req, level_cap, enforce_stars, star_req, chat_enabled,
+    mic_enabled, report_count/reasons}. Server stores observed ip:port from
+    the packet source, NOT a client-supplied port (NAT rewriting makes the
+    claimed direct_port useless for punching; the mapped port is the truth).
+    - The pin is opaque to the server: store and hand back host_pk verbatim.
+    - Password is NEVER sent to the server (private flag only).
+[ ] REGISTER heartbeat every ~20 s from host; entry TTL 60 s, then expired.
+[ ] DEREGISTER on clean host leave (best-effort; TTL covers crashes).
+[ ] LIST query: return all live entries (cap response size; paginate if >N).
+[ ] INTRODUCE {lobby_id, guest_nonce}: server forwards to the host
+    "guest <guest_id> at <observed ip:port>" and tells the guest
+    "host at <observed ip:port>". One-shot per pair, rate-limited.
+    After INTRODUCE the server is out of the conversation.
+[ ] Cookie anti-reflection (v1.1 if needed): first server reply carries a
+    random cookie; INTRODUCE is only relayed after the client echoes it.
+    Until then, every server reply must be <= the request size.
+[ ] Abuse limits (server-side, all cheap):
+    - per-IP token buckets: REGISTER 1/5 s, LIST 1/2 s, INTRODUCE 1/10 s/pair
+    - max 4 live lobby entries per IP; global cap (e.g. 4096 entries)
+    - drop malformed/oversized packets silently; no packet >512 B accepted
+    - duplicate lobby_id from a different instance/IP: keep the existing
+      entry until it expires (mirrors the in-client same-ID conflict guard)
+    - optional: per-IP entry requires the IP to have completed BIND first
+[ ] Logging: IPs + timestamps only, short retention. No payload logging.
+[ ] One process, no persistence, no auth/accounts. Restart = empty registry
+    (hosts re-register on their normal 20 s heartbeat).
+
+--------------------------------------------------------------------------------
+CLIENT CHANGES
+--------------------------------------------------------------------------------
+Settings (runtime/settings.c/.h, same pattern as mic_*):
+[ ] online_registry = ""        (host:port of discovery server; empty = off)
+[ ] online_discover = 0/1       (default 0 until tested; LAN mode unaffected)
+
+net_lobby.c:
+[ ] Keep binding the direct socket BEFORE anything else: it is already bound
+    at net_lobby_init() on an ephemeral port (g.direct_port). Punching must
+    reuse THIS socket so the mapped endpoint the server observes is the
+    socket later used for JOIN_REQ/lobby traffic. Never open a second
+    socket for punching.
+[ ] BIND flow: at Online-tab init (registry set, discover on), send BIND,
+    store observed ip:port. Re-BIND if the observed endpoint changes
+    (NAT rebinding / network switch) and re-REGISTER if hosting.
+[ ] Host: after net_lobby_create / net_lobby_update / promote-to-host,
+    REGISTER with the beacon metadata + host_id_pk. Heartbeat REGISTER in
+    net_lobby_tick every 20 s while HOSTING. DEREGISTER in net_lobby_leave.
+[ ] Guest join of an internet lobby (entry came from LIST, not a beacon):
+    1. INTRODUCE to server for that lobby_id.
+    2. Punch: send empty/probe UDP packets from the direct socket to the
+       host's observed ip:port, ~10 Hz for up to 5 s, until any packet
+       arrives from that exact endpoint (or just time out into JOIN_REQ).
+    3. Send the existing JOIN_REQ to the host's observed endpoint. The host
+       learns the guest's addr from JOIN_REQ's source as today; CHALLENGE
+       goes back to that observed addr. Pin check (CHALLENGE pk vs the
+       registry-provided host_pk) stays exactly as implemented.
+    4. On failure: clear status "Could not reach host (NAT too strict)".
+       Never fall back to LAN semantics silently.
+[ ] Merge sources in the browser: LAN beacons + registry LIST, deduped by
+    lobby_id (prefer the live LAN entry when id+instance match). Internet
+    rows show the registry host_pk pin implicitly (join enforces it).
+[ ] Refresh button: LAN rescan as today; registry LIST at most every 5 s
+    (cache), failures shown as a status line, never blocking LAN lobbies.
+
+SNAPSHOT UPLOAD (eligibility check — peer-to-host only, server NOT involved):
+The PLVP snapshot exists to prove eligibility to the HOST (PKHeX legality +
+level cap, zaimport --verify-pkms). With the virtual-LAN overlay below, the
+host is directly reachable at its virtual IP, so the existing TCP upload
+(save_tcp_sock, ephemeral port in CHALLENGE) just works over the tunnel —
+no server mailbox needed. Only if internet mode ships WITHOUT an overlay:
+[ ] Fallback A: relay the (already AEAD-encrypted) snapshot blob through
+    the server as an opaque mailbox: guest PUT {lobby_id, upload_nonce_hash}
+    -> blob (<=400 KB, TTL 120 s, one slot per nonce); host GETs it after
+    JOIN_AUTH. Server stores ciphertext it cannot read, with size/rate caps.
+    (TCP simultaneous-open punching is flaky; chunked-UDP is the long-term
+    single-socket answer. Either way the nonce+IP matching and the
+    plaintext schema checks in tick_save_tcp stay exactly as they are.)
+[ ] Done already (host-side hardening, applies with or without overlay):
+    snapshot verification runs on a worker thread with a 20 s verifier
+    timeout and results applied on tick — a crafted snapshot can no
+    longer freeze the host's game thread.
+
+VIRTUAL IPs / PER-LOBBY VIRTUAL LAN (privacy + Radmin-like join):
+Goal: lobbies are discoverable on the internet; once a player joins, they
+are on the host's private virtual LAN (like Radmin/Hamachi) and see only
+virtual addresses — real IPs are never published to other players.
+[ ] Userspace addressing only — NO OS TUN/TAP adapter (no driver signing,
+    no admin rights, no bridging into the host machine's OS network stack;
+    the overlay must expose ONLY the game sockets, nothing else).
+[ ] Per-lobby virtual subnet assigned by the host, e.g. 10.47.90.0/24:
+    host = .1, members assigned sequentially .2, .3, ... in join order.
+    Assignment happens at host_complete_join and is published in STATE
+    (authenticated, room-key AEAD) alongside the existing endpoint list.
+[ ] Replace the real addr_ip in STATE with the member's VIRTUAL ip
+    (port stays the direct-socket port). Real endpoints never leave the
+    host: the host keeps the virtual->real session mapping privately and
+    resolves outgoing packets itself. Peers address each other by vIP;
+    the receiving host (or a direct punched path) forwards/decapsulates.
+    - Direct peer DM fast path only works over the tunnel media the
+      punch layer provides; unknown/unreachable vIP -> existing host
+      relay fallback (unchanged).
+    - A member claiming another member's vIP is rejected: vIP binding
+      comes from STATE (host-assigned), and direct packets must match
+      the STATE-published (vIP, port) of the claimed sender uid — same
+      check as today, now against vIPs instead of real addrs.
+[ ] Tunnel media: start from the existing punched UDP sockets (one per
+    peer pair via host hub or direct punch). Every packet stays
+    AEAD-authenticated as today; the overlay adds addressing, not a
+    second plaintext channel. Never expose unauthenticated L2 broadcast/
+    ARP semantics — routed L3-style addressing only (no spoofable ARP).
+[ ] Privacy limits (state them in UI text): the discovery server and the
+    lobby host necessarily see real IPs (rendezvous/routing). Other
+    PLAYERS see only virtual IPs. Lobby membership/timing metadata is
+    visible to the server by design.
+[ ] Snapshot TCP then connects to the host's VIRTUAL ip + save_tcp_port
+    from CHALLENGE — works because the overlay makes it reachable.
+[ ] Virtual-IP lifecycle: released on leave/kick/timeout; rejoin after
+    failover keeps the identity mapping from the PROMOTE carry list
+    (extend carry entries with vIP). New host may renumber — STATE
+    republishes; DM conversations rebind by uid, not by vIP.
+
+FAILOVER over the internet:
+[ ] Broadcast MSG_HOST_CLAIM does not traverse the internet. Options:
+    (a) new host re-REGISTERs (new observed endpoint + ITS host_pk pin);
+        JOINED guests poll LIST every ~10 s and adopt the entry when
+        lobby_id's instance/pin/endpoint changed, then guest_send_rejoin()
+        to the new endpoint (u2014 re-verification deadline already handles
+        the save check). Polling cost is tiny on the bare-minimum server.
+    (b) server pushes INTRODUCE-style notices to registered guests.
+        Needs guest registration/keepalive (more server state). Prefer (a).
+    Dead-host gate (HOST_CLAIM only after silence) is unchanged.
+
+ADDRESS MIGRATION (robustness, do with or after v1):
+[ ] If a peer's IP/port changes mid-lobby (DHCP, VPN toggle), today every
+    packet from the new address is dropped (host matches peers by addr).
+    Fix: host accepts an AEAD-valid packet (heartbeat/chat/DM/voice, all
+    room-key bound) from an unknown addr, identifies the peer by the
+    authenticated uid inside, and rebinds hp->addr. NEXT STATE then
+    publishes the new endpoint for direct DMs automatically.
+    SECURITY: rebind ONLY on AEAD-valid packets, never on headers alone —
+    a naive header-based rebind is a session-hijack vector. Guest side
+    needs the analog for direct-DM sources (currently endpoint-pinned).
+
+--------------------------------------------------------------------------------
+NAT SCOPE (v1)
+--------------------------------------------------------------------------------
+[ ] Supported: full-cone, restricted-cone, port-restricted-cone NATs on
+    both sides (classic simultaneous UDP hole punching, both ends send
+    first — the INTRODUCE relay triggers the host side).
+[ ] NOT supported v1: symmetric NAT on either side (mapped port differs
+    per destination), CGNAT (both ends behind carrier NAT), UDP-blocking
+    firewalls. Join must fail with the clear status message above.
+[ ] IPv4 only for v1. (IPv6 endpoints would skip punching entirely later.)
+[ ] Multiple instances on one PC: each process has its own ephemeral port
+    and mapped endpoint; server must not confuse them (entries keyed by
+    lobby_id + pin + observed port, not by IP).
+
+--------------------------------------------------------------------------------
+TESTING MATRIX
+--------------------------------------------------------------------------------
+[ ] LAN-only regression (registry off): browser/host/join/chat/DM/voice/
+    failover all unchanged.
+[ ] Registry on, both clients public IPs / port-forwarded: LIST, punch,
+    pin-verified join, password lobby (wrong-pw backoff still applies),
+    snapshot verify, Play-gate reverify, DM direct + host fallback.
+[ ] One side behind home-router cone NAT (no port forward): join works.
+[ ] One side behind symmetric NAT / CGNAT: clean failure message, no hang,
+    no crash; LAN mode still works.
+[ ] Host closes abruptly: failover via (a) poll+rejoin works over internet.
+[ ] Registry server down/wrong addr: Online tab still works LAN-only,
+    internet list shows unavailable, no blocking spinners.
+[ ] Abuse smoke: REGISTER/LIST/INTRODUCE floods from one IP get capped;
+    fake lobby entries expire on TTL; duplicate-ID squatting rejected
+    while the real host heartbeats.
+[ ] Two instances same PC: both listed distinctly, joins don't cross.
+
+--------------------------------------------------------------------------------
+ANTI-CHEAT NOTES (eligibility today; full-save option for later)
+--------------------------------------------------------------------------------
+Today (done): host verifies the PLVP Party/Box snapshot at join, on Play
+(launcher anti-swap), on rejoin after failover, and PERIODICALLY in-lobby
+(host MSG_REVERIFY_REQ every ~60-300 s per peer, staggered 1/s, 20 s
+deadline, async verify off the tick thread). Only the occupied Party/Box
+PA8 slots are sent (~2 KB typical, ~348 KB max), never the full save.
+Also done: every PLVP carries a 22-byte profile trailer (TID, trainer
+name, mission, star) extracted by the sender's builder; the host
+cross-checks TID/name against the join claims and enforces the lobby
+mission/star gates against trailer values (so honest progression passes,
+forged claims don't). Symmetrically, the host serves its OWN snapshot to
+each joinee (PLVD TCP request on the snapshot listener, same AEAD blob),
+and the joinee verifies it (schema + trailer vs JOIN_OK host identity +
+lobby gates + PKHeX legality) and leaves if it fails — transparency, not
+proof: a modified host can fabricate a snapshot just like a modified
+guest, it just can no longer be lazy or sloppy about it unnoticed.
+
+Why not just upload the full save (~1.29 MB exact PLA size) for the host to
+verify everything with PKHeX --verify-save?
+- It buys claim-binding, not proof: full-save verification also checks the
+  whole-save checksum and can return TID/name/mission/star so the host can
+  cross-check the JOIN_REQ claims (today mission/star are client-asserted).
+  Storage/bandwidth are trivial (~1.3 MB x players, kept RAM-only).
+- It does NOT stop a modified client: it can upload a fabricated legal
+  full save instead of the one being played, exactly as it can upload a
+  sanitized PLVP today. No host-side check can read the guest's memory.
+- Cheat-engine edits are caught only once the game SAVES them to disk
+  (periodic PLVP already catches that case). Transient memory-only edits
+  reverted before saving are invisible by construction.
+- Parser risk is real but contained: exact-size gate first (rejects almost
+  everything that is not a PLA save), schema/length checks before disk,
+  verification in an isolated subprocess with timeout, random temp name,
+  delete after use. A save file is data — it is never executed, extracted,
+  or used to overwrite anything. Keep the verifier subprocess pattern for
+  any full-save mode; never parse attacker saves in-process.
+Phase 2 (only if claim-binding is wanted): guest uploads full save at join
+instead of PLVP; zaimport --verify-save output extended to
+"OK <maxLv> <tid> <mission> <star>"; host compares vs JOIN_REQ claims and
+rejects mismatches; host keeps the baseline hash and re-verifies
+periodically as today. Privacy cost: host then holds each guest's entire
+save (progress/items/trainer data) — keep RAM-only, drop on leave, and say
+so in the UI. Recommendation: skip unless star/mission enforcement against
+honest-but-sloppy clients becomes a real complaint; periodic PLVP covers
+the realistic cheat-engine/save-editor cases.

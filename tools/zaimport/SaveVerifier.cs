@@ -108,6 +108,8 @@ internal static class SaveVerifier
     //   [5]     party_count (0..6)
     //   [6..7]  box_count (u16 LE, 0..960)
     //   [8..]   party_count * 0x178 bytes + box_count * 0x168 bytes (raw encrypted PA8 slots)
+    //   [end]   22-byte profile trailer: tid u32 | mission u8 | star u8 | name 16B (checked by the
+    //           caller in net_lobby.c; this verifier only validates the PA8 slots)
     public static int RunSnapshot(string path, int maxLevelCap = 0)
     {
         if (!File.Exists(path))
@@ -128,7 +130,7 @@ internal static class SaveVerifier
             Console.WriteLine("FAIL Invalid Pokémon snapshot counts");
             return 2;
         }
-        int expected = 8 + partyCount * PartyPa8Size + boxCount * BoxPa8Size;
+        int expected = 8 + partyCount * PartyPa8Size + boxCount * BoxPa8Size + 22;
         if (data.Length != expected)
         {
             Console.WriteLine($"FAIL Invalid Pokémon snapshot size ({data.Length} bytes, expected {expected})");

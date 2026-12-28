@@ -36,6 +36,8 @@ typedef struct {
     uint8_t report_reasons[5]; // count per report reason category (5 options, no Other)
     uint32_t addr_ip;     // host IPv4 (network byte order)
     uint16_t direct_port; // host direct UDP port (host byte order)
+    uint8_t host_pk[32];  // host identity X25519 public key (pinned from the beacon; CHALLENGE must match)
+    bool has_host_pk;
     uint64_t instance_id;
     uint64_t last_seen_ms;
 } NetLobbyInfo;
@@ -47,6 +49,8 @@ typedef struct {
     bool is_host;
     bool is_self;
     bool mic_muted;       // force-muted (mic-banned) by host until unmuted
+    uint32_t addr_ip;     // direct UDP endpoint as observed by the host (0 for the host's own entry / unknown)
+    uint16_t direct_port; // host byte order; enables direct peer-to-peer DMs without host relay
 } NetLobbyPlayer;
 
 typedef struct {
@@ -142,6 +146,12 @@ void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len);
 const char *net_lobby_status(bool *is_error);
 void net_lobby_clear_status(void);
 bool net_lobby_take_banned_alert(void);
+
+// CSPRNG 6-char lobby ID (out must hold 7 bytes); shared by the launcher and in-game Online tabs.
+void net_lobby_new_id(char out[7]);
+
+// Testing-only override: skips ONLY the snapshot trailer TID/name match when LARECOMP_TEMP_RANDOM_TEST_ID is 1.
+void net_lobby_set_skip_trailer_id_check(bool skip);
 
 #ifdef __cplusplus
 }

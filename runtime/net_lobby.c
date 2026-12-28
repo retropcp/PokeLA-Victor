@@ -43,12 +43,14 @@ typedef int net_sock_t;
 
 #define NET_MAGIC          0x4C564C50u /* "PLVL" LE */
 #define NET_SAVE_MAGIC     0x53564C50u /* "PLVS" LE (TCP frame header) */
+#define NET_SNAP_DL_MAGIC  0x44564C50u /* "PLVD" LE (TCP host-snapshot download request header) */
 #define NET_PKMS_MAGIC     0x50564C50u /* "PLVP" LE (compact PA8 snapshot) */
 #define NET_PA8_PARTY_SZ   0x178u
 #define NET_PA8_BOX_SZ     0x168u
-#define NET_MAX_SNAP_BYTES (8u + 6u * NET_PA8_PARTY_SZ + 960u * NET_PA8_BOX_SZ)
+#define NET_SNAP_TRAILER_SZ 22u  // profile trailer appended to every PLVP: tid u32 | mission u8 | star u8 | name 16B
+#define NET_MAX_SNAP_BYTES (8u + 6u * NET_PA8_PARTY_SZ + 960u * NET_PA8_BOX_SZ + NET_SNAP_TRAILER_SZ)
 #define NET_PLA_SAVE_SIZE  1289478u    /* exact byte size of PLA save_0/main */
-#define NET_PROTO_VER      1
+#define NET_PROTO_VER      2  // v2: pinned host identity key in beacons, AEAD control packets, encrypted snapshot uploads
 #define NET_MAX_PKT     4096
 #define NET_MAX_SAVE_RX 8
 #define NET_BEACON_MS   1500
@@ -83,7 +85,8 @@ enum {
     MSG_DM_REG      = 21,
     MSG_HOST_CLAIM  = 22,
     MSG_REJOIN      = 23,
-    MSG_VOICE       = 24
+    MSG_VOICE       = 24,
+    MSG_REVERIFY_REQ = 25   // host -> rejoined peer: fresh nonce; peer must re-upload its snapshot (15 s deadline)
 };
 
 enum {
@@ -118,6 +121,16 @@ typedef struct {
     uint8_t session_key[32];
     uint64_t last_seen_ms;
     uint64_t last_chat_ms;
+    uint64_t last_sync_ms;          // MSG_SYNC rate limit (1/s per peer)
+    uint64_t voice_win_ms;          // voice flood window start (75 pkt/s per peer)
+    uint32_t voice_count;
+    uint64_t verify_deadline_ms;    // rejoined peer must re-verify its snapshot by this time (0 = none)
+    bool verify_inflight;           // snapshot verification running on a worker thread (peer TTL paused meanwhile)
+    uint64_t next_reverify_ms;      // periodic anti-cheat: host re-requests a fresh snapshot when due (0 = due now)
+    uint64_t rx_ring[128];          // AEAD nonce replay cache (chat/DM)
+    uint32_t rx_ring_idx;
+    uint64_t voice_rx_ring[128];    // separate voice replay cache so voice rates don't evict chat nonces
+    uint32_t voice_rx_idx;
 } HostPeer;
 
 typedef struct {
@@ -133,6 +146,24 @@ typedef struct {
 } PendingSaveRx;
 
 typedef struct {
+    int slot;
+    uint64_t uid;
+    bool was_authed;
+    bool ok;
+    bool over_cap;
+    uint8_t snap_hash[32];
+} VerifyResult;
+
+typedef struct {
+    char tmp_path[160];
+    uint8_t level_cap;
+    int slot;
+    uint64_t uid;
+    bool was_authed;
+    uint8_t snap_hash[32];
+} VerifyJob;
+
+typedef struct {
     bool active;
     uint64_t peer_uid;
     char peer_name[16];
@@ -142,6 +173,9 @@ typedef struct {
     NetChatMsg msgs[NET_LOBBY_MAX_CHAT];
     int msg_count;
     bool has_pending_tx;
+    bool sent_ours;  // we already sent our DM public key directly to this peer (exchange ping-pong guard)
+    uint64_t last_exchange_ms;  // last direct key-exchange send (throttle + loss-recovery re-reply)
+    uint64_t last_pending_ms;   // last pre-key DM stored (flood guard; separate from last_rx_ms so the flush isn't self-rate-limited)
     char pending_tx[NET_LOBBY_CHAT_LEN + 1];
     bool has_pending_rx;
     uint8_t pending_rx[NET_MAX_PKT];
@@ -158,6 +192,7 @@ static struct {
     uint16_t save_tcp_port;
     uint64_t instance_id;
     NetSaveVerifierFn verify_fn;
+    bool skip_trailer_id_check;     // temp testing only (LARECOMP_TEMP_RANDOM_TEST_ID=1): skips trailer TID/name match
     char self_save_path[1024];
     PendingSaveRx save_rx[NET_MAX_SAVE_RX];
 
@@ -171,6 +206,8 @@ static struct {
     uint32_t self_tid;
     char host_password[64];
     uint8_t room_key[32];
+    uint8_t host_id_sk[32];         // stable per-lobby host identity keypair (beacon-pinned by guests)
+    uint8_t host_id_pk[32];
 
     // Host-side peer table & banlist
     HostPeer peers[NET_LOBBY_MAX_PLAYERS];
@@ -186,6 +223,9 @@ static struct {
     uint16_t host_save_tcp_port;
     volatile int reverify_state;          // 0=idle, 1=waiting, 2=host OK, -1=failed
     volatile int reverify_upload_failed;
+    volatile int host_snap_state;         // joinee-side host verification: 0=idle, 1=inflight, 2=host OK, -1=failed (written by download thread)
+    int host_snap_failures;               // transport-failure retries used (verify failures are final, not retried)
+    uint32_t lobby_gen;                   // bumped on join/create/leave/host-change; stale download threads must not write results
     uint64_t reverify_start_ms;
     uint8_t reverify_hash[32];
     uint32_t save_tmp_seq;
@@ -240,6 +280,27 @@ static struct {
     bool status_err;
     bool banned_alert;
     uint64_t refresh_until_ms;
+
+    // Guest-side replay caches: separate voice ring so 200 pkt/s voice bursts can't evict chat/state entries.
+    uint64_t guest_rx_ring[256];
+    uint32_t guest_rx_idx;
+    uint64_t voice_rx_ring[256];
+    uint32_t voice_rx_idx;
+    uint64_t voice_last_ms[NET_LOBBY_MAX_PLAYERS];
+
+    // Host-side per-IP join guard: JOIN_REQ pacing + exponential JOIN_AUTH password-attempt cooldown.
+    struct { uint32_t ip; uint64_t last_req_ms; uint64_t cooldown_until_ms; uint32_t fails; } ip_guard[32];
+    int ip_guard_idx;
+    uint64_t join_win_ms;           // global JOIN_REQ window (handshake crypto cap, matters once lobbies are internet-facing)
+    uint32_t join_count;
+
+    // Async snapshot verification: worker threads run the (slow, subprocess) verifier off the tick
+    // thread and push results here; tick_save_tcp drains and applies them. Bounded inflight count.
+    pthread_mutex_t verify_lock;
+    VerifyResult verify_results[8];
+    int verify_result_count;
+    int verify_inflight;
+    uint64_t last_periodic_reverify_ms;  // stagger: at most one periodic re-verification request per second
 } g;
 
 // ------------------------------------------------------------------ utilities
@@ -269,7 +330,55 @@ static void random_bytes(uint8_t *out, size_t n) {
         fclose(f);
         if (got == n) return;
     }
+    static bool seeded = false;  // last-resort fallback only (/dev/urandom unavailable): seed once, never the default seed 1 sequence
+    if (!seeded) { seeded = true; srand((unsigned)(time(NULL) ^ ((unsigned)getpid() << 16) ^ (unsigned)clock())); }
     for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(rand() & 0xFF);
+#endif
+}
+
+typedef struct {
+    net_sock_t sock;
+    uint8_t key[32];                // copied at accept time (room key if authed, else per-peer session key)
+    uint8_t auth_nonce[32];
+    char lobby_id[7];
+    char save_path[1024];
+} SnapDlJob;
+
+typedef struct {
+    struct sockaddr_in host_addr;
+    uint16_t tcp_port;
+    uint8_t auth_nonce[32];
+    uint8_t room_key[32];
+    char lobby_id[7];
+    uint32_t exp_tid;
+    char exp_name[16];
+    uint8_t level_cap, mission_req, star_req, type;
+    bool enforce_stars, free_for_all;
+    bool skip_id_check;
+    uint32_t gen;                   // lobby generation at spawn: stale threads may not write results
+} HostSnapJob;
+
+static void set_blocking(net_sock_t s) {
+#ifdef _WIN32
+    u_long mode = 0;
+    ioctlsocket(s, FIONBIO, &mode);
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
+#endif
+}
+
+static void sock_timeouts(net_sock_t s, int ms) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
+#else
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
 }
 
@@ -385,15 +494,18 @@ static void send_pkt(net_sock_t s, const struct sockaddr_in *to, uint8_t type, c
     sendto(s, (const char *)buf, 8 + len, 0, (const struct sockaddr *)to, sizeof(*to));
 }
 
-static void derive_session_key(uint8_t out[32], const uint8_t sk[32], const uint8_t pk[32], const uint8_t nonce[32]) {
+static bool derive_session_key(uint8_t out[32], const uint8_t sk[32], const uint8_t pk[32], const uint8_t nonce[32]) {
     uint8_t shared[32];
     crypto_x25519(shared, sk, pk);
+    static const uint8_t zero32[32] = {0};
+    if (crypto_verify32(shared, zero32) == 0) { crypto_wipe(shared, sizeof shared); crypto_wipe(out, 32); return false; }  // low-order peer key: predictable session, refuse
     crypto_blake2b_ctx ctx;
     crypto_blake2b_init(&ctx, 32);
     crypto_blake2b_update(&ctx, shared, 32);
     crypto_blake2b_update(&ctx, nonce, 32);
     crypto_blake2b_final(&ctx, out);
     crypto_wipe(shared, sizeof shared);
+    return true;
 }
 
 static uint8_t max_players_cap(uint8_t type) {
@@ -415,10 +527,12 @@ static int find_peer_by_uid(uint64_t uid) {
     return -1;
 }
 
-static void derive_dm_key(uint8_t out[32], const uint8_t my_sk[32], const uint8_t other_pk[32],
+static bool derive_dm_key(uint8_t out[32], const uint8_t my_sk[32], const uint8_t other_pk[32],
                           uint64_t uid_a, uint64_t uid_b) {
     uint8_t shared[32];
     crypto_x25519(shared, my_sk, other_pk);
+    static const uint8_t zero32[32] = {0};
+    if (crypto_verify32(shared, zero32) == 0) { crypto_wipe(shared, sizeof shared); crypto_wipe(out, 32); return false; }  // low-order peer key
     uint64_t lo = uid_a < uid_b ? uid_a : uid_b;
     uint64_t hi = uid_a < uid_b ? uid_b : uid_a;
     uint8_t ids[16];
@@ -430,6 +544,78 @@ static void derive_dm_key(uint8_t out[32], const uint8_t my_sk[32], const uint8_
     crypto_blake2b_update(&ctx, ids, sizeof ids);
     crypto_blake2b_final(&ctx, out);
     crypto_wipe(shared, sizeof shared);
+    return true;
+}
+
+// AEAD nonce replay cache helpers: check read-only before unlock, record only after AEAD verifies.
+static uint64_t replay_hash(const uint8_t *nonce24, uint8_t type, uint64_t extra) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)type * 1099511628211ull ^ extra;
+    for (int i = 0; i < 24; i++) { h ^= nonce24[i]; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+static bool replay_has(const uint64_t *ring, uint32_t n, uint64_t h) {
+    for (uint32_t i = 0; i < n; i++) if (ring[i] == h) return true;
+    return false;
+}
+static void replay_add(uint64_t *ring, uint32_t n, uint32_t *idx, uint64_t h) {
+    ring[(*idx) % n] = h;
+    (*idx)++;
+}
+
+// Room-key AEAD packet used for control traffic (heartbeat/sync/exit/kick/ban/reverify-req):
+// source-IP checks alone were spoofable on a LAN, so every state-changing packet is authenticated.
+static void send_room_plain(uint8_t type, const struct sockaddr_in *to, const uint8_t *plain, uint16_t plen) {
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = type;
+    uint8_t pkt[24 + 16 + 64];
+    if (plen > 64) return;
+    random_bytes(pkt, 24);
+    crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, plain, plen);
+    send_pkt(g.direct_sock, to, type, pkt, (uint16_t)(40 + plen));
+}
+
+static bool room_plain_unlock(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *plain, size_t plain_cap) {
+    if (len < 40 + 1) return false;
+    size_t ct_len = len - 40;
+    if (ct_len > plain_cap) return false;  // Monocypher mac[16] is separate; ct_len is exact plaintext length
+    uint8_t ad[7];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = type;
+    return crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, ct_len) == 0;
+}
+
+// Per-IP join guard helpers (host side).
+static int ip_guard_slot(uint32_t ip) {
+    for (int i = 0; i < 32; i++) if (g.ip_guard[i].ip == ip) return i;
+    int i = g.ip_guard_idx++ % 32;
+    memset(&g.ip_guard[i], 0, sizeof g.ip_guard[i]);
+    g.ip_guard[i].ip = ip;
+    return i;
+}
+static bool ip_join_allowed(uint32_t ip, uint64_t t) {
+    int i = ip_guard_slot(ip);
+    if (g.ip_guard[i].cooldown_until_ms > t) return false;                    // password-attempt backoff
+    if (g.ip_guard[i].last_req_ms > 0 && t - g.ip_guard[i].last_req_ms < 250) return false;  // JOIN_REQ pacing
+    g.ip_guard[i].last_req_ms = t;
+    return true;
+}
+static void ip_auth_failed(uint32_t ip, uint64_t t) {
+    int i = ip_guard_slot(ip);
+    uint32_t f = ++g.ip_guard[i].fails;
+    uint64_t backoff = 1000ull << (f > 5 ? 5 : f - 1);                        // 1s, 2s, 4s, 8s, 16s, 32s
+    if (backoff > 30000) backoff = 30000;
+    g.ip_guard[i].cooldown_until_ms = t + backoff;
+}
+static void ip_auth_ok(uint32_t ip) {
+    int i = ip_guard_slot(ip);
+    g.ip_guard[i].fails = 0;
+    g.ip_guard[i].cooldown_until_ms = 0;
+}
+
+static void host_identity_new(void) {
+    random_bytes(g.host_id_sk, 32);
+    crypto_x25519_public_key(g.host_id_pk, g.host_id_sk);
 }
 
 static DmConv *dm_find(uint64_t uid) {
@@ -481,10 +667,27 @@ static void dm_push_msg(DmConv *d, const char *sender, uint32_t tid, const char 
     if (!is_self) d->unread++;
 }
 
+// STATE-published direct endpoint for a non-host player (host entry has ip=0 by design).
+static bool peer_endpoint(uint64_t uid, struct sockaddr_in *out) {
+    for (int i = 0; i < g.player_count; i++) {
+        if (g.players[i].uid == uid && !g.players[i].is_host && g.players[i].addr_ip != 0 && g.players[i].direct_port != 0) {
+            out->sin_family = AF_INET;
+            out->sin_addr.s_addr = g.players[i].addr_ip;
+            out->sin_port = htons(g.players[i].direct_port);
+            return true;
+        }
+    }
+    return false;
+}
+static bool source_is_peer_endpoint(uint64_t uid, const struct sockaddr_in *from) {
+    struct sockaddr_in ep;
+    return peer_endpoint(uid, &ep) && ep.sin_addr.s_addr == from->sin_addr.s_addr && ep.sin_port == from->sin_port;
+}
+
 static void dm_send_encrypted(DmConv *d, const char *clean) {
     if (!d || !d->has_pk || !clean || !clean[0]) return;
     uint8_t dm_key[32];
-    derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, g.instance_id, d->peer_uid);
+    if (!derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, g.instance_id, d->peer_uid)) return;
     uint8_t plain[20 + NET_LOBBY_CHAT_LEN + 1];
     memset(plain, 0, sizeof plain);
     snprintf((char *)plain, 16, "%s", g.self_name);
@@ -511,13 +714,43 @@ static void dm_send_encrypted(DmConv *d, const char *clean) {
         int slot = find_peer_by_uid(d->peer_uid);
         if (slot >= 0) send_pkt(g.direct_sock, &g.peers[slot].addr, MSG_DM, pkt, (uint16_t)(56 + plen));
     } else if (g.state == NET_STATE_JOINED) {
-        send_pkt(g.direct_sock, &g.host_addr, MSG_DM, pkt, (uint16_t)(56 + plen));
+        struct sockaddr_in dst = g.host_addr;  // relay fallback when no direct endpoint is known
+        peer_endpoint(d->peer_uid, &dst);      // direct peer-to-peer when STATE published one (host never sees it)
+        send_pkt(g.direct_sock, &dst, MSG_DM, pkt, (uint16_t)(56 + plen));
     }
     dm_push_msg(d, g.self_name, g.self_tid, clean, true);
 }
 
+// Direct DM key exchange: our public key goes straight to the peer (room-key AEAD, AAD-bound to both
+// uids, plaintext uid headers for routing). The host is not on this path and cannot substitute keys
+// without also spoofing the sender's STATE-published endpoint (checked on receipt).
+static void guest_send_dm_exchange(uint64_t target_uid) {
+    if (g.state != NET_STATE_JOINED) return;
+    struct sockaddr_in dst;
+    if (!peer_endpoint(target_uid, &dst)) return;
+    { DmConv *d0 = dm_find(target_uid);  // throttle: repeated requests (e.g. from flooded pending DMs) must not spam exchanges
+      if (d0 && d0->last_exchange_ms > 0 && now_ms() - d0->last_exchange_ms < 2000) return; }
+    uint8_t plain[40];
+    put_u64(plain, g.instance_id);
+    memcpy(plain + 8, g.self_dm_pk, 32);
+    uint8_t ad[23];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = MSG_DM_KEY;
+    put_u64(ad + 7, g.instance_id);
+    put_u64(ad + 15, target_uid);
+    uint8_t pkt[16 + 24 + 16 + 40];
+    put_u64(pkt, g.instance_id);
+    put_u64(pkt + 8, target_uid);
+    random_bytes(pkt + 16, 24);
+    crypto_aead_lock(pkt + 56, pkt + 40, g.room_key, pkt + 16, ad, sizeof ad, plain, sizeof plain);
+    send_pkt(g.direct_sock, &dst, MSG_DM_KEY, pkt, sizeof pkt);
+    DmConv *d = dm_find(target_uid);
+    if (d) { d->sent_ours = true; d->last_exchange_ms = now_ms(); }
+}
+
 static void guest_req_dm_key(uint64_t target_uid) {
     if (g.state != NET_STATE_JOINED) return;
+    { struct sockaddr_in ep; if (peer_endpoint(target_uid, &ep)) { guest_send_dm_exchange(target_uid); return; } }  // direct first; host relay below is the fallback
     uint8_t plain[8];
     put_u64(plain, target_uid);
     uint8_t ad[7];
@@ -591,10 +824,11 @@ static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
     if (dst_uid != g.instance_id || src_uid != d->peer_uid) return;
     uint64_t t = now_ms();
     if (d->last_rx_ms > 0 && t - d->last_rx_ms < NET_CHAT_RATE_MS) return;
-    d->last_rx_ms = t;
+    uint64_t rh = replay_hash(p + 16, MSG_DM, src_uid);
+    if (replay_has(g.guest_rx_ring, 256, rh)) return;
 
     uint8_t dm_key[32];
-    derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, src_uid, dst_uid);
+    if (!derive_dm_key(dm_key, g.self_dm_sk, d->peer_pk, src_uid, dst_uid)) return;
     uint8_t ad[23];
     memcpy(ad, g.active.id, 6);
     ad[6] = MSG_DM;
@@ -606,6 +840,8 @@ static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
     int bad = crypto_aead_unlock(plain, p + 40, dm_key, p + 16, ad, sizeof ad, p + 56, ct_len);
     crypto_wipe(dm_key, sizeof dm_key);
     if (bad != 0) return;
+    d->last_rx_ms = t;
+    replay_add(g.guest_rx_ring, 256, &g.guest_rx_idx, rh);
     plain[ct_len] = 0;
     char raw_sender[16], sender[16], text[NET_LOBBY_CHAT_LEN + 1];
     memcpy(raw_sender, plain, 15); raw_sender[15] = 0;
@@ -618,12 +854,33 @@ static void dm_unlock_and_store(DmConv *d, const uint8_t *p, uint16_t len) {
     dm_push_msg(d, d->peer_name, stid, text, false);
 }
 
+// After a DM key becomes available: flush queued outgoing text and any ciphertext received before the key.
+static void dm_flush_pending(DmConv *d) {
+    if (!d || !d->has_pk) return;
+    if (d->has_pending_tx) {
+        char qtxt[NET_LOBBY_CHAT_LEN + 1];
+        snprintf(qtxt, sizeof qtxt, "%s", d->pending_tx);
+        d->has_pending_tx = false;
+        d->pending_tx[0] = 0;
+        if (g.active.chat_enabled) dm_send_encrypted(d, qtxt);
+    }
+    if (d->has_pending_rx) {
+        uint16_t rxlen = d->pending_rx_len;
+        d->has_pending_rx = false;
+        d->pending_rx_len = 0;
+        if (g.active.chat_enabled) dm_unlock_and_store(d, d->pending_rx, rxlen);
+    }
+}
+
 static void password_proof(uint8_t out[32], const uint8_t nonce[32], const char *pw) {
+    // Iterated (10000 rounds) so a captured proof is not offline-crackable at raw BLAKE2b speed.
+    // Both sides use this one function; proto v2 pairs it with per-IP host-side attempt backoff.
     crypto_blake2b_ctx ctx;
     crypto_blake2b_init(&ctx, 32);
     crypto_blake2b_update(&ctx, nonce, 32);
     crypto_blake2b_update(&ctx, (const uint8_t *)pw, strlen(pw));
     crypto_blake2b_final(&ctx, out);
+    for (int i = 1; i < 10000; i++) crypto_blake2b(out, 32, out, 32);
 }
 
 // ------------------------------------------------------------------ host helpers
@@ -659,7 +916,7 @@ static void apply_reports_to_lobby(NetLobbyInfo *info);
 
 static void host_broadcast_beacon(void) {
     apply_reports_to_lobby(&g.active);
-    uint8_t p[72];
+    uint8_t p[103];
     memset(p, 0, sizeof p);
     put_u64(p + 0, g.instance_id);
     put_u16(p + 8, g.direct_port);
@@ -685,18 +942,19 @@ static void host_broadcast_beacon(void) {
     p[64] = g.active.report_count > 5 ? 5 : (uint8_t)g.active.report_count;
     for (int i = 0; i < 5; i++) p[65 + i] = g.active.report_reasons[i];
     p[70] = (g.active.type != 2 && g.active.mic_enabled) ? 1 : 0;
+    memcpy(p + 71, g.host_id_pk, 32);  // identity pin: guests require the CHALLENGE key to match this
 
     struct sockaddr_in bcast = {0};
     bcast.sin_family = AF_INET;
     bcast.sin_port = htons(NET_LOBBY_PORT);
     bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 71);
+    send_pkt(g.direct_sock, &bcast, MSG_BEACON, p, 103);
 
     struct sockaddr_in mcast = {0};
     mcast.sin_family = AF_INET;
     mcast.sin_port = htons(NET_LOBBY_PORT);
     inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
-    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 71);
+    send_pkt(g.direct_sock, &mcast, MSG_BEACON, p, 103);
 }
 
 static void write_lobby_meta(uint8_t out[12]) {
@@ -727,6 +985,8 @@ static void read_lobby_meta(const uint8_t in[12]) {
     g.active.mic_enabled = (g.active.type != 2) && (in[11] != 0);
 }
 
+static void compute_join_receipt(uint8_t out[32], const uint8_t secret[32], const char *id, uint64_t uid);
+
 static void host_send_state(bool rotate_key) {
     uint8_t old_key[32];
     memcpy(old_key, g.room_key, 32);
@@ -734,7 +994,7 @@ static void host_send_state(bool rotate_key) {
     g.state_seq++;
     host_rebuild_players();
 
-    uint8_t plain[32 + 4 + 12 + 2 + NET_LOBBY_MAX_PLAYERS * 29];
+    uint8_t plain[32 + 4 + 12 + 2 + NET_LOBBY_MAX_PLAYERS * 29 + NET_LOBBY_MAX_PLAYERS * 6];
     size_t off = 0;
     memcpy(plain + off, g.room_key, 32); off += 32;
     put_u32(plain + off, g.state_seq); off += 4;
@@ -749,6 +1009,20 @@ static void host_send_state(bool rotate_key) {
         plain[off + 16] = (uint8_t)((g.players[i].is_host ? 1 : 0) | (g.players[i].mic_muted ? 2 : 0));
         off += 17;
     }
+    // Direct endpoints aligned with the players array (observed addresses): lets guests DM each other
+    // peer-to-peer without the host relaying keys or ciphertext. The host's own entry carries ip=0
+    // (guests already reach it via host_addr; it has no observed public address of its own).
+    for (int i = 0; i < g.player_count; i++) {
+        uint32_t ip = 0;
+        uint16_t port = g.direct_port;
+        if (!g.players[i].is_host) {
+            int ps = find_peer_by_uid(g.players[i].uid);
+            if (ps >= 0) { ip = g.peers[ps].addr.sin_addr.s_addr; port = ntohs(g.peers[ps].addr.sin_port); }
+            else port = 0;
+        }
+        put_u32(plain + off, ip); off += 4;
+        put_u16(plain + off, port); off += 2;
+    }
 
     uint8_t ad[7];
     memcpy(ad, g.active.id, 6);
@@ -756,11 +1030,15 @@ static void host_send_state(bool rotate_key) {
 
     for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
         if (!g.peers[i].active || !g.peers[i].authed) continue;
-        uint8_t pkt[24 + 16 + sizeof plain];
+        uint8_t pkt[24 + 16 + sizeof plain + 32];
+        uint8_t plain2[sizeof plain + 32];
+        memcpy(plain2, plain, off);
+        compute_join_receipt(plain2 + off, g.host_report_secret, g.active.id, g.peers[i].uid);  // per-peer receipt, re-issued under this host's secret
         random_bytes(pkt, 24);
         crypto_aead_lock(pkt + 40, pkt + 24, rotate_key ? g.peers[i].session_key : old_key,
-                         pkt, ad, sizeof ad, plain, off);
-        send_pkt(g.direct_sock, &g.peers[i].addr, MSG_STATE, pkt, (uint16_t)(40 + off));
+                         pkt, ad, sizeof ad, plain2, off + 32);
+        crypto_wipe(plain2, sizeof plain2);
+        send_pkt(g.direct_sock, &g.peers[i].addr, MSG_STATE, pkt, (uint16_t)(40 + off + 32));
     }
     crypto_wipe(old_key, sizeof old_key);
     crypto_wipe(plain, sizeof plain);
@@ -814,7 +1092,7 @@ static bool host_has_joined_uid(uint64_t uid) {
 
 static void host_add_joined_uid(uint64_t uid) {
     if (host_has_joined_uid(uid)) return;
-    if (g.host_joined_count < 64) g.host_joined_uids[g.host_joined_count++] = uid;
+    if (g.host_joined_count < 128) g.host_joined_uids[g.host_joined_count++] = uid;
 }
 
 static bool get_join_receipt(const char *id, uint8_t out[32]) {
@@ -970,6 +1248,7 @@ static void handle_beacon(const struct sockaddr_in *from, const uint8_t *p, uint
     }
     info.chat_enabled = (len >= 64) ? (p[63] != 0) : true;
     info.mic_enabled = (info.type != 2 && len >= 71) ? (p[70] != 0) : false;
+    if (len >= 103) { memcpy(info.host_pk, p + 71, 32); info.has_host_pk = true; }
     apply_reports_to_lobby(&info);
     if (len >= 70) {
         uint16_t b_cnt = p[64] > 5 ? 5 : p[64];
@@ -983,6 +1262,9 @@ static void handle_beacon(const struct sockaddr_in *from, const uint8_t *p, uint
 
     for (int i = 0; i < g.discovered_count; i++) {
         if (!strcmp(g.discovered[i].id, info.id)) {
+            // Same lobby ID from a different instance while the real host is still beaconing: a spoofed
+            // beacon must not overwrite the live entry's address/key. Expired entries may be replaced.
+            if (g.discovered[i].instance_id != info.instance_id && t - g.discovered[i].last_seen_ms <= NET_LOBBY_TTL_MS) return;
             g.discovered[i] = info;
             return;
         }
@@ -1106,6 +1388,9 @@ typedef struct {
     struct sockaddr_in host_addr;
     uint16_t tcp_port;
     uint8_t nonce[32];
+    uint8_t enc_key[32];            // AEAD key for the snapshot blob (per-peer session key for the initial
+                                    // upload, room key for re-verification; copied here, never read from g in the thread)
+    char lobby_id[7];
     char save_path[1024];
     uint8_t *pre_buf;
     uint32_t pre_sz;
@@ -1174,6 +1459,7 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
 
     uint8_t *party_buf = NULL; uint8_t party_cnt = 0;
     uint8_t *box_buf = NULL; uint16_t box_cnt = 0;
+    uint32_t prof_tid = 0; uint8_t prof_mission = 0, prof_star = 0; char prof_name[16] = {0};
     for (size_t o = 0; o + 5 <= n;) {
         uint32_t key = get_u32(p + o); o += 4;
         SnapXs x; snap_xs_init(&x, key);
@@ -1218,12 +1504,51 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
                 }
                 free(d);
             }
+        } else if (key == 0xF25C070Eu && bsz >= 0x3Au) {  // KMyStatus: TID + trainer name for the trailer
+            uint8_t *d = (uint8_t *)malloc((size_t)bsz);
+            if (d) {
+                for (size_t i = 0; i < (size_t)bsz; i++) d[i] = p[o + i] ^ snap_xs_next(&x);
+                prof_tid = get_u32(d + 0x10) % 1000000u;
+                size_t j = 0;
+                for (int k = 0; k < 13 && j + 3 < sizeof prof_name; k++) {
+                    unsigned c = d[0x20 + 2 * k] | (d[0x21 + 2 * k] << 8);
+                    if (!c) break;
+                    if (c < 0x80) prof_name[j++] = (char)c;
+                    else if (c < 0x800) { prof_name[j++] = (char)(0xC0 | (c >> 6)); prof_name[j++] = (char)(0x80 | (c & 63)); }
+                    else { prof_name[j++] = (char)(0xE0 | (c >> 12)); prof_name[j++] = (char)(0x80 | ((c >> 6) & 63)); prof_name[j++] = (char)(0x80 | (c & 63)); }
+                }
+                prof_name[j] = 0;
+                free(d);
+            }
+        } else if (key == 0x549B6033u && bsz >= 32u) {  // EventWork: now_quest = current main mission
+            uint8_t *d = (uint8_t *)malloc((size_t)bsz);
+            if (d) {
+                for (size_t i = 0; i < (size_t)bsz; i++) d[i] = p[o + i] ^ snap_xs_next(&x);
+                const uint64_t kNowQuest = 0x1CB3542E27B0AA2Aull;  // FNV-1a 64-bit("now_quest")
+                for (uint64_t off = 8; off + 24 <= bsz; off += 24) {
+                    uint64_t ek = (uint64_t)get_u32(d + off) | ((uint64_t)get_u32(d + off + 4) << 32);
+                    if (ek == kNowQuest) {
+                        int64_t ev = (int64_t)((uint64_t)get_u32(d + off + 8) | ((uint64_t)get_u32(d + off + 12) << 32));
+                        if (ev >= 1 && ev <= 27) prof_mission = (uint8_t)ev;
+                        break;
+                    }
+                }
+                free(d);
+            }
+        } else if (key == 0x50FE632Au && bsz >= 4u) {  // KExpeditionTeamRank: Galaxy star rank
+            uint8_t *d = (uint8_t *)malloc((size_t)bsz);
+            if (d) {
+                for (size_t i = 0; i < (size_t)bsz; i++) d[i] = p[o + i] ^ snap_xs_next(&x);
+                uint32_t v = get_u32(d);
+                if (v <= 10) prof_star = (uint8_t)v;
+                free(d);
+            }
         }
         o += (size_t)bsz;
     }
     free(p);
 
-    uint32_t total = 8u + (uint32_t)party_cnt * NET_PA8_PARTY_SZ + (uint32_t)box_cnt * NET_PA8_BOX_SZ;
+    uint32_t total = 8u + (uint32_t)party_cnt * NET_PA8_PARTY_SZ + (uint32_t)box_cnt * NET_PA8_BOX_SZ + NET_SNAP_TRAILER_SZ;
     uint8_t *snap = (uint8_t *)malloc(total);
     if (snap) {
         put_u32(snap, NET_PKMS_MAGIC);
@@ -1232,12 +1557,41 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
         put_u16(snap + 6, box_cnt);
         size_t pos = 8;
         if (party_cnt > 0 && party_buf) { memcpy(snap + pos, party_buf, party_cnt * NET_PA8_PARTY_SZ); pos += party_cnt * NET_PA8_PARTY_SZ; }
-        if (box_cnt > 0 && box_buf) { memcpy(snap + pos, box_buf, box_cnt * NET_PA8_BOX_SZ); }
+        if (box_cnt > 0 && box_buf) { memcpy(snap + pos, box_buf, box_cnt * NET_PA8_BOX_SZ); pos += box_cnt * NET_PA8_BOX_SZ; }
+        // Profile trailer: lets the verifier (host for guests, guests for the host) cross-check the
+        // claimed TID/name and enforce mission/star gates against snapshot contents, not client claims.
+        put_u32(snap + pos, prof_tid); pos += 4;
+        snap[pos++] = prof_mission;
+        snap[pos++] = prof_star;
+        memcpy(snap + pos, prof_name, 16); pos += 16;
         *out_len = total;
     }
     if (party_buf) free(party_buf);
     if (box_buf) free(box_buf);
     return snap;
+}
+
+static void *save_upload_thread(void *arg);
+
+// Starts a snapshot upload thread; takes ownership of `snap` (may be NULL to build from `sp` in the thread).
+static bool spawn_snapshot_upload(const char *sp, uint8_t *snap, uint32_t sz, const uint8_t nonce[32],
+                                  const uint8_t key[32], bool is_reverify) {
+    SaveUploadJob *job = (SaveUploadJob *)calloc(1, sizeof *job);
+    if (!job) { if (snap) free(snap); return false; }
+    job->host_addr = g.host_addr;
+    job->tcp_port = g.host_save_tcp_port;
+    memcpy(job->nonce, nonce, 32);
+    memcpy(job->enc_key, key, 32);
+    snprintf(job->lobby_id, sizeof job->lobby_id, "%.6s", g.active.id);
+    snprintf(job->save_path, sizeof job->save_path, "%s", sp ? sp : "");
+    job->pre_buf = snap;
+    job->pre_sz = sz;
+    job->is_reverify = is_reverify;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, save_upload_thread, job) == 0) { pthread_detach(tid); return true; }
+    if (snap) free(snap);
+    free(job);
+    return false;
 }
 
 static void *save_upload_thread(void *arg) {
@@ -1246,25 +1600,200 @@ static void *save_upload_thread(void *arg) {
     uint8_t *data = job->pre_buf ? job->pre_buf : build_pkms_snapshot(job->save_path, &sz);
     bool ok = false;
     if (data && sz >= 8 && sz <= NET_MAX_SNAP_BYTES) {
-        net_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s != NET_INVALID_SOCK) {
-            struct sockaddr_in dst = job->host_addr;
-            dst.sin_port = htons(job->tcp_port);
-            if (connect(s, (struct sockaddr *)&dst, sizeof dst) == 0) {
-                uint8_t hdr[40];
-                put_u32(hdr, NET_SAVE_MAGIC);
-                put_u32(hdr + 4, sz);
-                memcpy(hdr + 8, job->nonce, 32);
-                if (tcp_send_all(s, hdr, sizeof hdr) && tcp_send_all(s, data, sz))
-                    ok = true;
+        // Encrypt the whole snapshot as one AEAD blob (nonce24 || mac16 || ciphertext) so the
+        // plaintext front door cannot be sniffed or fed a forged snapshot by a third party.
+        uint32_t wire_sz = sz + 40;
+        uint8_t *wire = (uint8_t *)malloc(wire_sz);
+        if (wire) {
+            uint8_t ad[7];
+            memcpy(ad, job->lobby_id, 6);
+            ad[6] = 26;  // internal snapshot-AEAD domain byte (never a wire MSG type)
+            random_bytes(wire, 24);
+            crypto_aead_lock(wire + 40, wire + 24, job->enc_key, wire, ad, sizeof ad, data, sz);
+            net_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s != NET_INVALID_SOCK) {
+                struct sockaddr_in dst = job->host_addr;
+                dst.sin_port = htons(job->tcp_port);
+                if (connect(s, (struct sockaddr *)&dst, sizeof dst) == 0) {
+                    uint8_t hdr[40];
+                    put_u32(hdr, NET_SAVE_MAGIC);
+                    put_u32(hdr + 4, wire_sz);
+                    memcpy(hdr + 8, job->nonce, 32);
+                    if (tcp_send_all(s, hdr, sizeof hdr) && tcp_send_all(s, wire, wire_sz))
+                        ok = true;
+                }
+                net_close(s);
             }
-            net_close(s);
+            crypto_wipe(wire, wire_sz);
+            free(wire);
         }
     }
     if (!ok && job->is_reverify) g.reverify_upload_failed = 1;
     if (data) free(data);
     free(job);
     return NULL;
+}
+
+// Host side: serve our own PLVP snapshot to a verified joiner (same AEAD blob framing as uploads).
+// Lets joinees cross-check the host against its own stated gates — transparency, not proof against a
+// modified host, which could fabricate any snapshot it likes.
+static void *save_download_thread(void *arg) {
+    SnapDlJob *job = (SnapDlJob *)arg;
+    set_blocking(job->sock);
+    sock_timeouts(job->sock, 10000);
+    uint32_t sz = 0;
+    uint8_t *data = build_pkms_snapshot(job->save_path, &sz);
+    if (data && sz >= 8 && sz <= NET_MAX_SNAP_BYTES) {
+        uint32_t wire_sz = sz + 40;
+        uint8_t *wire = (uint8_t *)malloc(wire_sz);
+        if (wire) {
+            uint8_t ad[7];
+            memcpy(ad, job->lobby_id, 6);
+            ad[6] = 26;
+            random_bytes(wire, 24);
+            crypto_aead_lock(wire + 40, wire + 24, job->key, wire, ad, sizeof ad, data, sz);
+            uint8_t hdr[40];
+            put_u32(hdr, NET_SAVE_MAGIC);
+            put_u32(hdr + 4, wire_sz);
+            memcpy(hdr + 8, job->auth_nonce, 32);
+            tcp_send_all(job->sock, hdr, sizeof hdr);
+            tcp_send_all(job->sock, wire, wire_sz);
+            crypto_wipe(wire, wire_sz);
+            free(wire);
+        }
+    }
+    if (data) free(data);
+    net_close(job->sock);
+    free(job);
+    return NULL;
+}
+
+static int tcp_recv_exact(net_sock_t s, uint8_t *buf, uint32_t len) {
+    uint32_t got = 0;
+    while (got < len) {
+        int n = (int)recv(s, (char *)(buf + got), (int)(len - got), 0);
+        if (n <= 0) return -1;
+        got += (uint32_t)n;
+    }
+    return 0;
+}
+
+// Guest side: download + verify the host's snapshot (schema, trailer vs JOIN_OK claims, PKHeX legality
+// under the lobby level cap). Writes only g.host_snap_state, guarded by lobby generation.
+static void *host_snapshot_thread(void *arg) {
+    HostSnapJob *job = (HostSnapJob *)arg;
+    int result = 0;  // 0 = transport (retryable), 2 = ok, -1 = verification failed (final)
+    uint8_t *plain = NULL;
+    uint32_t pt_len = 0;
+    net_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != NET_INVALID_SOCK) {
+        struct sockaddr_in dst = job->host_addr;
+        dst.sin_port = htons(job->tcp_port);
+        if (connect(s, (struct sockaddr *)&dst, sizeof dst) == 0) {
+            sock_timeouts(s, 10000);
+            uint8_t hdr[40];
+            put_u32(hdr, NET_SNAP_DL_MAGIC);
+            put_u32(hdr + 4, 0);
+            memcpy(hdr + 8, job->auth_nonce, 32);
+            if (tcp_send_all(s, hdr, sizeof hdr)) {
+                uint8_t rhdr[40];
+                if (tcp_recv_exact(s, rhdr, sizeof rhdr) == 0 && get_u32(rhdr) == NET_SAVE_MAGIC) {
+                    uint32_t wsz = get_u32(rhdr + 4);
+                    if (wsz >= 48 && wsz <= NET_MAX_SNAP_BYTES + 40) {
+                        uint8_t *wire = (uint8_t *)malloc(wsz);
+                        if (wire && tcp_recv_exact(s, wire, wsz) == 0) {
+                            pt_len = wsz - 40;
+                            plain = (uint8_t *)malloc(pt_len ? pt_len : 1);
+                            uint8_t ad[7];
+                            memcpy(ad, job->lobby_id, 6);
+                            ad[6] = 26;
+                            if (plain && crypto_aead_unlock(plain, wire + 24, job->room_key, wire, ad, sizeof ad, wire + 40, pt_len) == 0) {
+                                bool schema_ok = pt_len >= 8u + NET_SNAP_TRAILER_SZ && get_u32(plain) == NET_PKMS_MAGIC && plain[4] == 1 &&
+                                                 plain[5] <= 6 && get_u16(plain + 6) <= 960 &&
+                                                 pt_len == 8u + (uint32_t)plain[5] * NET_PA8_PARTY_SZ + (uint32_t)get_u16(plain + 6) * NET_PA8_BOX_SZ + NET_SNAP_TRAILER_SZ;
+                                bool trailer_ok = false;
+                                if (schema_ok) {
+                                    const uint8_t *tr = plain + pt_len - NET_SNAP_TRAILER_SZ;
+                                    uint32_t t_tid = get_u32(tr);
+                                    uint8_t t_mission = tr[4], t_star = tr[5];
+                                    char t_name[17], t_name_san[17];
+                                    memcpy(t_name, tr + 6, 16);
+                                    t_name[16] = 0;
+                                    sanitize_text(t_name, t_name_san, sizeof t_name_san);
+                                    trailer_ok = (t_name_san[0] != 0) &&
+                                                 (job->skip_id_check ||
+                                                  (!(job->exp_tid != 0 && t_tid != job->exp_tid) &&
+                                                   !(job->exp_name[0] && strcmp(t_name_san, job->exp_name) != 0))) &&
+                                                 !(job->type != 2 && !job->free_for_all && job->mission_req > 0 && (t_mission == 0 || t_mission > job->mission_req)) &&
+                                                 !(job->enforce_stars && t_star > job->star_req);
+                                }
+                                bool ok = false;
+                                if (schema_ok && trailer_ok) {
+                                    char tmp_path[160];
+                                    uint64_t rnd64 = 0;
+                                    random_bytes((uint8_t *)&rnd64, sizeof rnd64);
+#ifdef _WIN32
+                                    char tdir[MAX_PATH];
+                                    DWORD dn = GetTempPathA(sizeof tdir, tdir);
+                                    snprintf(tmp_path, sizeof tmp_path, "%splvl_pkms_%08x%08x.bin", dn > 0 ? tdir : "", (unsigned)(uint32_t)rnd64, (unsigned)(uint32_t)(rnd64 >> 32));
+#else
+                                    snprintf(tmp_path, sizeof tmp_path, "/tmp/plvl_pkms_%08x%08x.bin", (unsigned)(uint32_t)rnd64, (unsigned)(uint32_t)(rnd64 >> 32));
+#endif
+                                    FILE *tf = fopen(tmp_path, "wb");
+                                    if (tf) {
+                                        bool wr = (fwrite(plain, 1, pt_len, tf) == pt_len);
+                                        fclose(tf);
+                                        if (wr) {
+                                            char err_buf[160] = "";
+                                            ok = g.verify_fn ? g.verify_fn(tmp_path, job->level_cap, true, err_buf) : false;
+                                        }
+                                        remove(tmp_path);
+                                    }
+                                }
+                                result = ok ? 2 : -1;
+                            }
+                        }
+                        if (wire) { crypto_wipe(wire, wsz); free(wire); }
+                    }
+                }
+            }
+        }
+        net_close(s);
+    }
+    if (plain) { crypto_wipe(plain, pt_len); free(plain); }
+    if (job->gen == g.lobby_gen) {
+        if (result == 2) g.host_snap_state = 2;
+        else if (result == -1) g.host_snap_state = -1;
+        else if (crypto_verify32(g.guest_auth_nonce, job->auth_nonce) != 0) g.host_snap_state = 0;  // nonce rotated mid-flight: retry with the current one
+        else if (++g.host_snap_failures >= 3) g.host_snap_state = -1;
+        else g.host_snap_state = 0;
+    }
+    free(job);
+    return NULL;
+}
+
+static void start_host_snapshot_download(void) {
+    HostSnapJob *job = (HostSnapJob *)calloc(1, sizeof *job);
+    if (!job) { if (++g.host_snap_failures >= 3) g.host_snap_state = -1; return; }
+    job->host_addr = g.host_addr;
+    job->tcp_port = g.host_save_tcp_port;
+    memcpy(job->auth_nonce, g.guest_auth_nonce, 32);
+    memcpy(job->room_key, g.room_key, 32);
+    snprintf(job->lobby_id, sizeof job->lobby_id, "%.6s", g.active.id);
+    job->exp_tid = g.active.host_tid;
+    snprintf(job->exp_name, sizeof job->exp_name, "%s", g.active.host_display);
+    job->level_cap = g.active.level_cap;
+    job->mission_req = g.active.mission_req;
+    job->star_req = g.active.star_req;
+    job->type = g.active.type;
+    job->enforce_stars = g.active.enforce_stars;
+    job->free_for_all = g.active.free_for_all;
+    job->skip_id_check = g.skip_trailer_id_check;
+    job->gen = g.lobby_gen;
+    g.host_snap_state = 1;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, host_snapshot_thread, job) == 0) pthread_detach(tid);
+    else { free(job); g.host_snap_state = 0; if (++g.host_snap_failures >= 3) g.host_snap_state = -1; }
 }
 
 static void host_broadcast_system(const char *msg, int exclude_slot) {
@@ -1275,14 +1804,14 @@ static void host_broadcast_system(const char *msg, int exclude_slot) {
 static void host_complete_join(int slot) {
     HostPeer *hp = &g.peers[slot];
     if (!hp->active || hp->authed || !hp->auth_pending) return;
-    if (g.verify_fn && !hp->save_verified) return;
+    if (!g.verify_fn || !hp->save_verified) return;  // fail closed: no verifier registered means no join
     hp->authed = true;
     hp->auth_pending = false;
     host_add_joined_uid(hp->uid);
     uint8_t rcpt[32];
     compute_join_receipt(rcpt, g.host_report_secret, g.active.id, hp->uid);
     host_rebuild_players();
-    uint8_t plain[32 + 32 + 4 + 12 + 20 + 2 + NET_LOBBY_MAX_PLAYERS * 29];
+    uint8_t plain[32 + 32 + 4 + 12 + 20 + 2 + NET_LOBBY_MAX_PLAYERS * 29 + NET_LOBBY_MAX_PLAYERS * 6];
     size_t off = 0;
     memcpy(plain + off, g.room_key, 32); off += 32;
     memcpy(plain + off, rcpt, 32); off += 32;
@@ -1302,6 +1831,17 @@ static void host_complete_join(int slot) {
         plain[off + 16] = (uint8_t)((g.players[i].is_host ? 1 : 0) | (g.players[i].mic_muted ? 2 : 0));
         off += 17;
     }
+    for (int i = 0; i < g.player_count; i++) {  // endpoints aligned with players (see host_send_state)
+        uint32_t ip = 0;
+        uint16_t port = g.direct_port;
+        if (!g.players[i].is_host) {
+            int ps = find_peer_by_uid(g.players[i].uid);
+            if (ps >= 0) { ip = g.peers[ps].addr.sin_addr.s_addr; port = ntohs(g.peers[ps].addr.sin_port); }
+            else port = 0;
+        }
+        put_u32(plain + off, ip); off += 4;
+        put_u16(plain + off, port); off += 2;
+    }
     uint8_t ad[7];
     memcpy(ad, g.active.id, 6);
     ad[6] = MSG_JOIN_OK;
@@ -1316,8 +1856,90 @@ static void host_complete_join(int slot) {
     host_send_state(false);
 }
 
+static void *save_verify_thread(void *arg) {
+    VerifyJob *job = (VerifyJob *)arg;
+    char err_buf[160] = "";
+    bool ok = g.verify_fn ? g.verify_fn(job->tmp_path, job->level_cap, true, err_buf) : false;
+    remove(job->tmp_path);
+    pthread_mutex_lock(&g.verify_lock);
+    if (g.verify_inflight > 0) g.verify_inflight--;
+    if (g.verify_result_count < 8) {
+        VerifyResult *r = &g.verify_results[g.verify_result_count++];
+        r->slot = job->slot;
+        r->uid = job->uid;
+        r->was_authed = job->was_authed;
+        r->ok = ok;
+        r->over_cap = (strncmp(err_buf, "Over level cap", 14) == 0);
+        memcpy(r->snap_hash, job->snap_hash, 32);
+    }
+    pthread_mutex_unlock(&g.verify_lock);
+    free(job);
+    return NULL;
+}
+
+static uint64_t periodic_reverify_interval_ms(void) {
+    uint64_t v = (uint64_t)(g.player_count > 0 ? g.player_count : 1) * 10000ull;
+    if (v < 60000) v = 60000;
+    if (v > 300000) v = 300000;
+    return v;
+}
+
+static void apply_verify_result(const VerifyResult *r) {
+    int slot = r->slot;
+    if (slot < 0 || slot >= NET_LOBBY_MAX_PLAYERS) return;
+    HostPeer *hp = &g.peers[slot];
+    if (!hp->active || hp->uid != r->uid) return;  // peer left or the slot was reused while verifying
+    hp->verify_inflight = false;
+    if (r->ok) {
+        hp->next_reverify_ms = now_ms() + periodic_reverify_interval_ms();
+        if (!r->was_authed) {
+            hp->save_verified = true;
+            host_complete_join(slot);
+        } else {
+            hp->save_verified = true;       // clears any REJOIN re-verification deadline
+            hp->verify_deadline_ms = 0;
+            // Send AEAD-authenticated OK containing BLAKE2b hash of the exact verified snapshot
+            uint8_t ad[7];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_REVERIFY_OK;
+            uint8_t ack[24 + 16 + 32];
+            random_bytes(ack, 24);
+            crypto_aead_lock(ack + 40, ack + 24, g.room_key, ack, ad, sizeof ad, r->snap_hash, 32);
+            send_pkt(g.direct_sock, &hp->addr, MSG_REVERIFY_OK, ack, sizeof ack);
+        }
+    } else {
+        uint8_t e = r->over_cap ? ERR_LEVELCAP : ERR_INVALID_SAVE;
+        if (r->was_authed) {
+            uint8_t kp[9];
+            put_u64(kp, hp->uid);
+            kp[8] = 0;
+            send_room_plain(MSG_KICK, &hp->addr, kp, sizeof kp);
+            char rmsg[96];
+            snprintf(rmsg, sizeof rmsg, "%s was removed (save changed / failed verification).", hp->name);
+            crypto_wipe(hp, sizeof *hp);
+            host_broadcast_system(rmsg, -1);
+            host_send_state(true);
+        } else {
+            send_pkt(g.direct_sock, &hp->addr, MSG_JOIN_ERR, &e, 1);
+            crypto_wipe(hp, sizeof *hp);
+        }
+    }
+}
+
+static void drain_verify_results(void) {
+    VerifyResult local[8];
+    int n = 0;
+    pthread_mutex_lock(&g.verify_lock);
+    n = g.verify_result_count;
+    if (n > 0) memcpy(local, g.verify_results, sizeof(VerifyResult) * (size_t)n);
+    g.verify_result_count = 0;
+    pthread_mutex_unlock(&g.verify_lock);
+    for (int i = 0; i < n; i++) apply_verify_result(&local[i]);
+}
+
 static void tick_save_tcp(void) {
     if (g.state != NET_STATE_HOSTING || g.save_tcp_sock == NET_INVALID_SOCK) return;
+    drain_verify_results();
     uint64_t t = now_ms();
     // Accept new non-blocking TCP uploads
     for (;;) {
@@ -1357,8 +1979,34 @@ static void tick_save_tcp(void) {
             if (rx->hdr_got == sizeof rx->hdr) {
                 uint32_t magic = get_u32(rx->hdr);
                 uint32_t sz = get_u32(rx->hdr + 4);
+                if (magic == NET_SNAP_DL_MAGIC) {
+                    // Host-snapshot download request: match by source IP + auth nonce like uploads,
+                    // copy key material out, and let a worker thread stream our snapshot back.
+                    int match = -1;
+                    for (int pp = 0; pp < NET_LOBBY_MAX_PLAYERS; pp++) {
+                        if (g.peers[pp].active && g.peers[pp].addr.sin_addr.s_addr == rx->peer_ip &&
+                            crypto_verify32(g.peers[pp].auth_nonce, rx->hdr + 8) == 0) { match = pp; break; }
+                    }
+                    net_sock_t cs = rx->sock;
+                    rx->sock = NET_INVALID_SOCK;
+                    if (match >= 0 && g.self_save_path[0]) {
+                        SnapDlJob *job = (SnapDlJob *)calloc(1, sizeof *job);
+                        if (job) {
+                            job->sock = cs;
+                            memcpy(job->key, g.peers[match].authed ? g.room_key : g.peers[match].session_key, 32);
+                            memcpy(job->auth_nonce, rx->hdr + 8, 32);
+                            snprintf(job->lobby_id, sizeof job->lobby_id, "%.6s", g.active.id);
+                            snprintf(job->save_path, sizeof job->save_path, "%s", g.self_save_path);
+                            pthread_t tid;
+                            if (pthread_create(&tid, NULL, save_download_thread, job) != 0) { net_close(cs); free(job); }
+                            else pthread_detach(tid);
+                        } else net_close(cs);
+                    } else net_close(cs);
+                    free_save_rx(rx);
+                    continue;
+                }
                 // Enforce compact PLVP snapshot bounds before allocating memory
-                if (magic != NET_SAVE_MAGIC || sz < 8u || sz > NET_MAX_SNAP_BYTES) { free_save_rx(rx); continue; }
+                if (magic != NET_SAVE_MAGIC || sz < 48u || sz > NET_MAX_SNAP_BYTES + 40u) { free_save_rx(rx); continue; }  // wire format: 24 nonce + 16 mac + PLVP
                 rx->total = sz;
                 rx->buf = (uint8_t *)malloc(sz);
                 if (!rx->buf) { free_save_rx(rx); continue; }
@@ -1386,14 +2034,45 @@ static void tick_save_tcp(void) {
         }
         if (match >= 0) {
             bool was_authed = g.peers[match].authed;
+            // Decrypt the AEAD blob first: initial uploads use the per-peer session key, re-verification
+            // uploads (already-authed peers) use the room key both sides share after JOIN_OK.
+            uint32_t pt_len = rx->total - 40;
+            uint8_t *plain_buf = (uint8_t *)malloc(pt_len ? pt_len : 1);
+            bool dec_ok = false;
+            if (plain_buf) {
+                uint8_t ad[7];
+                memcpy(ad, g.active.id, 6);
+                ad[6] = 26;
+                dec_ok = crypto_aead_unlock(plain_buf, rx->buf + 24, was_authed ? g.room_key : g.peers[match].session_key,
+                                            rx->buf, ad, sizeof ad, rx->buf + 40, pt_len) == 0;
+            }
             // Strict PLVP binary snapshot schema check in memory before touching disk (zero malware surface!)
-            bool hdr_ok = rx->total >= 8u && get_u32(rx->buf) == NET_PKMS_MAGIC && rx->buf[4] == 1;
-            uint8_t p_cnt = hdr_ok ? rx->buf[5] : 0;
-            uint16_t b_cnt = hdr_ok ? get_u16(rx->buf + 6) : 0;
-            uint32_t expected = 8u + (uint32_t)p_cnt * NET_PA8_PARTY_SZ + (uint32_t)b_cnt * NET_PA8_BOX_SZ;
-            if (!hdr_ok || p_cnt > 6 || b_cnt > 960 || rx->total != expected) {
-                uint8_t e = ERR_INVALID_SAVE;
-                send_pkt(g.direct_sock, &g.peers[match].addr, was_authed ? MSG_KICK : MSG_JOIN_ERR, &e, 1);
+            bool hdr_ok = dec_ok && pt_len >= 8u && get_u32(plain_buf) == NET_PKMS_MAGIC && plain_buf[4] == 1;
+            uint8_t p_cnt = hdr_ok ? plain_buf[5] : 0;
+            uint16_t b_cnt = hdr_ok ? get_u16(plain_buf + 6) : 0;
+            uint32_t expected = 8u + (uint32_t)p_cnt * NET_PA8_PARTY_SZ + (uint32_t)b_cnt * NET_PA8_BOX_SZ + NET_SNAP_TRAILER_SZ;
+            bool trailer_ok = true;
+            uint8_t snap_err = ERR_INVALID_SAVE;
+            if (hdr_ok && p_cnt <= 6 && b_cnt <= 960 && pt_len == expected) {
+                // Profile trailer cross-check: TID/name must match the join claims exactly; mission/star
+                // are enforced against the lobby gates from snapshot CONTENTS (not client claims), so
+                // honest in-lobby progression passes while a forged claim no longer helps.
+                const uint8_t *tr = plain_buf + pt_len - NET_SNAP_TRAILER_SZ;
+                uint32_t t_tid = get_u32(tr);
+                uint8_t t_mission = tr[4], t_star = tr[5];
+                char t_name[17], t_name_san[17];
+                memcpy(t_name, tr + 6, 16);
+                t_name[16] = 0;
+                sanitize_text(t_name, t_name_san, sizeof t_name_san);
+                HostPeer *hp2 = &g.peers[match];
+                if (!t_name_san[0] || (!g.skip_trailer_id_check && (t_tid != hp2->tid || strcmp(t_name_san, hp2->name) != 0))) trailer_ok = false;
+                else if (g.active.type != 2 && !g.active.free_for_all && g.active.mission_req > 0 && (t_mission == 0 || t_mission > g.active.mission_req)) { trailer_ok = false; snap_err = ERR_MISSION; }
+                else if (g.active.enforce_stars && t_star > g.active.star_req) { trailer_ok = false; snap_err = ERR_STARS; }
+            }
+            if (!hdr_ok || !trailer_ok || p_cnt > 6 || b_cnt > 960 || pt_len != expected) {
+                uint8_t e = snap_err;
+                if (was_authed) { uint8_t kp[9]; put_u64(kp, g.peers[match].uid); kp[8] = 0; send_room_plain(MSG_KICK, &g.peers[match].addr, kp, sizeof kp); }
+                else send_pkt(g.direct_sock, &g.peers[match].addr, MSG_JOIN_ERR, &e, 1);
                 if (was_authed) {
                     char rmsg[96];
                     snprintf(rmsg, sizeof rmsg, "%s was removed (invalid save data).", g.peers[match].name);
@@ -1401,63 +2080,72 @@ static void tick_save_tcp(void) {
                     host_broadcast_system(rmsg, -1);
                     host_send_state(true);
                 } else crypto_wipe(&g.peers[match], sizeof g.peers[match]);
+                if (plain_buf) { crypto_wipe(plain_buf, pt_len); free(plain_buf); }
                 free_save_rx(rx);
                 continue;
             }
             char tmp_path[160];
-            char err_buf[160] = "";
-            uint32_t rnd = 0;
-            random_bytes((uint8_t *)&rnd, sizeof rnd);
+            uint64_t rnd64 = 0;
+            random_bytes((uint8_t *)&rnd64, sizeof rnd64);
+            uint32_t rnd = (uint32_t)rnd64, rnd2 = (uint32_t)(rnd64 >> 32);
             g.save_tmp_seq++;
 #ifdef _WIN32
             char tdir[MAX_PATH];
             DWORD dn = GetTempPathA(sizeof tdir, tdir);
-            snprintf(tmp_path, sizeof tmp_path, "%splvl_pkms_%08x_%08x.bin", dn > 0 ? tdir : "", (unsigned)g.save_tmp_seq, (unsigned)rnd);
+            snprintf(tmp_path, sizeof tmp_path, "%splvl_pkms_%08x_%08x%08x.bin", dn > 0 ? tdir : "", (unsigned)g.save_tmp_seq, (unsigned)rnd, (unsigned)rnd2);
 #else
-            snprintf(tmp_path, sizeof tmp_path, "/tmp/plvl_pkms_%08x_%08x.bin", (unsigned)g.save_tmp_seq, (unsigned)rnd);
+            snprintf(tmp_path, sizeof tmp_path, "/tmp/plvl_pkms_%08x_%08x%08x.bin", (unsigned)g.save_tmp_seq, (unsigned)rnd, (unsigned)rnd2);
 #endif
-            bool ok = false;
+            // Verification runs on a worker thread: the subprocess verifier must never block the tick
+            // thread (a crafted snapshot that hangs it would freeze the host's game). Results are
+            // applied by drain_verify_results() at the top of this function on later ticks.
+            uint8_t snap_hash[32];
+            crypto_blake2b(snap_hash, 32, plain_buf, pt_len);
+            bool wrote = false;
             FILE *tf = fopen(tmp_path, "wb");
-            if (tf) {
-                if (fwrite(rx->buf, 1, rx->total, tf) == rx->total) {
-                    fclose(tf);
-                    ok = g.verify_fn ? g.verify_fn(tmp_path, g.active.level_cap, true, err_buf) : true;
-                } else fclose(tf);
-                remove(tmp_path);
-            }
-            if (ok) {
-                if (!was_authed) {
-                    g.peers[match].save_verified = true;
-                    host_complete_join(match);
-                } else {
-                    // Send AEAD-authenticated OK containing BLAKE2b hash of the exact verified snapshot
-                    uint8_t snap_hash[32];
-                    crypto_blake2b(snap_hash, 32, rx->buf, rx->total);
-                    uint8_t ad[7];
-                    memcpy(ad, g.active.id, 6);
-                    ad[6] = MSG_REVERIFY_OK;
-                    uint8_t ack[24 + 16 + 32];
-                    random_bytes(ack, 24);
-                    crypto_aead_lock(ack + 40, ack + 24, g.room_key, ack, ad, sizeof ad, snap_hash, 32);
-                    send_pkt(g.direct_sock, &g.peers[match].addr, MSG_REVERIFY_OK, ack, sizeof ack);
+            if (tf) { wrote = (fwrite(plain_buf, 1, pt_len, tf) == pt_len); fclose(tf); if (!wrote) remove(tmp_path); }
+            bool queued = false;
+            if (wrote && g.verify_fn) {  // fail closed: no verifier means no queue, immediate rejection below
+                pthread_mutex_lock(&g.verify_lock);
+                bool full = g.verify_inflight >= 4;
+                if (!full) g.verify_inflight++;
+                pthread_mutex_unlock(&g.verify_lock);
+                if (!full) {
+                    VerifyJob *job = (VerifyJob *)calloc(1, sizeof *job);
+                    if (job) {
+                        snprintf(job->tmp_path, sizeof job->tmp_path, "%s", tmp_path);
+                        job->level_cap = g.active.level_cap;
+                        job->slot = match;
+                        job->uid = g.peers[match].uid;
+                        job->was_authed = was_authed;
+                        memcpy(job->snap_hash, snap_hash, 32);
+                        g.peers[match].verify_inflight = true;
+                        g.peers[match].last_seen_ms = t;  // TTL pauses while inflight (see tick expiry)
+                        pthread_t tid;
+                        if (pthread_create(&tid, NULL, save_verify_thread, job) == 0) { pthread_detach(tid); queued = true; }
+                        else { free(job); g.peers[match].verify_inflight = false; }
+                    }
+                    if (!queued) { pthread_mutex_lock(&g.verify_lock); if (g.verify_inflight > 0) g.verify_inflight--; pthread_mutex_unlock(&g.verify_lock); }
                 }
-            } else {
-                uint8_t e = (strncmp(err_buf, "Over level cap", 14) == 0) ? ERR_LEVELCAP : ERR_INVALID_SAVE;
-                send_pkt(g.direct_sock, &g.peers[match].addr, was_authed ? MSG_KICK : MSG_JOIN_ERR, &e, 1);
-                if (was_authed) {
-                    char rmsg[96];
-                    snprintf(rmsg, sizeof rmsg, "%s was removed (save changed / failed verification).", g.peers[match].name);
-                    crypto_wipe(&g.peers[match], sizeof g.peers[match]);
-                    host_broadcast_system(rmsg, -1);
-                    host_send_state(true);
-                } else crypto_wipe(&g.peers[match], sizeof g.peers[match]);
             }
+            if (!queued) {
+                if (wrote) remove(tmp_path);
+                VerifyResult fr;
+                memset(&fr, 0, sizeof fr);
+                fr.slot = match;
+                fr.uid = g.peers[match].uid;
+                fr.was_authed = was_authed;
+                fr.ok = false;
+                apply_verify_result(&fr);
+            }
+            if (plain_buf) { crypto_wipe(plain_buf, pt_len); free(plain_buf); }
         }
         free_save_rx(rx);
     }
 }
 
 void net_lobby_set_save_verifier(NetSaveVerifierFn fn) { g.verify_fn = fn; }
+void net_lobby_set_skip_trailer_id_check(bool skip) { g.skip_trailer_id_check = skip; }
 void net_lobby_set_save_path(const char *path) { snprintf(g.self_save_path, sizeof g.self_save_path, "%s", path ? path : ""); }
 
 static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, const uint8_t *p, uint16_t len) {
@@ -1478,39 +2166,63 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             sanitize_text(raw_rn, rname, sizeof rname);
             if (!rname[0]) snprintf(rname, sizeof rname, "Trainer");
             int slot = find_peer_by_uid(ruid);
-            if (slot < 0) slot = find_peer_by_addr(from);
+            bool known = slot >= 0 && g.peers[slot].authed;
+            if (slot < 0) {
+                slot = find_peer_by_addr(from);
+                if (slot >= 0 && g.peers[slot].uid == ruid && g.peers[slot].authed) known = true;
+            }
             if (slot < 0) {
                 for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
                     if (!g.peers[i].active) { slot = i; break; }
             }
             if (slot < 0) return;
             HostPeer *hp = &g.peers[slot];
-            if (!hp->active || hp->uid != ruid) {
+            if (!known) {
+                // Unknown to this host (typical after failover): room-key AEAD proves former membership,
+                // but this host never verified the snapshot. Admit provisionally; a fresh snapshot upload
+                // is required within 15 s (MSG_REVERIFY_REQ), and tick kicks on deadline expiry.
                 crypto_wipe(hp, sizeof *hp);
                 hp->active = true;
                 hp->authed = true;
-                hp->save_verified = true;
+                hp->save_verified = false;
+                hp->verify_deadline_ms = t + 15000;
                 hp->uid = ruid;
                 hp->tid = rtid;
                 snprintf(hp->name, sizeof hp->name, "%s", rname);
                 memcpy(hp->session_key, g.room_key, 32);
+                random_bytes(hp->auth_nonce, 32);
                 host_add_joined_uid(ruid);
+                hp->addr = *from;
+                hp->last_seen_ms = t;
+                memcpy(hp->dm_pk, plain + 28, 32);
+                hp->has_dm_pk = true;
+                send_room_plain(MSG_REVERIFY_REQ, &hp->addr, hp->auth_nonce, 32);
+            } else {
+                // Known peer reconnecting (address change): keep this host session's verification status.
+                hp->addr = *from;
+                hp->last_seen_ms = t;
+                memcpy(hp->dm_pk, plain + 28, 32);
+                hp->has_dm_pk = true;
             }
-            hp->addr = *from;
-            hp->last_seen_ms = t;
-            memcpy(hp->dm_pk, plain + 28, 32);
-            hp->has_dm_pk = true;
             host_send_state(false);
             return;
         }
         if (type == MSG_REPORT && len >= 48) {
+            uint8_t rplain[48];
+            const uint8_t *rp = p;
+            if (len == 40 + 48) {  // in-lobby reports arrive room-key AEAD-wrapped (receipt stays off the LAN)
+                uint8_t ad[7];
+                memcpy(ad, g.active.id, 6);
+                ad[6] = MSG_REPORT;
+                if (crypto_aead_unlock(rplain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 48) == 0) rp = rplain;
+            }
             char raw_rid[7], rid[7];
-            memcpy(raw_rid, p, 6); raw_rid[6] = 0;
+            memcpy(raw_rid, rp, 6); raw_rid[6] = 0;
             sanitize_alnum(raw_rid, rid, 6);
             if (strlen(rid) == 6 && !strcmp(rid, g.active.id)) {
-                uint64_t ruid = get_u64(p + 7);
-                uint8_t rsn = p[15];
-                const uint8_t *rcpt = p + 16;
+                uint64_t ruid = get_u64(rp + 7);
+                uint8_t rsn = rp[15];
+                const uint8_t *rcpt = rp + 16;
                 uint8_t exp[32];
                 compute_join_receipt(exp, g.host_report_secret, rid, ruid);
                 if (host_has_joined_uid(ruid) && crypto_verify32(exp, rcpt) == 0) {
@@ -1532,6 +2244,12 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 send_pkt(g.direct_sock, from, MSG_JOIN_ERR, &e, 1);
                 return;
             }
+            if (!ip_join_allowed(from->sin_addr.s_addr, t)) return;  // JOIN_REQ pacing + password-attempt backoff
+            if (g.join_win_ms == 0 || t - g.join_win_ms >= 1000) { g.join_win_ms = t; g.join_count = 0; }
+            if (++g.join_count > 20) return;  // global cap: each attempt costs the host an X25519 derivation
+            { int same_ip = 0;
+              for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) if (g.peers[i].active && g.peers[i].addr.sin_addr.s_addr == from->sin_addr.s_addr) same_ip++;
+              if (same_ip >= 4) return; }  // cap pending+active slots per IP (slot-exhaustion flood from one address)
             host_rebuild_players();
             if (g.player_count >= g.active.max_players) {
                 uint8_t e = ERR_FULL;
@@ -1610,14 +2328,14 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                     hp->has_dm_pk = true;
                 }
             }
-            random_bytes(hp->host_sk, 32);
-            crypto_x25519_public_key(hp->host_pk, hp->host_sk);
+            memcpy(hp->host_sk, g.host_id_sk, 32);
+            memcpy(hp->host_pk, g.host_id_pk, 32);
             random_bytes(hp->auth_nonce, 32);
-            derive_session_key(hp->session_key, hp->host_sk, hp->client_pk, hp->auth_nonce);
+            if (!derive_session_key(hp->session_key, g.host_id_sk, hp->client_pk, hp->auth_nonce)) { crypto_wipe(hp, sizeof *hp); return; }
 
             uint8_t ch[67];
             ch[0] = g.active.is_private ? 1 : 0;
-            memcpy(ch + 1, hp->host_pk, 32);
+            memcpy(ch + 1, g.host_id_pk, 32);
             memcpy(ch + 33, hp->auth_nonce, 32);
             put_u16(ch + 65, g.save_tcp_port);
             send_pkt(g.direct_sock, from, MSG_CHALLENGE, ch, sizeof ch);
@@ -1626,7 +2344,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
         int slot = find_peer_by_addr(from);
         if (slot < 0) return;
         HostPeer *hp = &g.peers[slot];
-        hp->last_seen_ms = t;
+        // last_seen_ms is refreshed only by authenticated packets below (a spoofed source address
+        // must not keep a dead peer alive or reset its timeout).
 
         if (type == MSG_JOIN_AUTH && !hp->authed && !hp->auth_pending && len >= 39) {
             if (strncmp((const char *)p, g.active.id, 6) != 0) return;
@@ -1636,12 +2355,15 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 int bad = crypto_verify32(expected, p + 7);
                 crypto_wipe(expected, sizeof expected);
                 if (bad != 0) {
+                    ip_auth_failed(from->sin_addr.s_addr, t);
                     uint8_t e = ERR_PASSWORD;
                     send_pkt(g.direct_sock, from, MSG_JOIN_ERR, &e, 1);
                     crypto_wipe(hp, sizeof *hp);
                     return;
                 }
             }
+            ip_auth_ok(from->sin_addr.s_addr);
+            hp->last_seen_ms = t;
             hp->auth_pending = true;
             host_complete_join(slot);
             return;
@@ -1649,16 +2371,27 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
         if (!hp->authed) return;
 
         if (type == MSG_HEARTBEAT) {
-            uint8_t seqb[4];
-            put_u32(seqb, g.state_seq);
-            send_pkt(g.direct_sock, from, MSG_HEARTBEAT, seqb, 4);
+            uint8_t plain[12];
+            if (!room_plain_unlock(type, p, len, plain, sizeof plain) || get_u64(plain) != hp->uid) return;
+            hp->last_seen_ms = t;
+            uint8_t resp[12];
+            put_u64(resp, hp->uid);
+            put_u32(resp + 8, g.state_seq);
+            send_room_plain(MSG_HEARTBEAT, from, resp, sizeof resp);
             return;
         }
         if (type == MSG_SYNC) {
+            uint8_t plain[8];
+            if (!room_plain_unlock(type, p, len, plain, sizeof plain) || get_u64(plain) != hp->uid) return;
+            if (hp->last_sync_ms > 0 && t - hp->last_sync_ms < 1000) return;  // full-state broadcast is expensive: 1/s per peer
+            hp->last_sync_ms = t;
+            hp->last_seen_ms = t;
             host_send_state(false);
             return;
         }
         if (type == MSG_EXIT) {
+            uint8_t eplain[9];
+            if (!room_plain_unlock(type, p, len, eplain, sizeof eplain) || get_u64(eplain) != hp->uid) return;
             char msg[64];
             snprintf(msg, sizeof msg, "%s left the lobby.", hp->name);
             crypto_wipe(hp, sizeof *hp);
@@ -1668,7 +2401,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
         }
         if (type == MSG_CHAT && len > 40 + 20) {
             if (t - hp->last_chat_ms < NET_CHAT_RATE_MS) return;
-            hp->last_chat_ms = t;
+            uint64_t rh = replay_hash(p, type, hp->uid);
+            if (replay_has(hp->rx_ring, 128, rh)) return;
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_CHAT;
@@ -1676,6 +2410,9 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             size_t ct_len = len - 40;
             if (ct_len >= sizeof plain) return;
             if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, ct_len) != 0) return;
+            hp->last_chat_ms = t;
+            replay_add(hp->rx_ring, 128, &hp->rx_ring_idx, rh);
+            hp->last_seen_ms = t;
             plain[ct_len] = 0;
             char text[NET_LOBBY_CHAT_LEN + 1];
             if (!g.active.chat_enabled) return;
@@ -1693,6 +2430,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             ad[6] = MSG_DM_REG;
             uint8_t plain[32];
             if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 32) != 0) return;
+            hp->last_seen_ms = t;
             memcpy(hp->dm_pk, plain, 32);
             hp->has_dm_pk = true;
             return;
@@ -1703,6 +2441,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             ad[6] = MSG_DM_KEY_REQ;
             uint8_t plain[8];
             if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 8) != 0) return;
+            hp->last_seen_ms = t;
             uint64_t target_uid = get_u64(plain);
             uint8_t resp[40];
             put_u64(resp, target_uid);
@@ -1733,15 +2472,24 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             uint64_t dst_uid = get_u64(p + 8);
             if (src_uid != hp->uid || dst_uid == src_uid) return;
             if (t - hp->last_chat_ms < NET_CHAT_RATE_MS) return;
-            hp->last_chat_ms = t;
+            uint64_t rh = replay_hash(p + 16, type, src_uid);
+            if (replay_has(hp->rx_ring, 128, rh)) return;
             if (dst_uid == g.instance_id) {
                 if (net_lobby_is_blocked(src_uid) || !hp->has_dm_pk) return;
                 DmConv *d = dm_find_or_create(src_uid, hp->name);
                 memcpy(d->peer_pk, hp->dm_pk, 32);
                 d->has_pk = true;
+                uint64_t prev_rx = d->last_rx_ms;
                 dm_unlock_and_store(d, p, len);
+                if (d->last_rx_ms != prev_rx) {
+                    hp->last_chat_ms = t;
+                    hp->last_seen_ms = t;
+                    replay_add(hp->rx_ring, 128, &hp->rx_ring_idx, rh);
+                }
             } else {
                 // Blind relay: host forwards encrypted bytes verbatim and cannot read peer-to-peer DMs!
+                hp->last_chat_ms = t;
+                replay_add(hp->rx_ring, 128, &hp->rx_ring_idx, rh);
                 int ds = find_peer_by_uid(dst_uid);
                 if (ds >= 0) send_pkt(g.direct_sock, &g.peers[ds].addr, MSG_DM, p, len);
             }
@@ -1751,21 +2499,26 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (g.active.type == 2 || !g.active.mic_enabled) return;
             uint64_t src_uid = get_u64(p);
             if (src_uid != hp->uid || hp->mic_muted) return;
-            // Relay encrypted voice packet to all other peers (host drop above enforces force-mute for everyone)
+            if (hp->voice_win_ms == 0 || t - hp->voice_win_ms >= 1000) { hp->voice_win_ms = t; hp->voice_count = 0; }
+            if (++hp->voice_count > 75) return;  // flood window: legit Opus is ~50 pkt/s at 24 kbps
+            uint64_t vrh = replay_hash(p + 8, type, src_uid);
+            if (replay_has(hp->voice_rx_ring, 128, vrh)) return;
+            uint8_t ad[15];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = MSG_VOICE;
+            put_u64(ad + 7, src_uid);
+            uint8_t plain[NET_VOICE_MAX_PKT];
+            size_t ct_len = len - 48;
+            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) != 0) return;  // verify BEFORE relaying (no unauthenticated amplification)
+            replay_add(hp->voice_rx_ring, 128, &hp->voice_rx_idx, vrh);
+            hp->last_seen_ms = t;
+            // Relay verified voice packet to all other peers (host drop above enforces force-mute for everyone)
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
                 if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
                 send_pkt(g.direct_sock, &g.peers[i].addr, MSG_VOICE, p, len);
             }
-            if (!net_lobby_is_blocked(src_uid)) {
-                uint8_t ad[15];
-                memcpy(ad, g.active.id, 6);
-                ad[6] = MSG_VOICE;
-                put_u64(ad + 7, src_uid);
-                uint8_t plain[NET_VOICE_MAX_PKT];
-                size_t ct_len = len - 48;
-                if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0)
-                    net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
-            }
+            if (!net_lobby_is_blocked(src_uid))
+                net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
             return;
         }
         return;
@@ -1795,7 +2548,20 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             memcpy(nonce, p + 33, 32);
             memcpy(g.guest_auth_nonce, nonce, 32);
             g.host_save_tcp_port = len >= 67 ? get_u16(p + 65) : 0;
-            derive_session_key(g.guest_session_key, g.guest_sk, p + 1, nonce);
+            if (g.active.has_host_pk && crypto_verify32(p + 1, g.active.host_pk) != 0) {
+                set_status("Host identity mismatch (possible impersonation).", true);
+                crypto_wipe(g.guest_sk, 32);
+                crypto_wipe(g.pending_password, sizeof g.pending_password);
+                g.state = NET_STATE_IDLE;
+                return;
+            }
+            if (!derive_session_key(g.guest_session_key, g.guest_sk, p + 1, nonce)) {
+                set_status("Lobby handshake failed.", true);
+                crypto_wipe(g.guest_sk, 32);
+                crypto_wipe(g.pending_password, sizeof g.pending_password);
+                g.state = NET_STATE_IDLE;
+                return;
+            }
             // Upload compact PA8-only PLVP snapshot over reliable TCP for host-side verification
             if (g.host_save_tcp_port > 0 && g.self_save_path[0]) {
                 SaveUploadJob *job = (SaveUploadJob *)calloc(1, sizeof *job);
@@ -1803,6 +2569,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                     job->host_addr = g.host_addr;
                     job->tcp_port = g.host_save_tcp_port;
                     memcpy(job->nonce, nonce, 32);
+                    memcpy(job->enc_key, g.guest_session_key, 32);
+                    snprintf(job->lobby_id, sizeof job->lobby_id, "%.6s", g.pending_lobby_id);
                     snprintf(job->save_path, sizeof job->save_path, "%s", g.self_save_path);
                     pthread_t tid;
                     if (pthread_create(&tid, NULL, save_upload_thread, job) == 0) pthread_detach(tid);
@@ -1817,12 +2585,13 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             send_pkt(g.direct_sock, &g.host_addr, MSG_JOIN_AUTH, auth, sizeof auth);
             return;
         }
-        if (type == MSG_JOIN_OK && len >= 40 + 54) {
+        if (type == MSG_JOIN_OK && len >= 40 + 102) {
             uint8_t ad[7];
             memcpy(ad, g.pending_lobby_id, 6);
             ad[6] = MSG_JOIN_OK;
             uint8_t plain[NET_MAX_PKT];
             size_t ct_len = len - 40;
+            size_t pt_len = ct_len;  // Monocypher mac[16] is separate; ct_len is exact plaintext length
             if (crypto_aead_unlock(plain, p + 24, g.guest_session_key, p, ad, sizeof ad, p + 40, ct_len) != 0) {
                 set_status("Lobby handshake failed.", true);
                 g.state = NET_STATE_IDLE;
@@ -1830,7 +2599,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             memcpy(g.room_key, plain, 32);
             size_t off = 32;
-            if (ct_len >= 32 + 32 + 4 + 12 + 20 + 2) {
+            if (pt_len >= 32 + 32 + 4 + 12 + 20 + 2) {
                 save_join_receipt(g.active.id, plain + off); off += 32;
                 g.local_state_seq = get_u32(plain + off); off += 4;
                 read_lobby_meta(plain + off); off += 12;
@@ -1845,7 +2614,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             g.active.max_players = plain[off + 21];
             g.player_count = 0;
             off += 22;
-            for (int i = 0; i < cnt && i < NET_LOBBY_MAX_PLAYERS && off + 29 <= ct_len; i++) {
+            for (int i = 0; i < cnt && i < NET_LOBBY_MAX_PLAYERS && off + 29 <= pt_len; i++) {
                 g.players[i].uid = get_u64(plain + off); off += 8;
                 g.players[i].tid = get_u32(plain + off); off += 4;
                 char raw_pn[16];
@@ -1858,6 +2627,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 g.players[i].is_self = (g.players[i].uid == g.instance_id);
                 g.player_count++;
                 off += 17;
+            }
+            for (int i = 0; i < cnt && i < g.player_count && off + 6 <= pt_len; i++) {
+                g.players[i].addr_ip = get_u32(plain + off); off += 4;
+                g.players[i].direct_port = get_u16(plain + off); off += 2;
             }
             g.active.current = (uint8_t)g.player_count;
             g.state = NET_STATE_JOINED;
@@ -1874,26 +2647,56 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
     }
 
     if (g.state == NET_STATE_JOINED) {
-        if (from->sin_addr.s_addr != g.host_addr.sin_addr.s_addr || from->sin_port != g.host_addr.sin_port) return;
-        g.last_hb_ms = t;
+        bool from_host = from->sin_addr.s_addr == g.host_addr.sin_addr.s_addr && from->sin_port == g.host_addr.sin_port;
+        if (!from_host) {
+            // Direct peer DM traffic bypasses the host: admit only a DM key exchange or a DM whose
+            // claimed sender's STATE-published endpoint matches the packet source exactly.
+            if (type == MSG_DM_KEY && len == 16 + 24 + 16 + 40) {
+                uint64_t suid = get_u64(p), duid = get_u64(p + 8);
+                if (duid == g.instance_id && suid != g.instance_id && !net_lobby_is_blocked(suid) && source_is_peer_endpoint(suid, from)) {
+                    uint64_t rh = replay_hash(p + 16, type, suid);
+                    if (replay_has(g.guest_rx_ring, 256, rh)) return;
+                    uint8_t ad[23];
+                    memcpy(ad, g.active.id, 6);
+                    ad[6] = MSG_DM_KEY;
+                    put_u64(ad + 7, suid);
+                    put_u64(ad + 15, duid);
+                    uint8_t plain[40];
+                    if (crypto_aead_unlock(plain, p + 40, g.room_key, p + 16, ad, sizeof ad, p + 56, 40) == 0 && get_u64(plain) == suid) {
+                        replay_add(g.guest_rx_ring, 256, &g.guest_rx_idx, rh);
+                        DmConv *d = dm_find_or_create(suid, NULL);
+                        memcpy(d->peer_pk, plain + 8, 32);
+                        d->has_pk = true;
+                        dm_flush_pending(d);
+                        if (!d->sent_ours || t - d->last_exchange_ms > 5000) guest_send_dm_exchange(suid);  // re-reply: our first exchange may have been lost (UDP)
+                    }
+                }
+                return;
+            }
+            if (type == MSG_DM && len > 56 + 20) {
+                uint64_t suid = get_u64(p);
+                if (get_u64(p + 8) != g.instance_id || !source_is_peer_endpoint(suid, from)) return;
+                // fall through: the MSG_DM branch below handles it (source already endpoint-validated)
+            } else return;
+        }
+        // last_hb_ms is refreshed only by AEAD-valid packets below: a spoofed source address must not
+        // keep a dead host "alive" and block failover.
         if (type == MSG_HEARTBEAT) {
-            if (len >= 4 && get_u32(p) != g.local_state_seq)
-                send_pkt(g.direct_sock, &g.host_addr, MSG_SYNC, NULL, 0);
+            uint8_t plain[12];
+            if (!room_plain_unlock(type, p, len, plain, sizeof plain) || get_u64(plain) != g.instance_id) return;
+            g.last_hb_ms = t;
+            if (get_u32(plain + 8) != g.local_state_seq) {
+                uint8_t sp[8]; put_u64(sp, g.instance_id);
+                send_room_plain(MSG_SYNC, &g.host_addr, sp, sizeof sp);
+            }
             return;
         }
-        if (type == MSG_EXIT) {
-            set_status("Host closed the lobby.", false);
-            net_lobby_leave();
-            return;
-        }
-        if (type == MSG_KICK) {
-            set_status("You were kicked from the lobby.", true);
-            net_lobby_leave();
-            return;
-        }
-        if (type == MSG_BAN) {
-            g.banned_alert = true;
-            set_status("You are banned from this lobby.", true);
+        if (type == MSG_EXIT || type == MSG_KICK || type == MSG_BAN) {
+            uint8_t plain[9];
+            if (!room_plain_unlock(type, p, len, plain, sizeof plain) || get_u64(plain) != g.instance_id) return;
+            if (type == MSG_EXIT) set_status("Host closed the lobby.", false);
+            else if (type == MSG_KICK) set_status("You were kicked from the lobby.", true);
+            else { g.banned_alert = true; set_status("You are banned from this lobby.", true); }
             net_lobby_leave();
             return;
         }
@@ -1903,6 +2706,9 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             ad[6] = MSG_HOST_CHG;
             uint8_t plain[40];
             if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, 34) != 0) return;
+            g.last_hb_ms = t;
+            g.local_state_seq = 0;  // new host tenure: STATE monotonicity restarts for its state_seq
+            g.lobby_gen++; g.host_snap_state = 0; g.host_snap_failures = 0;  // verify the NEW host's snapshot
             uint32_t new_ip = get_u32(plain);
             uint16_t new_port = get_u16(plain + 4);
             uint64_t new_uid = get_u64(plain + 6);
@@ -1924,7 +2730,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             guest_send_dm_reg();
             return;
         }
-        if (type == MSG_PROMOTE && len >= 40 + 90) {
+        if (type == MSG_PROMOTE && len >= 40 + 90) {  // plaintext is at least the fixed 90-byte header
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_PROMOTE;
@@ -1933,6 +2739,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             bool pok = crypto_aead_unlock(plain, p + 24, g.guest_session_key, p, ad, sizeof ad, p + 40, ct_len) == 0;
             if (!pok) pok = crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, ct_len) == 0;
             if (!pok) return;
+            size_t pt_len = ct_len;
             size_t off = 0;
             memcpy(g.room_key, plain + off, 32); off += 32;
             memcpy(g.active.id, plain + off, 6); g.active.id[6] = 0; off += 6;
@@ -1945,7 +2752,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             memcpy(g.host_password, plain + off, 31); g.host_password[31] = 0; off += 32;
             int carry_n = plain[off++];
             memset(g.peers, 0, sizeof g.peers);
-            for (int i = 0; i < carry_n && i < NET_LOBBY_MAX_PLAYERS && off + 34 <= ct_len; i++) {
+            for (int i = 0; i < carry_n && i < NET_LOBBY_MAX_PLAYERS && off + 34 <= pt_len; i++) {
                 uint32_t pip = get_u32(plain + off); off += 4;
                 uint16_t pport = get_u16(plain + off); off += 2;
                 uint64_t puid = get_u64(plain + off); off += 8;
@@ -1953,6 +2760,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 HostPeer *hp = &g.peers[i];
                 hp->active = true;
                 hp->authed = true;
+                hp->save_verified = true;  // carried over by the old host, which verified them before transfer
                 hp->uid = puid;
                 hp->tid = ptid;
                 hp->addr.sin_family = AF_INET;
@@ -1965,10 +2773,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 if (!hp->name[0]) snprintf(hp->name, sizeof hp->name, "Trainer");
                 hp->last_seen_ms = t;
             }
-            if (off < ct_len) {
+            if (off < pt_len) {
                 int bn = plain[off++];
                 g.ban_count = 0;
-                for (int i = 0; i < bn && i < NET_MAX_BANS && off + 4 <= ct_len; i++) {
+                for (int i = 0; i < bn && i < NET_MAX_BANS && off + 4 <= pt_len; i++) {
                     g.ban_ips[g.ban_count++] = get_u32(plain + off);
                     off += 4;
                 }
@@ -1976,6 +2784,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             g.state = NET_STATE_HOSTING;
             g.is_host = true;
             random_bytes(g.host_report_secret, sizeof g.host_report_secret);
+            host_identity_new();
             g.host_joined_count = 0;
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++)
                 if (g.peers[i].active && g.peers[i].authed) host_add_joined_uid(g.peers[i].uid);
@@ -1993,22 +2802,29 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             return;
         }
         if (type == MSG_STATE && len >= 40 + 50) {
+            uint64_t rh = replay_hash(p, type, 0);
+            if (replay_has(g.guest_rx_ring, 256, rh)) return;
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_STATE;
             uint8_t plain[NET_MAX_PKT];
             size_t ct_len = len - 40;
+            size_t pt_len = ct_len;
             bool ok = crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, ct_len) == 0;
             if (!ok) ok = crypto_aead_unlock(plain, p + 24, g.guest_session_key, p, ad, sizeof ad, p + 40, ct_len) == 0;
             if (!ok) return;
+            replay_add(g.guest_rx_ring, 256, &g.guest_rx_idx, rh);
+            uint32_t sseq = get_u32(plain + 32);
+            if (sseq != 0 && sseq < g.local_state_seq) return;  // stale/replayed state from an earlier host tenure
+            g.last_hb_ms = t;
             memcpy(g.room_key, plain, 32);
             size_t off = 32;
-            g.local_state_seq = get_u32(plain + off); off += 4;
+            g.local_state_seq = sseq; off += 4;
             read_lobby_meta(plain + off); off += 12;
             int cnt = plain[off++];
             g.active.max_players = plain[off++];
             g.player_count = 0;
-            for (int i = 0; i < cnt && i < NET_LOBBY_MAX_PLAYERS && off + 29 <= ct_len; i++) {
+            for (int i = 0; i < cnt && i < NET_LOBBY_MAX_PLAYERS && off + 29 <= pt_len; i++) {
                 g.players[i].uid = get_u64(plain + off); off += 8;
                 g.players[i].tid = get_u32(plain + off); off += 4;
                 char raw_pn[16];
@@ -2022,8 +2838,24 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 g.player_count++;
                 off += 17;
             }
+            for (int i = 0; i < cnt && i < g.player_count && off + 6 <= pt_len; i++) {
+                g.players[i].addr_ip = get_u32(plain + off); off += 4;
+                g.players[i].direct_port = get_u16(plain + off); off += 2;
+            }
+            if (off + 32 <= pt_len) save_join_receipt(g.active.id, plain + off);  // fresh receipt under this host's secret (survives promotion/failover)
             g.active.current = (uint8_t)g.player_count;
             crypto_wipe(plain, sizeof plain);
+            return;
+        }
+        if (type == MSG_REVERIFY_REQ && len == 40 + 32) {
+            // New host does not know us: upload a fresh snapshot under its nonce or be kicked at the deadline.
+            uint8_t plain[32];
+            if (!room_plain_unlock(type, p, len, plain, sizeof plain)) return;
+            g.last_hb_ms = t;
+            memcpy(g.guest_auth_nonce, plain, 32);  // this host's nonce from now on (Play-gate reverify uploads must match it)
+            if (g.host_snap_state == -1) { g.host_snap_state = 0; g.host_snap_failures = 0; }  // fresh nonce: retry host verification
+            if (g.host_save_tcp_port > 0 && g.self_save_path[0])
+                spawn_snapshot_upload(g.self_save_path, NULL, 0, plain, g.room_key, false);
             return;
         }
         if (type == MSG_REVERIFY_OK && len == 40 + 32) {
@@ -2048,19 +2880,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (!d) return;
             memcpy(d->peer_pk, plain + 8, 32);
             d->has_pk = true;
-            if (d->has_pending_tx) {
-                char qtxt[NET_LOBBY_CHAT_LEN + 1];
-                snprintf(qtxt, sizeof qtxt, "%s", d->pending_tx);
-                d->has_pending_tx = false;
-                d->pending_tx[0] = 0;
-                if (g.active.chat_enabled) dm_send_encrypted(d, qtxt);
-            }
-            if (d->has_pending_rx) {
-                uint16_t rxlen = d->pending_rx_len;
-                d->has_pending_rx = false;
-                d->pending_rx_len = 0;
-                if (g.active.chat_enabled) dm_unlock_and_store(d, d->pending_rx, rxlen);
-            }
+            dm_flush_pending(d);
             return;
         }
         if (type == MSG_DM && len > 56 + 20) {
@@ -2073,6 +2893,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (d->has_pk) {
                 dm_unlock_and_store(d, p, len);
             } else {
+                if (d->last_pending_ms > 0 && t - d->last_pending_ms < NET_CHAT_RATE_MS) return;  // pre-key flood guard: direct DMs bypass the host bucket, and dm_unlock's rate limit runs only once a key exists
+                d->last_pending_ms = t;
                 memcpy(d->pending_rx, p, len < sizeof d->pending_rx ? len : sizeof d->pending_rx);
                 d->pending_rx_len = len < sizeof d->pending_rx ? len : (uint16_t)sizeof d->pending_rx;
                 d->has_pending_rx = true;
@@ -2084,17 +2906,29 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (g.active.type == 2 || !g.active.mic_enabled) return;
             uint64_t src_uid = get_u64(p);
             if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid) || net_lobby_is_mic_muted(src_uid)) return;
+            int vi = -1;
+            for (int i = 0; i < g.player_count; i++) if (g.players[i].uid == src_uid) { vi = i; break; }
+            if (vi >= 0) {  // per-speaker pacing (host also caps at 75 pkt/s; this bounds a rogue host/member burst)
+                if (g.voice_last_ms[vi] > 0 && t - g.voice_last_ms[vi] < 8) return;
+                g.voice_last_ms[vi] = t;
+            }
+            uint64_t vrh = replay_hash(p + 8, type, src_uid);
+            if (replay_has(g.voice_rx_ring, 256, vrh)) return;
             uint8_t ad[15];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_VOICE;
             put_u64(ad + 7, src_uid);
             uint8_t plain[NET_VOICE_MAX_PKT];
             size_t ct_len = len - 48;
-            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0)
+            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0) {
+                replay_add(g.voice_rx_ring, 256, &g.voice_rx_idx, vrh);
                 net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
+            }
             return;
         }
         if (type == MSG_CHAT && len > 40 + 20) {
+            uint64_t rh = replay_hash(p, type, 0);
+            if (replay_has(g.guest_rx_ring, 256, rh)) return;
             uint8_t ad[7];
             memcpy(ad, g.active.id, 6);
             ad[6] = MSG_CHAT;
@@ -2102,6 +2936,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             size_t ct_len = len - 40;
             if (ct_len >= sizeof plain) return;
             if (crypto_aead_unlock(plain, p + 24, g.room_key, p, ad, sizeof ad, p + 40, ct_len) != 0) return;
+            replay_add(g.guest_rx_ring, 256, &g.guest_rx_idx, rh);
+            g.last_hb_ms = t;
             plain[ct_len] = 0;
             char raw_sender[16], sender[16], text[NET_LOBBY_CHAT_LEN + 1];
             memcpy(raw_sender, plain, 15); raw_sender[15] = 0;
@@ -2145,6 +2981,10 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
                 uint16_t new_port = get_u16(plain + 14);
                 uint32_t new_tid = get_u32(plain + 16);
                 if (new_uid == 0 || new_uid == g.instance_id || new_port == 0) continue;
+                if (now_ms() - g.last_hb_ms < NET_HOST_DEAD_MS) continue;  // host is alive: a claim now is a takeover attempt, not failover
+                { bool is_member = false;
+                  for (int i = 0; i < g.player_count; i++) if (g.players[i].uid == new_uid) { is_member = true; break; }
+                  if (!is_member) continue; }
                 char raw_nh[16], new_host[16];
                 memcpy(raw_nh, plain + 20, 15); raw_nh[15] = 0;
                 sanitize_text(raw_nh, new_host, sizeof new_host);
@@ -2158,6 +2998,8 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
                 g.active.host_tid = new_tid;
                 snprintf(g.active.host_display, sizeof g.active.host_display, "%s", new_host);
                 memcpy(g.guest_session_key, g.room_key, 32);
+                g.local_state_seq = 0;  // new host tenure: STATE monotonicity restarts
+                g.lobby_gen++; g.host_snap_state = 0; g.host_snap_failures = 0;  // verify the NEW host's snapshot
                 int w = 0;
                 for (int i = 0; i < g.player_count; i++) {
                     if (g.players[i].is_host && g.players[i].uid != new_uid) continue;
@@ -2175,25 +3017,9 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
                     set_status(msg, false);
                 }
             }
-            else if (type == MSG_REPORT && plen >= 48) {
-                char raw_rid[7], rid[7];
-                memcpy(raw_rid, buf + 8, 6); raw_rid[6] = 0;
-                sanitize_alnum(raw_rid, rid, 6);
-                if (strlen(rid) != 6) continue;
-                uint64_t ruid = get_u64(buf + 15);
-                uint8_t rsn = buf[23];
-                const uint8_t *rcpt = buf + 24;
-                if (g.state == NET_STATE_HOSTING && !strcmp(rid, g.active.id)) {
-                    uint8_t exp[32];
-                    compute_join_receipt(exp, g.host_report_secret, rid, ruid);
-                    if (!host_has_joined_uid(ruid) || crypto_verify32(exp, rcpt) != 0) continue;
-                    record_report(rid, ruid, rsn);
-                    apply_reports_to_lobby(&g.active);
-                    host_broadcast_beacon();
-                }
-                // Non-host clients intentionally ignore unauthenticated broadcast MSG_REPORT packets:
-                // authoritative report counts arrive via the host's verified MSG_BEACON.
-            }
+            // MSG_REPORT is never accepted on the broadcast socket: receipts are bearer credentials and
+            // must not be broadcast in plaintext. Reports arrive only on the direct socket (AEAD-wrapped
+            // while joined, direct plaintext after leaving), and counts sync back via host beacons.
         } else {
             handle_direct_pkt(&from, type, buf + 8, plen);
         }
@@ -2204,11 +3030,14 @@ static void recv_loop(net_sock_t s, bool is_bcast) {
 bool net_lobby_init(void) {
     if (g.inited) return true;
     NetSaveVerifierFn saved_fn = g.verify_fn;
+    bool saved_skip_id = g.skip_trailer_id_check;
     char saved_path[1024];
     memcpy(saved_path, g.self_save_path, sizeof saved_path);
     memset(&g, 0, sizeof g);
     g.verify_fn = saved_fn;
+    g.skip_trailer_id_check = saved_skip_id;
     memcpy(g.self_save_path, saved_path, sizeof g.self_save_path);
+    pthread_mutex_init(&g.verify_lock, NULL);
     g.bcast_sock = g.direct_sock = g.save_tcp_sock = NET_INVALID_SOCK;
 #ifdef _WIN32
     WSADATA wsa;
@@ -2289,6 +3118,14 @@ bool net_lobby_init(void) {
 
 bool net_lobby_ready(void) { return g.inited; }
 
+void net_lobby_new_id(char out[7]) {
+    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";  // 32 symbols, no confusables
+    uint8_t rb[6];
+    random_bytes(rb, sizeof rb);
+    for (int i = 0; i < 6; i++) out[i] = alpha[rb[i] & 31];
+    out[6] = 0;
+}
+
 void net_lobby_tick(void) {
     if (!g.inited) return;
     recv_loop(g.bcast_sock, true);
@@ -2311,7 +3148,19 @@ void net_lobby_tick(void) {
         }
         bool changed = false;
         for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
-            if (g.peers[i].active && t - g.peers[i].last_seen_ms > NET_PEER_TTL_MS) {
+            if (g.peers[i].active && g.peers[i].verify_deadline_ms > 0 && t > g.peers[i].verify_deadline_ms && !g.peers[i].save_verified) {
+                char name[16];
+                snprintf(name, sizeof name, "%s", g.peers[i].name);
+                uint8_t kp[9]; put_u64(kp, g.peers[i].uid); kp[8] = 0;
+                send_room_plain(MSG_KICK, &g.peers[i].addr, kp, sizeof kp);
+                crypto_wipe(&g.peers[i], sizeof g.peers[i]);
+                char msg[96];
+                snprintf(msg, sizeof msg, "%s was removed (save re-verification timed out).", name);
+                push_chat("", 0, msg, false, true);
+                changed = true;
+                continue;
+            }
+            if (g.peers[i].active && !g.peers[i].verify_inflight && t - g.peers[i].last_seen_ms > NET_PEER_TTL_MS) {
                 bool was_authed = g.peers[i].authed;
                 char name[16];
                 snprintf(name, sizeof name, "%s", g.peers[i].name);
@@ -2322,6 +3171,28 @@ void net_lobby_tick(void) {
                     push_chat("", 0, msg, false, true);
                     changed = true;
                 }
+            }
+        }
+        // Periodic anti-cheat re-verification: request a fresh snapshot from one due peer per second
+        // (staggered so the verifier worker pool is never flooded). Same REQ/deadline machinery as
+        // rejoin: no upload in 20 s, or a failed verify, removes the peer. This catches save-file
+        // edits and cheat-engine changes once the game saves them; transient memory-only edits that
+        // are reverted before saving are inherently invisible to host-side checks.
+        if (t - g.last_periodic_reverify_ms >= 1000) {
+            int due = -1;
+            uint64_t due_at = UINT64_MAX;
+            for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
+                HostPeer *pp = &g.peers[i];
+                if (!pp->active || !pp->authed || !pp->save_verified || pp->verify_inflight || pp->verify_deadline_ms > 0) continue;
+                if (pp->next_reverify_ms <= t && pp->next_reverify_ms < due_at) { due = i; due_at = pp->next_reverify_ms; }
+            }
+            if (due >= 0) {
+                HostPeer *pp = &g.peers[due];
+                random_bytes(pp->auth_nonce, 32);
+                pp->verify_deadline_ms = t + 20000;
+                pp->next_reverify_ms = t + periodic_reverify_interval_ms();
+                send_room_plain(MSG_REVERIFY_REQ, &pp->addr, pp->auth_nonce, 32);
+                g.last_periodic_reverify_ms = t;
             }
         }
         if (changed) host_send_state(true);
@@ -2342,9 +3213,14 @@ void net_lobby_tick(void) {
                 set_status("Timed out waiting for host save verification.", true);
             }
         }
+        if (g.host_snap_state == -1) { set_status("Host save verification failed.", true); net_lobby_leave(); return; }
+        if (g.host_snap_state == 0 && g.host_save_tcp_port > 0) start_host_snapshot_download();
         if (t - g.last_hb_sent_ms >= NET_HB_MS) {
             g.last_hb_sent_ms = t;
-            send_pkt(g.direct_sock, &g.host_addr, MSG_HEARTBEAT, NULL, 0);
+            uint8_t hb[12];
+            put_u64(hb, g.instance_id);
+            put_u32(hb + 8, g.local_state_seq);
+            send_room_plain(MSG_HEARTBEAT, &g.host_addr, hb, sizeof hb);
         }
         // Deterministic failover election when host stops responding (never deletes lobby while >= 1 instance is alive!)
         int my_rank = 0;
@@ -2356,6 +3232,8 @@ void net_lobby_tick(void) {
         uint64_t dead_after = NET_HOST_DEAD_MS + (uint64_t)my_rank * 1500ull;
         if (t - g.last_hb_ms > dead_after) {
             memset(g.peers, 0, sizeof g.peers);
+            random_bytes(g.host_report_secret, sizeof g.host_report_secret);
+            host_identity_new();
             g.state = NET_STATE_HOSTING;
             g.is_host = true;
             g.active.host_tid = g.self_tid;
@@ -2449,10 +3327,14 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
     snprintf(g.host_password, sizeof g.host_password, "%s", (is_private && password) ? password : "");
 
     random_bytes(g.room_key, 32);
+    host_identity_new();
     random_bytes(g.self_dm_sk, 32);
     crypto_x25519_public_key(g.self_dm_pk, g.self_dm_sk);
     memset(g.dms, 0, sizeof g.dms);
     g.blocked_count = 0;
+    g.lobby_gen++;
+    g.host_snap_state = 0;
+    g.host_snap_failures = 0;
     g.state = NET_STATE_HOSTING;
     g.is_host = true;
     g.chat_count = 0;
@@ -2561,15 +3443,18 @@ bool net_lobby_report(const char *lobby_id, uint8_t reason_idx) {
     put_u64(rp + 7, g.instance_id);
     rp[15] = reason_idx;
     memcpy(rp + 16, rcpt, 32);
-    // Deliver via broadcast, multicast, AND directly to the host so reports never drop on multi-adapter Windows PCs
-    struct sockaddr_in bcast = {0};
-    bcast.sin_family = AF_INET; bcast.sin_port = htons(NET_LOBBY_PORT); bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    send_pkt(g.direct_sock, &bcast, MSG_REPORT, rp, sizeof rp);
-    struct sockaddr_in mcast = {0};
-    mcast.sin_family = AF_INET; mcast.sin_port = htons(NET_LOBBY_PORT); inet_pton(AF_INET, NET_LOBBY_MCAST_GROUP, &mcast.sin_addr);
-    send_pkt(g.direct_sock, &mcast, MSG_REPORT, rp, sizeof rp);
+    // Direct to the host only (never broadcast: the receipt is a bearer credential). While joined, the
+    // report is room-key AEAD-wrapped so the receipt is not readable on the wire; after leaving, the
+    // room key is gone and the direct plaintext packet is the only option.
     if (g.state == NET_STATE_JOINED && !strcmp(g.active.id, lobby_id)) {
-        send_pkt(g.direct_sock, &g.host_addr, MSG_REPORT, rp, sizeof rp);
+        uint8_t ad[7];
+        memcpy(ad, g.active.id, 6);
+        ad[6] = MSG_REPORT;
+        uint8_t pkt[24 + 16 + 48];
+        random_bytes(pkt, 24);
+        crypto_aead_lock(pkt + 40, pkt + 24, g.room_key, pkt, ad, sizeof ad, rp, sizeof rp);
+        send_pkt(g.direct_sock, &g.host_addr, MSG_REPORT, pkt, sizeof pkt);
+        send_pkt(g.direct_sock, &g.host_addr, MSG_REPORT, pkt, sizeof pkt);  // UDP: send twice, host dedups by reporter uid
     } else {
         for (int i = 0; i < g.discovered_count; i++) {
             if (!strcmp(g.discovered[i].id, lobby_id) && g.discovered[i].direct_port > 0) {
@@ -2636,6 +3521,9 @@ bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_
     size_t dm_off = 72u + (size_t)party_check_count * 18u;
     memcpy(req + dm_off, g.self_dm_pk, 32);
 
+    g.lobby_gen++;
+    g.host_snap_state = 0;
+    g.host_snap_failures = 0;
     g.state = NET_STATE_CONNECTING;
     g.connect_start_ms = now_ms();
     send_pkt(g.direct_sock, &g.host_addr, MSG_JOIN_REQ, req, (uint16_t)(dm_off + 32u));
@@ -2669,27 +3557,7 @@ bool net_lobby_reverify_save(const char *save_path) {
     g.reverify_start_ms = now_ms();
     g.reverify_state = 1;
 
-    SaveUploadJob *job = (SaveUploadJob *)calloc(1, sizeof *job);
-    if (!job) {
-        free(snap);
-        g.reverify_state = -1;
-        set_status("Out of memory preparing save verification.", true);
-        return false;
-    }
-    job->host_addr = g.host_addr;
-    job->tcp_port = g.host_save_tcp_port;
-    memcpy(job->nonce, g.guest_auth_nonce, 32);
-    snprintf(job->save_path, sizeof job->save_path, "%s", sp);
-    job->pre_buf = snap;
-    job->pre_sz = sz;
-    job->is_reverify = true;
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, save_upload_thread, job) == 0) {
-        pthread_detach(tid);
-        return true;
-    }
-    free(snap);
-    free(job);
+    if (spawn_snapshot_upload(sp, snap, sz, g.guest_auth_nonce, g.room_key, true)) return true;  // helper owns snap now
     g.reverify_state = -1;
     set_status("Could not start save verification upload.", true);
     return false;
@@ -2707,10 +3575,16 @@ void net_lobby_leave(void) {
         if (next_host >= 0) host_transfer_to_slot(next_host, true);
         for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) crypto_wipe(&g.peers[i], sizeof g.peers[i]);
     } else if (g.state == NET_STATE_JOINED) {
-        uint8_t closing = 0;
-        send_pkt(g.direct_sock, &g.host_addr, MSG_EXIT, &closing, 1);
+        uint8_t ep[9];
+        put_u64(ep, g.instance_id);
+        ep[8] = 0;
+        send_room_plain(MSG_EXIT, &g.host_addr, ep, sizeof ep);
     }
     crypto_wipe(g.room_key, sizeof g.room_key);
+    crypto_wipe(g.host_id_sk, sizeof g.host_id_sk);
+    g.lobby_gen++;  // invalidate any in-flight host-snapshot download from the lobby being left
+    g.host_snap_state = 0;
+    g.host_snap_failures = 0;
     crypto_wipe(g.host_password, sizeof g.host_password);
     crypto_wipe(g.pending_password, sizeof g.pending_password);
     crypto_wipe(g.guest_sk, sizeof g.guest_sk);
@@ -2759,8 +3633,10 @@ bool net_lobby_kick(int player_idx) {
     if (!net_lobby_is_host() || player_idx <= 0) return false;
     int slot = peer_slot_for_player_idx(player_idx);
     if (slot < 0) return false;
-    uint8_t r = 0;
-    send_pkt(g.direct_sock, &g.peers[slot].addr, MSG_KICK, &r, 1);
+    uint8_t kp[9];
+    put_u64(kp, g.peers[slot].uid);
+    kp[8] = 0;
+    send_room_plain(MSG_KICK, &g.peers[slot].addr, kp, sizeof kp);
     char msg[64];
     snprintf(msg, sizeof msg, "Kicked %s.", g.peers[slot].name);
     crypto_wipe(&g.peers[slot], sizeof g.peers[slot]);
@@ -2809,8 +3685,10 @@ bool net_lobby_ban(int player_idx) {
     int slot = peer_slot_for_player_idx(player_idx);
     if (slot < 0) return false;
     if (g.ban_count < NET_MAX_BANS) g.ban_ips[g.ban_count++] = g.peers[slot].addr.sin_addr.s_addr;
-    uint8_t r = 1;
-    send_pkt(g.direct_sock, &g.peers[slot].addr, MSG_BAN, &r, 1);
+    uint8_t kp[9];
+    put_u64(kp, g.peers[slot].uid);
+    kp[8] = 1;
+    send_room_plain(MSG_BAN, &g.peers[slot].addr, kp, sizeof kp);
     char msg[64];
     snprintf(msg, sizeof msg, "Banned %s.", g.peers[slot].name);
     crypto_wipe(&g.peers[slot], sizeof g.peers[slot]);

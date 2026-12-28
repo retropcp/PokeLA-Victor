@@ -241,6 +241,7 @@ void net_voice_on_packet(uint64_t src_uid, const uint8_t *opus_data, uint16_t le
     int16_t pcm[NET_VOICE_FRAME_SAMP * 2];
     int samples = opus_decode(v.speakers[slot].dec, opus_data, len, pcm, NET_VOICE_FRAME_SAMP * 2, 0);
     if (samples > 0) {
+        if (SDL_GetAudioStreamAvailable(v.speakers[slot].play_stream) > 96000) return;  // ~3 s queued: drop, don't grow without bound
         SDL_PutAudioStreamData(v.speakers[slot].play_stream, pcm, samples * (int)sizeof(int16_t));
         v.speakers[slot].last_rx_ms = t;
         v.speakers[slot].speak_until = t + SPEAK_HOLD_MS;

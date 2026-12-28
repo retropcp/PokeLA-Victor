@@ -198,7 +198,7 @@ extern "C" void launcher_get_online_profile(
     char name_out[16], uint32_t *tid, uint8_t *mission_num,
     uint8_t *max_pkmn_level, uint8_t *star_rank,
     uint8_t party_check_out[6 * 18], uint8_t *party_check_count,
-    char save_err_out[160]);
+    char save_err_out[160], int *party_count_out, bool *in_galaxy_out);
 
 bool menu_handle_event(const SDL_Event *e) {
     static bool back_down, start_down;
@@ -1836,7 +1836,8 @@ static void tab_online(float scale) {
     float x = 0.0f, w = W_, y = 0.0f;
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    bool prof_has = false, prof_elig = false, prof_valid = false;
+    bool prof_has = false, prof_elig = false, prof_valid = false, prof_galaxy = false;
+    int prof_party = 0;
     char prof_name[16] = "", prof_err[160] = "";
     uint32_t prof_tid = 0;
     uint8_t prof_mission = 0, prof_maxlv = 0, prof_rank = 0, prof_pchk[6 * 18] = {}, prof_pchk_n = 0;
@@ -1845,7 +1846,8 @@ static void tab_online(float scale) {
     launcher_online_prepare();
     if (!net_lobby_ready()) net_lobby_init();
     launcher_get_online_profile(&prof_has, &prof_elig, &prof_valid, prof_name, &prof_tid,
-                                &prof_mission, &prof_maxlv, &prof_rank, prof_pchk, &prof_pchk_n, prof_err);
+                                &prof_mission, &prof_maxlv, &prof_rank, prof_pchk, &prof_pchk_n, prof_err,
+                                &prof_party, &prof_galaxy);
     if (net_lobby_take_banned_alert()) s_open_banned = true;
     bool nerr = false;
     const char *ns = net_lobby_status(&nerr);
@@ -1956,7 +1958,7 @@ static void tab_online(float scale) {
                 bool ok = net_lobby_report(s_rep_target.id, (uint8_t)s_rep_reason);
                 bool rerr = true;
                 const char *rs = ok ? NULL : net_lobby_status(&rerr);
-                if (!ok && rs && *rs) { s_status_msg = rs; s_status_err = true; net_lobby_clear_status(); }
+                if (!ok) { s_status_msg = (rs && *rs) ? rs : "Could not submit report."; s_status_err = true; if (rs && *rs) net_lobby_clear_status(); }
                 else if (ok) { s_status_msg = std::string("Report submitted for \"") + s_rep_target.name + "\" (" + s_rep_target.id + ")"; s_status_err = false; }
                 pthread_mutex_unlock(&g_online_lock);
                 ImGui::CloseCurrentPopup();
@@ -1964,7 +1966,7 @@ static void tab_online(float scale) {
         }
         ImGui::SameLine(0, 12 * s);
         if (ol_modal_btn("##rp_can", "Cancel", abw, 42 * s, false) || x_closed ||
-            (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+            (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
             ImGui::CloseCurrentPopup();
         ol_end_modal();
     };
@@ -2081,6 +2083,7 @@ static void tab_online(float scale) {
                 char em[80]; snprintf(em, sizeof em, "Max players must be a whole number from %d to 100.", min_p);
                 s_cr_err = em;
             } else if (!is_edit && s_cr_priv && pw.empty()) s_cr_err = "Password is required for private lobbies.";
+            else if (s_cr_priv && !pw.empty() && pw.size() < 8) s_cr_err = "Password must be at least 8 characters.";
             else if (bad_cap) s_cr_err = "Level cap must be a whole number from 1 to 100.";
             else {
                 s_cr_maxp = eff_max_p;
@@ -2094,9 +2097,8 @@ static void tab_online(float scale) {
                                      prof_rank, s_cr_chat, eff_mic);
                     s_edit_from_promote = false;
                 } else {
-                    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-                    uint64_t seed = SDL_GetTicksNS() ^ ((uint64_t)prof_tid * 2654435761ull);
-                    char id[7]; for (int k = 0; k < 6; k++) { seed = seed * 6364136223846793005ull + 1; id[k] = alpha[(seed >> 32) % 32]; } id[6] = 0;
+                    char id[7];
+                    net_lobby_new_id(id);  // CSPRNG (was a tick-seeded LCG)
                     net_lobby_create(id, nm.c_str(), prof_name, prof_tid, (uint8_t)s_cr_type,
                                      (uint8_t)s_cr_maxp, s_cr_priv, s_cr_priv ? pw.c_str() : "",
                                      ffa, mreq, (uint8_t)parsed_cap, s_cr_stars, prof_rank, s_cr_chat, eff_mic);
@@ -2107,7 +2109,7 @@ static void tab_online(float scale) {
         }
         ImGui::SameLine(0, 12 * s);
         if (ol_modal_btn("##cr_cancel", "Cancel", abw, 44 * s, false) || x_closed ||
-            (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+            (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))) {
             if (is_edit) {
                 pthread_mutex_lock(&g_online_lock); net_lobby_cancel_edit(); pthread_mutex_unlock(&g_online_lock);
                 s_edit_from_promote = false;
@@ -2126,7 +2128,8 @@ static void tab_online(float scale) {
                                        : "Save verification failed";
         char s_msg[256];
         if (!prof_has) snprintf(s_msg, sizeof s_msg, "Start Pok\xC3\xA9mon Legends: Arceus and save your game before using Online Multiplayer.");
-        else if (!prof_elig) snprintf(s_msg, sizeof s_msg, "You need at least 1 Pok\xC3\xA9mon in your party and to officially join the Galaxy Team (no star required).");
+        else if (!prof_elig) snprintf(s_msg, sizeof s_msg, "You need at least 1 Pok\xC3\xA9mon in your party and to officially join the Galaxy Team (no star required).\nTrainer: %s   \xC2\xB7   Party: %d   \xC2\xB7   Galaxy Team: %s",
+                                     prof_name, prof_party, (prof_galaxy || prof_rank >= 1) ? "Joined" : "Not joined");
         else snprintf(s_msg, sizeof s_msg, "Your save file did not pass integrity and Pok\xC3\xA9mon legality checks.\n%s",
                       prof_err[0] ? prof_err : "Invalid save or illegal Pok\xC3\xA9mon detected.");
         ImVec2 tsz = ol_tsz(LO_F_H2, 22, t_msg);
@@ -2533,7 +2536,7 @@ static void tab_online(float scale) {
             }
             ImGui::SameLine(0, 12 * s);
             if (ol_modal_btn("##ex_no", "Cancel", abw, 42 * s, false) || x_closed ||
-                (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+                (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
                 ImGui::CloseCurrentPopup();
             ol_end_modal();
         }
@@ -2837,7 +2840,7 @@ static void tab_online(float scale) {
             }
         }
         ImGui::SameLine(0, 12 * s);
-        if (ol_modal_btn("##jp_no", "Cancel", abw, 42 * s, false) || x_closed || (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        if (ol_modal_btn("##jp_no", "Cancel", abw, 42 * s, false) || x_closed || (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
             ImGui::CloseCurrentPopup();
         ol_end_modal();
     }
@@ -2884,7 +2887,7 @@ static void tab_online(float scale) {
             s_ftype = -1; s_fvis = -1; s_fmission = 0; s_frank = -1; s_flvl[0] = 0; s_fid[0] = 0; s_fchat = false; s_fmic = false; s_page = 0;
         }
         ImGui::SameLine(0, 12 * s);
-        if (ol_modal_btn("##ft_ok", "Apply", hw, 42 * s, true) || x_closed || (!ui_text_busy() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        if (ol_modal_btn("##ft_ok", "Apply", hw, 42 * s, true) || x_closed || (!ui_text_busy() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))))
             ImGui::CloseCurrentPopup();
         ol_end_modal();
     }

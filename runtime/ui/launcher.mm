@@ -2628,7 +2628,6 @@ static std::string g_online_copied_id;
 static double g_online_copied_until = 0.0;
 static std::string g_online_msg;
 static bool g_online_msg_err = false;
-static uint32_t g_online_rng = 0x5A17C93Du;
 static char g_online_chat_input[NET_LOBBY_CHAT_LEN + 1] = "";
 
 static const char *online_self_name(void) {
@@ -2731,8 +2730,9 @@ static bool pkhex_verify_save(const std::string &path, uint8_t max_level_cap, bo
     err_out[0] = 0;
     char tool[1024];
     if (!rt_resource("zaimport/zaimport" PLAT_EXE_SUFFIX, "build/zaimport/zaimport" PLAT_EXE_SUFFIX, tool, sizeof tool)) {
-        fprintf(stderr, "[online] zaimport not found; skipping save verification\n");
-        return true;
+        fprintf(stderr, "[online] zaimport not found; failing closed\n");
+        snprintf(err_out, 160, "Save verifier component is missing.");
+        return false;  // fail closed: a missing verifier must never silently pass legality checks
     }
     std::string log = path + ".verify.tmp";
     char cap_str[16];
@@ -2744,7 +2744,18 @@ static bool pkhex_verify_save(const std::string &path, uint8_t max_level_cap, bo
         snprintf(err_out, 160, "Could not launch save verifier.");
         return false;
     }
-    int rc = plat_proc_wait(p, true);
+    int rc = -1;
+    {   // Bounded wait: a crafted snapshot must not hang the verifier (and with it the calling thread) forever.
+        uint64_t deadline = SDL_GetTicks() + 20000;
+        while ((rc = plat_proc_wait(p, false)) < 0 && SDL_GetTicks() < deadline) SDL_Delay(50);
+        if (rc < 0) {
+            plat_proc_kill(p);
+            remove(log.c_str());
+            snprintf(err_out, 160, "Save verification timed out.");
+            fprintf(stderr, "[online] save verify timed out\n");
+            return false;
+        }
+    }
     char line[192] = "";
     if (FILE *lf = fopen(log.c_str(), "rb")) {
         size_t n = fread(line, 1, sizeof(line) - 1, lf);
@@ -2941,6 +2952,7 @@ extern "C" void launcher_online_prepare(void) {
     if (!g_online_profile_scanned) online_scan_profile();
     else net_lobby_set_save_path(g_online_save_path.c_str());
     net_lobby_set_save_verifier(pkhex_verify_save_c);
+    net_lobby_set_skip_trailer_id_check(LARECOMP_TEMP_RANDOM_TEST_ID != 0);
 }
 extern "C" void launcher_online_rescan_profile(void) { online_scan_profile(); }
 extern "C" void launcher_get_online_profile(
@@ -2948,7 +2960,7 @@ extern "C" void launcher_get_online_profile(
     char name_out[16], uint32_t *tid, uint8_t *mission_num,
     uint8_t *max_pkmn_level, uint8_t *star_rank,
     uint8_t party_check_out[6 * 18], uint8_t *party_check_count,
-    char save_err_out[160]) {
+    char save_err_out[160], int *party_count_out, bool *in_galaxy_out) {
     if (!g_online_profile_scanned) online_scan_profile();
     if (has_save) *has_save = g_online_profile.has_save;
     if (eligible) *eligible = g_online_profile.eligible;
@@ -2961,6 +2973,8 @@ extern "C" void launcher_get_online_profile(
     if (party_check_out) memcpy(party_check_out, g_online_profile.party_check, 6 * 18);
     if (party_check_count) *party_check_count = g_online_profile.party_check_count;
     if (save_err_out) snprintf(save_err_out, 160, "%s", g_online_profile.save_err);
+    if (party_count_out) *party_count_out = g_online_profile.party_count;
+    if (in_galaxy_out) *in_galaxy_out = g_online_profile.in_galaxy_team;
 }
 static bool online_is_blocked(const std::string &id) {
     return std::find(g_online_blocked_ids.begin(), g_online_blocked_ids.end(), id) != g_online_blocked_ids.end();
@@ -2977,14 +2991,9 @@ static ImU32 lobby_type_bg(LobbyType t) {
          : IM_COL32(189, 174, 255, 38);
 }
 static std::string online_new_lobby_id(void) {
-    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const size_t n = sizeof(alpha) - 1;
-    std::string id(6, 'A');
-    for (int i = 0; i < 6; i++) {
-        g_online_rng = g_online_rng * 1664525u + 1013904223u;
-        id[i] = alpha[(g_online_rng >> 16) % n];
-    }
-    return id;
+    char id[7];
+    net_lobby_new_id(id);  // CSPRNG (was a fixed-seed LCG with a predictable sequence)
+    return std::string(id);
 }
 static std::string online_trim(const char *raw) {
     if (!raw) return "";
@@ -4199,6 +4208,7 @@ extern "C" void launcher_run(const char *root) {
             if (g_tab == TAB_ONLINE || net_lobby_state() != NET_STATE_IDLE || g_play_reverify_waiting) {
                 if (!net_lobby_ready()) {
                     net_lobby_set_save_verifier(pkhex_verify_save_c);
+                    net_lobby_set_skip_trailer_id_check(LARECOMP_TEMP_RANDOM_TEST_ID != 0);
                     net_lobby_init();
                 }
                 bool tx_active = false;
@@ -4439,6 +4449,7 @@ extern "C" void launcher_run(const char *root) {
                             cr_err = em;
                         }
                         else if (!is_edit && cr_private && pw.empty()) cr_err = "Password is required for private lobbies.";
+                        else if (cr_private && !pw.empty() && pw.size() < 8) cr_err = "Password must be at least 8 characters.";
                         else if (bad_cap) cr_err = "Level cap must be a whole number from 1 to 100.";
                         else {
                             cr_max_players = eff_max_p;
@@ -5152,6 +5163,7 @@ extern "C" void launcher_run(const char *root) {
                             int alpha = 105 + (int)(150.0f * grow);
                             cl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), IM_COL32(255, 137, 111, alpha), (bw * 0.5f) * g_s);
                         }
+                        text(cl, F_BODY, 14, cx0 - text_size(F_BODY, 14, "Scanning local LAN...").x / 2, cy0 + 26, C_MUTED, "Scanning local LAN...");
                     } else if (total == 0) {
                         const char *empty_msg = filter_active
                             ? "No lobbies match your current filter."
