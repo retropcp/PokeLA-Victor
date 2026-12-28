@@ -30,6 +30,8 @@ PokeLA-Victor turns your own copy of *Pokémon Legends: Arceus* into a native PC
 
 ## Improvements
 
+- **AMD graphics on Linux and SteamOS** — Fixed a Vulkan memory mapping error on AMD systems using the RADV driver that could leave dialogue boxes empty or hide characters, scenery and effects.
+- **Steam Deck and Steam Machine** — Automatic settings now distinguish Steam Deck LCD and OLED models from Steam Machines. Only the Deck defaults to handheld mode and Deck button prompts. You can still choose either setting manually.
 - **Better Performance in Jubilife:** The renderer keeps more character animation data on supported NVIDIA cards. This reduces time spent transferring data in crowded views.
 - **Working rain and snow:** The weather fixes address particles that hung in the air or stopped falling.
 - **Reduced 90% stutters:** When enough memory is available, the game loads compiled code into memory before play. This can add a little startup time but reduces pauses when you first walk or turn the camera.
