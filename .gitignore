@@ -9,6 +9,7 @@ generated[0-9]*/
 /fonts/*
 !/fonts/README.md
 # build output, caches, saves and settings
+.tmp/
 build/
 /cache/
 save/

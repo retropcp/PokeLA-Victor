@@ -6,7 +6,7 @@ If you used an earlier build from another repository, download this version manu
 
 ## New in v1.1.2
 
-Fixed a Vulkan bug that could leave campfire flames floating above the pot. F9 diagnostics now include the previous 120 frames. See the [v1.1.2 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v112) for details.
+Fixed a Vulkan bug that could leave campfire flames floating above the pot and a separate AMD Linux issue that could hide text and scenery on SteamOS. Controller name entry now keeps the last letter when you press Start, and Steam Machines no longer default to Steam Deck settings. F9 diagnostics now include the previous 120 frames. See the [v1.1.2 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v112) for details.
 
 ## Downloads
 

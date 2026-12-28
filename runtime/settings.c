@@ -504,14 +504,22 @@ bool settings_list_has(const char *list, const char *name) {
     return false;
 }
 
-/// True on a Steam Deck (DMI vendor "Valve"): "Auto" button icons then use the Deck's own names (L1 R1 L2 R2 L3 R3).
+// Steam Machines also report Valve. Only the Deck LCD and OLED select handheld
+// mode and Deck button prompts automatically.
+static bool dmi_matches(const char *path, const char *first, const char *second) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char value[64] = "";
+    if (!fgets(value, sizeof value, f)) value[0] = 0;
+    fclose(f);
+    value[strcspn(value, "\r\n")] = 0;
+    return !strcmp(value, first) || (second && !strcmp(value, second));
+}
+
 int settings_on_steam_deck(void) {
     static int deck = -1;
-    if (deck < 0) {
-        char v[32] = "";
-        FILE *f = fopen("/sys/class/dmi/id/sys_vendor", "r");
-        if (f) { if (!fgets(v, sizeof v, f)) v[0] = 0; fclose(f); }
-        deck = !strncmp(v, "Valve", 5);
-    }
+    if (deck < 0)
+        deck = dmi_matches("/sys/class/dmi/id/sys_vendor", "Valve", NULL) &&
+               dmi_matches("/sys/class/dmi/id/product_name", "Jupiter", "Galileo");
     return deck;
 }

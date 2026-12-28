@@ -1532,9 +1532,11 @@ void vk_exec_init(void) {
     gpu_timer_on = prof_qp != VK_NULL_HANDLE;
     LOG("[vk] GPU timer %s (dynamic resolution goes by %s)\n", gpu_timer_on ? "on" : "off", gpu_timer_on ? "GPU time" : "frame times");
     st_defaults();
-    // The heap's chunk / lazy decision now, on this thread, before the render thread and the build workers exist:
-    // they read gc_shift / gc_lazy directly (a buffer copy can come before any shader was translated)
+#ifndef __linux__
+    // Resolve before the first guest command. Linux does this in backend_guest_heap_prepare
+    // after setup, since the launcher can create the device before the game files exist.
     gmem_chunk_shift();
+#endif
     // The command buffers of every slot, from the pool, before the recorder thread exists: from then on the pool and
     // the buffers are the recorder's (begun, recorded, ended and submitted in packet order)
     for (int i = 0; i < SUBS; i++) {
@@ -4703,7 +4705,8 @@ static bool gmem_import(uint64_t lo, uint64_t size) {
     gmem_mem = mem;
     gmem_size = size;
     gmem_lo = lo;
-    LOG("[vk] guest heap imported for shader global memory: %llu MB from heap offset %llu MB\n", (unsigned long long)(size >> 20), (unsigned long long)(lo >> 20));
+    LOG("[vk] guest memory imported for shaders: %llu MB from window offset %llu MB\n",
+        (unsigned long long)(size >> 20), (unsigned long long)(lo >> 20));
     return true;
 }
 
@@ -4918,7 +4921,10 @@ static bool heap_whole_userptr(void) { return gmem_userptr && !gc_lazy && g_vk.p
 void backend_guest_heap_prepare(void) {
     gmem_userptr = false;
 #ifdef __linux__
-    guest_heap_dmabuf();
+    // Only Link's Awakening draws from HEAP_BASE. Arceus uses a separate physical pool.
+    // Prebinding HEAP_MAX here satisfies gmem_info's size check at the wrong address,
+    // so RADV reads unrelated bytes for glyphs, vertices and compute uniforms.
+    if (g_game_is_la) guest_heap_dmabuf();
 #endif
     if (!g_vk.dev) return;
     gmem_chunk_shift();  // (the chunk / lazy decision, before the first draw binds anything)
@@ -5069,13 +5075,13 @@ static uint32_t gmem_chunk_shift(void) {
 }
 static void gmem_chunk_decide(void) {
     int shift;
-    // Pokémon Z-A has no heap: its window (gwin: physical memory) is imported as one buffer, as before the chunks -
-    // they are laid over HEAP_BASE / HEAP_MAX (data root's extracted/: asked here, the boot may come after this)
+    // Physical pools use a single import. Heap chunks are relative to HEAP_BASE.
+    // On platforms that initialize before boot, also check the files on disk.
     extern bool game_files_are_la(const char *game_dir);
     if (!g_game_is_la || !game_files_are_la("extracted")) {
         gc_lazy = maxwell_gmem_lazy = maxwell_gmem_fs_miss = false;
         gc_shift = 0, gc_n = 0, gc_shift_decided = 0;
-        LOG("[vk] guest memory: direct linear physical window import (full pool)\n");
+        LOG("[vk] guest memory: direct physical window import\n");
         return;
     }
     const char *e = getenv("LARECOMP_VK_GMEM_CHUNK_MB");
