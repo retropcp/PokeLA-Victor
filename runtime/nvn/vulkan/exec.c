@@ -2454,6 +2454,17 @@ static void prep_put(PrepEnt **t, size_t *cap, size_t *n, uint64_t key, void *ob
 #define PREP_GET(tab, key) ({ pthread_mutex_lock(&prep_lock); void *o_ = prep_get(tab, tab##_cap, key); pthread_mutex_unlock(&prep_lock); o_; })
 #define PREP_PUT(tab, key, obj) do { pthread_mutex_lock(&prep_lock); prep_put(&tab, &tab##_cap, &tab##_n, key, obj); pthread_mutex_unlock(&prep_lock); } while (0)
 
+// The prepared and live caches must distinguish the same fragment variants. In particular,
+// a prepared float sampler cannot read an integer view of the same texture.
+static uint64_t hash_fragment_key(uint64_t h, const ShaderKey *fkey) {
+    for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
+    for (int k = 0; k < 4; k++) { h ^= (fkey->stencil_slots >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; }
+    for (int k = 0; k < 4; k++) { h ^= (fkey->sint_slots >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; }
+    h ^= fkey->alpha_test; h *= 0x100000001B3ull;
+    h ^= fkey->dual_source; h *= 0x100000001B3ull;
+    return h;
+}
+
 static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey, const ShaderKey *fkey) {
     uint64_t h = 0xcbf29ce484222325ull;
     const uint64_t c[2] = {vh, fh};
@@ -2461,9 +2472,7 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     for (size_t i = 0; i < sizeof c; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
     b = (const uint8_t *)vkey;
     for (size_t i = 0; i < sizeof *vkey; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
-    for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
-    if (fkey->alpha_test) { h ^= fkey->alpha_test; h *= 0x100000001B3ull; }
-    return h;
+    return hash_fragment_key(h, fkey);
 }
 
 // The caches of programs and pipelines by key (get_program_, draw_): open addressing, doubled at half full. They were
@@ -2518,20 +2527,20 @@ static bool key_memo_on(void) {
 
 static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey);
 static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
-    static struct { uint64_t code[2], fp[2]; ShaderKey vkey; uint8_t rt[8]; uint8_t alpha_test; uint32_t gen; Prog *prog; } m;
+    static struct { uint64_t code[2], fp[2]; ShaderKey vkey, fkey; uint32_t gen; Prog *prog; } m;
     bool on = key_memo_on();
     // (the code fingerprints too: other code at the same address is another program - code_fp)
     uint64_t fp0 = code_fp(&np->stages[0]), fp1 = code_fp(&np->stages[1]);
     if (on && m.prog && m.gen == key_gen && (np->stage_mask & 3) == 3 && m.code[0] == np->stages[0].code_addr &&
         m.code[1] == np->stages[1].code_addr && m.fp[0] == fp0 && m.fp[1] == fp1 && !memcmp(&m.vkey, vkey, sizeof *vkey) &&
-        !memcmp(m.rt, fkey->rt_kind, 8) && m.alpha_test == fkey->alpha_test) {
+        !memcmp(&m.fkey, fkey, sizeof *fkey)) {
         prof_prog_memo++;
         return m.prog;
     }
     Prog *p = get_program_(np, vkey, fkey);
     if (on && p) {
         m.code[0] = np->stages[0].code_addr; m.code[1] = np->stages[1].code_addr; m.fp[0] = fp0; m.fp[1] = fp1;
-        m.vkey = *vkey; memcpy(m.rt, fkey->rt_kind, 8); m.alpha_test = fkey->alpha_test; m.gen = key_gen; m.prog = p;
+        m.vkey = *vkey; m.fkey = *fkey; m.gen = key_gen; m.prog = p;
     }
     return p;
 }
@@ -2547,10 +2556,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     }
     const uint8_t *vb = (const uint8_t *)vkey;
     for (size_t i = 0; i < sizeof *vkey; i++) { h ^= vb[i]; h *= 0x100000001B3ull; }
-    for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
-    for (int k = 0; k < 4; k++) { h ^= (fkey->stencil_slots >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; }
-    for (int k = 0; k < 4; k++) { h ^= (fkey->sint_slots >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; }
-    if (fkey->alpha_test) { h ^= fkey->alpha_test; h *= 0x100000001B3ull; }
+    h = hash_fragment_key(h, fkey);
     if (!h) h = 1;
     KvEnt *slot = kv_find(&prog_kv, h);
     if (slot->key) {
@@ -2689,6 +2695,13 @@ static VkFormat vertex_format_supported(VkFormat f) {
     case VK_FORMAT_R16G16B16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
     default: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
+}
+
+static bool uses_dual_source(uint8_t blend_on, const uint8_t blend[8], uint8_t kind) {
+    if (!(blend_on & 1) || kind) return false;
+    for (int i = 1; i <= 4; i++)
+        if (blend[i] >= 0x10 && blend[i] <= 0x13) return true;  // SRC1 factors below
+    return false;
 }
 
 static VkBlendFactor blend_factor(uint8_t f) {
@@ -2899,7 +2912,8 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
             memcpy(k->blend[i], in->blend[i], 8);
         }
     }
-    k->a2c = in->a2c;
+    // Alpha-to-coverage consumes the alpha output at location 0, including on depth passes.
+    k->a2c = in->a2c && (pr->fi->out_mask & 0x8);
     k->topo_class = in->topo_class;
     k->poly_fill = in->poly_fill;
 }
@@ -5730,9 +5744,9 @@ static bool xm_prepare(void) {
     return true;
 }
 
-// a vertex stream inside the mirror's transform feedback output: read there
-static bool xm_lookup(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
-    if (!xm_buf || !xm_all_written(a, n)) return false;
+// The mirror has vertex buffer usage only. Index reads must use the copy in guest memory.
+static bool xm_lookup(int kind, uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
+    if (kind != 0 || !xm_buf || !xm_all_written(a, n)) return false;
     *buf = xm_buf;
     *off = a - xm_lo;
     return true;
@@ -6446,10 +6460,10 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, bool float4_str
         uint64_t want = gmem_want_end();
         if (want != gmem_tried) { gmem_tried = want; gmem_info(); }
     }
-    if (!snapped && gmem_lo && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
+    if (!snapped && gmem_lo && xm_lookup(kind, addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
     if (!GM_IN(addr, size)) return false;
     if (!snapped && vcache_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
-    if (!snapped && kind == 0 && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
+    if (!snapped && xm_lookup(kind, addr, size, buf, off)) { stat_vtx_cached += size; return true; }
     stat_vtx_host += size;
     *buf = gmem_buf;
     *off = GM_OFF(addr);
@@ -7136,6 +7150,7 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
     for (int i = 0; i < r->nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(r->attrib[i] & 0xFF);
     for (int i = 0; i < r->ncolor && i < 8; i++) if (r->color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind(r->color[i]);
     if (r->alpha_test >= 1 && r->alpha_test <= 7) fkey.alpha_test = r->alpha_test;
+    fkey.dual_source = uses_dual_source(r->blend_on, r->blend[0], fkey.rt_kind[0]);
     uint64_t ck = prog_content_key(r->vs, r->fs, &vkey, &fkey);
     Prog *p = PREP_GET(prep_progs, ck);
     if (!p) {
@@ -7307,7 +7322,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
             (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
     dl_note("dispatch %ux%ux%u cs %llx gmem %d", gx, gy, gz, (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
-    if (dl_on > 0) vk_checkpoint(cb, dl_n);
+    if (dl_on > 0) rec_checkpoint(cb, dl_n);
     nfeedback = 0;
     if (ct_on()) {
         LOG("[ct] dispatch cs %llx %ux%ux%u | tex", (unsigned long long)st.program->stages[5].code_addr, gx, gy, gz);
@@ -7819,6 +7834,7 @@ static void draw_(CmdRec *r, bool indexed) {
     vkey.stencil_slots = stencil_slots(0, &vkey.sint_slots);
     fkey.stencil_slots = stencil_slots(1, &fkey.sint_slots);
     if (st.color_state[2] >= 1 && st.color_state[2] <= 7) fkey.alpha_test = st.color_state[2];
+    fkey.dual_source = st.rt.ncolor && st.rt.color[0] && uses_dual_source(st.color_state[0], st.blend[0], fkey.rt_kind[0]);
     if (xfb_on && st.program->stages[0].control) {  // the program's transform feedback layout (its control section)
         const uint8_t *ctl = st.program->stages[0].control;
         for (int b = 0; b < 4; b++) {
@@ -8479,7 +8495,7 @@ static void draw_(CmdRec *r, bool indexed) {
         dl_args[(dl_n - 1) & (DL_N - 1)] = gwin_base + gmem_lo + g_ind_off;
         memcpy(dl_snap[(dl_n - 1) & (DL_N - 1)], (const void *)(uintptr_t)(gwin_base + gmem_lo + g_ind_off), 20);
     }
-    if (dl_on > 0) vk_checkpoint(cb, dl_n);
+    if (dl_on > 0) rec_checkpoint(cb, dl_n);
     stat_draws++;
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {

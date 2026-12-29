@@ -16,7 +16,7 @@
 //    1DArray/2DArray/CubeArray, or its *Shadow variant when tex[i].shadow.
 //  - vertex inputs `layout(location=i) in vec4|ivec4|uvec4 a<i>;` (key->attr_kind); varyings: location i =
 //    generic attribute i, `vec4 v<i>` (fragment side flat / noperspective as in MSL); `invariant gl_Position`;
-//    gl_PointSize when writes_point_size, gl_Layer when writes_layer (GL_ARB_shader_viewport_layer_array:
+//    gl_PointSize (defaults to 1 for point lists), gl_Layer when writes_layer (GL_ARB_shader_viewport_layer_array:
 //    shaderOutputLayer). Fragment outputs `layout(location=rt) out vec4|ivec4|uvec4 c<rt>;`,
 //    gl_FragDepth when writes_depth.
 //  - clip space exactly as the MSL output (key->flip_y / depth_minus_one epilogue unchanged): the renderer uses
@@ -56,6 +56,7 @@ typedef struct {
     uint16_t xfb_stride[4];
     uint32_t sint_slots;    // (GLSL) the slots with a signed integer format: an isampler, results read as int bits
     uint8_t alpha_test;     // (GLSL fragment) NVN alpha test compare op (1=NEVER..7=GEQUAL; 0/8=off); ref in rscale[65].y
+    bool dual_source;       // (GLSL fragment) c1 supplies the second blend input for color attachment 0
 } ShaderKey;
 
 typedef struct {

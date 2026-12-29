@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.3
+
+### Fixed
+- **Vulkan shader cache** — Fixed a case where loading from the title screen could reuse a shader that expected floating-point textures when the game bound integer textures. This addresses a possible cause of the driver timeout reported on the Radeon RX 7900 XTX. Confirmation on that card is still pending.
+- **Vulkan rendering** — Corrected dual-source blending, supplied a default point size when a shader omits it, and disabled alpha-to-coverage for passes that output no alpha.
+- **Mesh indices** — Fixed a case where the renderer could read mesh indices from a Vulkan buffer that only supported vertex data when mapping part of the game's memory.
+- **NVIDIA crash diagnostics** — Fixed a timing issue that could make optional GPU tracing write a checkpoint before command recording began.
+
 ## v1.1.2
 
 ### Fixed

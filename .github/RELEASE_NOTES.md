@@ -4,9 +4,9 @@ The launcher and settings are in English. The port requests English from the gam
 
 If you used an earlier build from another repository, download this version manually once. Future update notices point to [RetroPCP releases](https://github.com/retropcp/PokeLA-Victor/releases).
 
-## New in v1.1.2
+## New in v1.1.3
 
-Fixed a Vulkan bug that could leave campfire flames floating above the pot and a separate AMD Linux issue that could hide text and scenery on SteamOS. Controller name entry now keeps the last letter when you press Start, and Steam Machines no longer default to Steam Deck settings. F9 diagnostics now include the previous 120 frames. See the [v1.1.2 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v112) for details.
+Fixed Vulkan shader cache and rendering errors found while investigating a Radeon RX 7900 XTX driver timeout after pressing A on the title screen. The timeout still needs confirmation on that card. This update also fixes optional NVIDIA crash tracing. See the [v1.1.3 changelog](https://github.com/retropcp/PokeLA-Victor/blob/main/CHANGELOG.md#v113) for details.
 
 ## Downloads
 

@@ -7,6 +7,7 @@ import tempfile
 
 source = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/exec.c").read_text()
 queue = source[source.index("static void xm_queue_range("):source.index("// before a transform feedback draw")]
+lookup = source[source.index("static bool xm_lookup("):source.index("\n}", source.index("static bool xm_lookup(")) + 2]
 invalidate = source[source.index("static void gfx_fill_invalid(void) {"):source.index("// (the copies in and out of gfast_buf, ordered")]
 choose = source[source.index("#define XM_SIZE_MB"):source.index("#define XM_CHUNK")]
 window = source[source.index("static void xm_window(void) {"):source.index("// The mirror and the heap differ")]
@@ -37,7 +38,10 @@ static uint64_t g_program_id, xm_size, xm_below, room_test;
 static bool xm_try_smaller;
 #define vmaGetMemoryProperties(vma, ptr) (*(ptr) = &mp_test)
 #define vmaGetHeapBudgets(vma, b) ((b)[0] = (VmaBudget){room_test, 0})
-""" + choose + window + queue + invalidate + r"""
+typedef uint64_t VkBuffer, VkDeviceSize;
+static VkBuffer xm_buf = 7;
+static bool xm_all_written(uint64_t addr, uint64_t size) { return addr == xm_lo + 32 && size == 16; }
+""" + choose + window + queue + invalidate + lookup + r"""
 int main(int argc, char **argv) {
     if (argc == 6) {
         g_program_id = 0x01001f5010dfa000ull;
@@ -61,6 +65,12 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    // The same range can be bound as vertex data or indices. Only vertices can use the mirror.
+    VkBuffer buf = 0;
+    VkDeviceSize off = 0;
+    CHECK(!xm_lookup(1, xm_lo + 32, 16, &buf, &off) && !buf && !off);
+    CHECK(xm_lookup(0, xm_lo + 32, 16, &buf, &off) && buf == xm_buf && off == 32);
+    CHECK(!xm_lookup(0, xm_lo + 32, 32, &buf, &off));
     // Three descending streams in a skinned draw. Leave the padding after them alone.
     xm_queue_range(0x2f0, 0x468);
     xm_queue_range(0x178, 0x178);
