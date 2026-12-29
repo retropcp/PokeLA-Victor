@@ -138,6 +138,13 @@ int  net_lobby_get_dm_tabs(NetDmTab *out, int cap);
 bool net_lobby_send_dm(uint64_t peer_uid, const char *text);
 int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
 
+#define NET_WORLD_MAX 640  // P2 with the full body pose is 636 bytes
+// In-field world sync (runtime/hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state.
+// P2P direct when endpoints are known (STATE), host relays otherwise; disabled in Trade lobbies.
+bool net_lobby_send_world(int kind, const uint8_t *data, int len);
+int  net_lobby_self_gender(void);  // (-1 unknown, else 0/1 from KMyStatus in the last snapshot build)
+int  net_lobby_recv_world(uint64_t *from, uint8_t *buf, int cap);
+
 // Push-to-talk encrypted voice (libopus + SDL3; strictly disabled in Trade lobbies and when mic_enabled is false)
 bool net_lobby_voice_allowed(void);
 void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len);

@@ -86,7 +86,10 @@ enum {
     MSG_HOST_CLAIM  = 22,
     MSG_REJOIN      = 23,
     MSG_VOICE       = 24,
-    MSG_REVERIFY_REQ = 25   // host -> rejoined peer: fresh nonce; peer must re-upload its snapshot (15 s deadline)
+    MSG_REVERIFY_REQ = 25,  // host -> rejoined peer: fresh nonce; peer must re-upload its snapshot (15 s deadline)
+    MSG_WORLD_POS   = 26,   // in-field world sync: plaintext is the sender's 'P2' packet (hle/pla_world.c)
+    MSG_WORLD_OUTFIT = 27,  // in-field world sync: plaintext is the sender's 'O1' packet
+    MSG_WORLD_STATE = 28    // in-field world sync: plaintext is the sender's 'S1' packet
 };
 
 enum {
@@ -131,6 +134,10 @@ typedef struct {
     uint32_t rx_ring_idx;
     uint64_t voice_rx_ring[128];    // separate voice replay cache so voice rates don't evict chat nonces
     uint32_t voice_rx_idx;
+    uint64_t world_win_ms;          // world-sync flood window (100 pkt/s per peer)
+    uint32_t world_count;
+    uint64_t world_rx_ring[128];
+    uint32_t world_rx_idx;
 } HostPeer;
 
 typedef struct {
@@ -287,6 +294,11 @@ static struct {
     uint64_t voice_rx_ring[256];
     uint32_t voice_rx_idx;
     uint64_t voice_last_ms[NET_LOBBY_MAX_PLAYERS];
+    uint64_t world_rx_ring[256];
+    uint32_t world_rx_idx;
+    uint64_t world_window_ms[NET_LOBBY_MAX_PLAYERS];
+    uint32_t world_count[NET_LOBBY_MAX_PLAYERS];
+    int self_gender;  // (-1 unknown, else KMyStatus byte from the last snapshot build)
 
     // Host-side per-IP join guard: JOIN_REQ pacing + exponential JOIN_AUTH password-attempt cooldown.
     struct { uint32_t ip; uint64_t last_req_ms; uint64_t cooldown_until_ms; uint32_t fails; } ip_guard[32];
@@ -302,6 +314,32 @@ static struct {
     int verify_inflight;
     uint64_t last_periodic_reverify_ms;  // stagger: at most one periodic re-verification request per second
 } g;
+
+// In-field world sync queue (hle/pla_world.c): tick (UI thread) pushes decrypted packets,
+// the game's thread pops them. Plaintext payloads ('P2'/'O1'/'S1'), sender uid stamped by us.
+#define NET_WORLD_Q 96
+static struct { uint64_t from; uint16_t len; uint8_t data[NET_WORLD_MAX]; } g_world_q[NET_WORLD_Q];
+static int g_world_q_head, g_world_q_tail;
+static pthread_mutex_t g_world_lock = PTHREAD_MUTEX_INITIALIZER;
+static void world_queue_reset(void) {
+    pthread_mutex_lock(&g_world_lock);
+    g_world_q_head = g_world_q_tail = 0;
+    pthread_mutex_unlock(&g_world_lock);
+    memset(g.world_count, 0, sizeof g.world_count);
+    memset(g.world_window_ms, 0, sizeof g.world_window_ms);
+}
+
+static void world_queue_push(uint64_t from, const uint8_t *data, uint16_t len) {
+    if (len > NET_WORLD_MAX) return;
+    pthread_mutex_lock(&g_world_lock);
+    int nxt = (g_world_q_tail + 1) % NET_WORLD_Q;
+    if (nxt == g_world_q_head) g_world_q_head = (g_world_q_head + 1) % NET_WORLD_Q;  // (full: drop oldest)
+    g_world_q[g_world_q_tail].from = from;
+    g_world_q[g_world_q_tail].len = len;
+    memcpy(g_world_q[g_world_q_tail].data, data, len);
+    g_world_q_tail = nxt;
+    pthread_mutex_unlock(&g_world_lock);
+}
 
 // ------------------------------------------------------------------ utilities
 static uint64_t now_ms(void) {
@@ -1460,6 +1498,7 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
     uint8_t *party_buf = NULL; uint8_t party_cnt = 0;
     uint8_t *box_buf = NULL; uint16_t box_cnt = 0;
     uint32_t prof_tid = 0; uint8_t prof_mission = 0, prof_star = 0; char prof_name[16] = {0};
+    uint8_t prof_gender = 0; bool prof_gender_known = false;
     for (size_t o = 0; o + 5 <= n;) {
         uint32_t key = get_u32(p + o); o += 4;
         SnapXs x; snap_xs_init(&x, key);
@@ -1509,6 +1548,7 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
             if (d) {
                 for (size_t i = 0; i < (size_t)bsz; i++) d[i] = p[o + i] ^ snap_xs_next(&x);
                 prof_tid = get_u32(d + 0x10) % 1000000u;
+                prof_gender = d[0x15] & 1; prof_gender_known = true;  // (candidate layout; camp save male = 0)
                 size_t j = 0;
                 for (int k = 0; k < 13 && j + 3 < sizeof prof_name; k++) {
                     unsigned c = d[0x20 + 2 * k] | (d[0x21 + 2 * k] << 8);
@@ -1565,6 +1605,7 @@ static uint8_t *build_pkms_snapshot(const char *save_path, uint32_t *out_len) {
         snap[pos++] = prof_star;
         memcpy(snap + pos, prof_name, 16); pos += 16;
         *out_len = total;
+        if (prof_gender_known) g.self_gender = prof_gender;  // (hle/pla_world.c body byte fallback)
     }
     if (party_buf) free(party_buf);
     if (box_buf) free(box_buf);
@@ -2521,6 +2562,30 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
             return;
         }
+        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+            if (g.active.type == 2) return;  // (Trade lobbies have no field sync)
+            uint64_t src_uid = get_u64(p);
+            if (src_uid != hp->uid) return;
+            if (hp->world_win_ms == 0 || t - hp->world_win_ms >= 1000) { hp->world_win_ms = t; hp->world_count = 0; }
+            if (++hp->world_count > 100) return;
+            uint64_t wrh = replay_hash(p + 8, type, src_uid);
+            if (replay_has(hp->world_rx_ring, 128, wrh)) return;
+            uint8_t ad[15];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = type;
+            put_u64(ad + 7, src_uid);
+            uint8_t plain[NET_WORLD_MAX];
+            size_t ct_len = len - 48;
+            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) != 0) return;  // verify BEFORE relay/queue
+            replay_add(hp->world_rx_ring, 128, &hp->world_rx_idx, wrh);
+            hp->last_seen_ms = t;
+            if (!net_lobby_is_blocked(src_uid)) world_queue_push(src_uid, plain, (uint16_t)ct_len);
+            for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {  // (relay verified bytes to the other peers)
+                if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
+                send_pkt(g.direct_sock, &g.peers[i].addr, type, p, len);
+            }
+            return;
+        }
         return;
     }
 
@@ -2677,6 +2742,10 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 uint64_t suid = get_u64(p);
                 if (get_u64(p + 8) != g.instance_id || !source_is_peer_endpoint(suid, from)) return;
                 // fall through: the MSG_DM branch below handles it (source already endpoint-validated)
+            } else if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+                uint64_t suid = get_u64(p);
+                if (suid == g.instance_id || net_lobby_is_blocked(suid) || !source_is_peer_endpoint(suid, from)) return;
+                // fall through: the world branch below handles it (source already endpoint-validated)
             } else return;
         }
         // last_hb_ms is refreshed only by AEAD-valid packets below: a spoofed source address must not
@@ -2926,6 +2995,34 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             return;
         }
+        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+            if (g.active.type == 2) return;  // (Trade lobbies have no field sync)
+            uint64_t src_uid = get_u64(p);
+            if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid)) return;
+            int wi = -1;
+            for (int i = 0; i < g.player_count; i++) if (g.players[i].uid == src_uid) { wi = i; break; }
+            if (wi < 0) return;
+            uint64_t wrh = replay_hash(p + 8, type, src_uid);
+            if (replay_has(g.world_rx_ring, 256, wrh)) return;
+            // A single tick can send position, clothing and actions together. Bound the
+            // rate per second like the host, allowing bursts and ignoring relay duplicates.
+            if (t - g.world_window_ms[wi] >= 1000) {
+                g.world_window_ms[wi] = t;
+                g.world_count[wi] = 0;
+            }
+            if (++g.world_count[wi] > 100) return;
+            uint8_t ad[15];
+            memcpy(ad, g.active.id, 6);
+            ad[6] = type;
+            put_u64(ad + 7, src_uid);
+            uint8_t plain[NET_WORLD_MAX];
+            size_t ct_len = len - 48;
+            if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0) {
+                replay_add(g.world_rx_ring, 256, &g.world_rx_idx, wrh);
+                world_queue_push(src_uid, plain, (uint16_t)ct_len);
+            }
+            return;
+        }
         if (type == MSG_CHAT && len > 40 + 20) {
             uint64_t rh = replay_hash(p, type, 0);
             if (replay_has(g.guest_rx_ring, 256, rh)) return;
@@ -3038,6 +3135,7 @@ bool net_lobby_init(void) {
     g.skip_trailer_id_check = saved_skip_id;
     memcpy(g.self_save_path, saved_path, sizeof g.self_save_path);
     pthread_mutex_init(&g.verify_lock, NULL);
+    g.self_gender = -1;
     g.bcast_sock = g.direct_sock = g.save_tcp_sock = NET_INVALID_SOCK;
 #ifdef _WIN32
     WSADATA wsa;
@@ -3296,6 +3394,7 @@ bool net_lobby_create(const char *lobby_id, const char *name, const char *host_n
         return false;
     }
     if (g.state != NET_STATE_IDLE) net_lobby_leave();
+    world_queue_reset();
     g.last_create_ms = t;
 
     memset(&g.active, 0, sizeof g.active);
@@ -3485,6 +3584,7 @@ bool net_lobby_join(const NetLobbyInfo *target, const char *player_name, uint32_
     }
     g.last_join_ms = t;
     if (g.state != NET_STATE_IDLE) net_lobby_leave();
+    world_queue_reset();
 
     g.active = *target;
     sanitize_text(player_name && *player_name ? player_name : "Trainer", g.self_name, sizeof g.self_name);
@@ -3567,6 +3667,7 @@ int net_lobby_reverify_status(void) { return g.reverify_state; }
 void net_lobby_clear_reverify(void) { g.reverify_state = 0; g.reverify_upload_failed = 0; }
 
 void net_lobby_leave(void) {
+    world_queue_reset();
     if (g.state == NET_STATE_HOSTING) {
         int next_host = -1;
         for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
@@ -3889,6 +3990,53 @@ void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {
     } else {
         send_pkt(g.direct_sock, &g.host_addr, MSG_VOICE, pkt, plen);
     }
+}
+
+// In-field world sync (hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state.
+// Guests send direct to STATE-published peer endpoints when known, and always to the host
+// (who is also a player, and relays verified packets to everyone else).
+bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
+    if ((unsigned)kind > 2 || !data || len <= 0 || len > NET_WORLD_MAX) return false;
+    if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || g.active.type == 2) return false;
+    uint8_t type = (uint8_t)(MSG_WORLD_POS + kind);  // (0 'P2', 1 'O1', 2 'S1')
+    uint8_t ad[15];
+    memcpy(ad, g.active.id, 6);
+    ad[6] = type;
+    put_u64(ad + 7, g.instance_id);
+    uint8_t pkt[8 + 24 + 16 + NET_WORLD_MAX];
+    put_u64(pkt, g.instance_id);
+    random_bytes(pkt + 8, 24);
+    crypto_aead_lock(pkt + 48, pkt + 32, g.room_key, pkt + 8, ad, sizeof ad, data, len);
+    uint16_t plen = (uint16_t)(48 + len);
+    if (g.state == NET_STATE_HOSTING) {
+        for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
+            if (!g.peers[i].active || !g.peers[i].authed) continue;
+            send_pkt(g.direct_sock, &g.peers[i].addr, type, pkt, plen);
+        }
+    } else {
+        struct sockaddr_in dst;
+        for (int i = 0; i < g.player_count; i++) {
+            if (g.players[i].is_self || g.players[i].is_host) continue;
+            if (peer_endpoint(g.players[i].uid, &dst)) send_pkt(g.direct_sock, &dst, type, pkt, plen);
+        }
+        send_pkt(g.direct_sock, &g.host_addr, type, pkt, plen);
+    }
+    return true;
+}
+
+int net_lobby_self_gender(void) { return g.self_gender; }
+
+int net_lobby_recv_world(uint64_t *from, uint8_t *buf, int cap) {
+    if (!buf || cap <= 0) return 0;
+    pthread_mutex_lock(&g_world_lock);
+    if (g_world_q_head == g_world_q_tail) { pthread_mutex_unlock(&g_world_lock); return 0; }
+    int i = g_world_q_head;
+    g_world_q_head = (g_world_q_head + 1) % NET_WORLD_Q;
+    int n = g_world_q[i].len < cap ? g_world_q[i].len : cap;
+    memcpy(buf, g_world_q[i].data, n);
+    if (from) *from = g_world_q[i].from;
+    pthread_mutex_unlock(&g_world_lock);
+    return n;
 }
 
 const char *net_lobby_status(bool *is_error) {

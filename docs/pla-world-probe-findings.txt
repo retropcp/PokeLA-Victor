@@ -1,0 +1,382 @@
+PLA in-field multiplayer — current implementation on dev-main-exp
+=================================================================
+PLA 1.1.1, main AEE8F150DDA1B5A8. The original probe diary follows this
+section. Its position-search attempts and stage numbers are historical.
+
+Spawning and placement
+----------------------
+* A peer needs a nonzero matching area tag, clothing and buffered positions.
+  The old guest-side 5 ms packet gate often dropped O1/S1 sent alongside P2.
+  That led to an undressed spawn, then a second NPC when the outfit arrived.
+  An outfit can now arrive first. A missing outfit holds the spawn until the
+  next broadcast. A room or level change clears the old peer bindings.
+* Request at the received position. The old 1.5 m player exclusion rejected
+  valid navigators and the workaround displaced people by 3 m. Match the
+  closest pending request with compatible character, X/Z and height. The
+  NPC model constructor can precede CHAR_BUILD. Keep t_chr until NAV_POS.
+  Delay creation inside 0.64 m of the local player so coincident saves
+  can separate without the new solid NPC pushing the player at spawn.
+* The earlier body search could claim a nearby model. The two-instance logs
+  even showed the local body alternating with the remote one at the same
+  coordinates. Keep the captured player body while valid and reset on a new
+  player owner or level. Remote rendering never writes another body.
+* MODEL_OBJ_VTABLE + 0x40 resolves to 0x7002952bd8, the world matrix getter.
+  The pose callers at 0x70029abfcc and 0x70029ac084 copy v0..v3 to sk+0x410
+  immediately before calling 0x7002a6ba60. Verified [sp+8] at pose entry
+  matched the exact dressed owner. Supply position and yaw to the owner
+  getter before pose calculation. This replaces the heap scan and late
+  post-pose write. NAV_STOP keeps NPC pathfinding out of playback.
+* The local physics body's forward vector can stay on the previous heading
+  for tens of frames during a turn. Read the visible matrix at sk+0x410,
+  yaw = atan2(m[8],m[10]), XYZ = m[12..14]. Use the previous pose for up
+  to three camera ticks. Wall time alone misclassifies a slow present.
+* The native NPC controller handles contact and sliding. Move it to the
+  interpolated target with 0x7001983770. The position at nav+0x3e0 can
+  stay at spawn. Compare owner+0xa0 instead. Clear owner+0xd0 local root
+  translation and dirty the matrix at +0xe0 before the next pose. Without
+  this, the NPC adds its own displacement to the network trajectory.
+  Park released controllers 20 m below spawn and re-anchor on reuse.
+* At owner+0x1d8..0x1e0 find component vtable 0x7004145c70 (entry - 0x48).
+  0x7001adb280 takes component in x0 and alpha in s0, updates ObjectAlpha
+  and dithering. Fade for 450 ms, advancing at most 50 ms per update. Hide
+  inside 0.14 m of the local player and ramp to full visibility by 0.64 m.
+  The shadow can show before the model finishes fading.
+* Keep at most four nearest players. Fresh requests within 30 m, existing
+  models retained to 55 m. A released slot stays hidden and may be reused
+  if its body and clothing are compatible. There are eight slots per level.
+
+Packets and animation
+---------------------
+* World messages 26/27/28 use the existing room transport. Both receivers
+  allow 100 packets/s per peer including bursts. The guest checks duplicates
+  before charging that budget. The maximum plaintext is 640 bytes.
+* P2 uses the original 33 bytes (seq, sender ms, XYZ, yaw, speed, body, area)
+  plus optional float move_front at byte 33. The sender samples the player's
+  real ANIM_SET_FLOAT. A 33-byte packet falls back to the speed curve.
+  When a body sample is available, P2 is 636 bytes. Byte 37 is version 1.
+  It carries 74 xyzw rotations as normalized signed 16-bit components,
+  then hip translation as three signed 16-bit values at 0.1 mm resolution.
+  This is the same timestamp as XYZ and yaw. Both players need this build.
+  Older receivers with a 128-byte cap will drop the entire extended P2.
+  O1 holds all 12 item hashes (up to 101 bytes) and repeats every second.
+  S1 holds all 19 mirrored fields (up to 121 bytes). State changes are
+  coalesced to 32 ms at most once per interval and repeated every 500 ms.
+* 0x7002a6ba60 wraps the field pose. At the skin upload 0x70029c983c
+  (LR 0x7002a6bb88) the skeleton is locked. sk+0x270 points to local SRTs
+  (48 bytes per bone), +0x100 to parent indices and +0x350 to palette
+  indices. The tested rigs have 131-136 bones. Palette slots 0..73 share
+  the body hierarchy across all five, including hip translation at slot 1.
+  Blend signed quaternions on their shorter arc. Compose a private matrix
+  array for the remote skin upload, keeping the receiving rig's lengths
+  and the native local transforms of secondary bones such as hair.
+* Buffer 48 positions, unwrap the sender's 32-bit clock, interpolate yaw
+  across its shortest arc and limit playback clock changes as jitter varies.
+  Target delay is 70–400 ms. Hold the last position on starvation and let
+  the gait idle. Break the path at teleports. For a gap over 650 ms
+  within 3 m, restart the clock with a 160 ms segment from the held
+  transform, keeping the same avatar and opacity.
+* Queue actions by sender time. Wait for the dressed model, restore sticky
+  state including false/zero on reuse, and suppress historical triggers.
+  S1 drives the native animation graph for secondary motion and fallback.
+  The sampled body drives visible movement, including the dodge roll.
+  Mount models and mounted actions remain unsupported.
+
+Verification and remaining work
+-------------------------------
+* Windows release build from the MSYS2 UCRT64 toolchain
+    make -j6 all B=build/local RELEASE=1
+  Existing test DLLs already have the FN_ENTER hook. No generator change
+  is needed for these playback fixes. The test executable is in build/PLA-test.
+* Standalone checks from the repository root
+    clang -std=c11 -Wall -Wextra -Werror tools/test_pla_world.c -o build/test_pla_world.exe
+    build/test_pla_world.exe
+    clang -O2 tools/test_pla_world_udp.c third_party/monocypher/monocypher.c -lws2_32 -o build/test_pla_world_udp.exe
+    build/test_pla_world_udp.exe
+  Passed playback, wrapping, jitter, gap, outfit and fade checks. The UDP
+  fixture sent encrypted position, maximum-size outfit and animation bursts
+  in both directions over localhost. It does not exercise lobby admission.
+* Offline in-game checks with LARECOMP_WORLD=1 and a scratch save
+    LARECOMP_WORLD_TEST=1  original navigator test
+    LARECOMP_WORLD_TEST=2  one replay peer offset beside the player
+    LARECOMP_WORLD_TEST=3  four peers with distinct p1 hair and outfits
+    LARECOMP_WORLD_TEST=4  cross the path, stop 3 m ahead, leave at frame 900
+  Modes 2-4 feed our own packets through receive_world from present 650.
+  Scripted test input for the camp save with --play
+    100:A:5,200:A:5,300:A:5,770:ls:0/32767:105,900:Y:6,990:B:6,1050:B:6
+  Observed four distinct owners and one stable local player, partial opacity
+  during spawn, running, rolling and crouching. In mode 2, tested two
+  direction changes and two rolls. In mode 4, with stick forward from
+  frame 755, observed contact and sliding past the moving NPC. These
+  are local replays. The native controller resolves contact on each client.
+  Still verify live multi-machine play, area transitions, long sessions with
+  many outfit removals, swimming and female saves. Area tags still rely on
+  placement names. Collision resolution is not shared across clients.
+
+PLA in-field multiplayer (remote player avatars) — Phase 0 probe findings
+==========================================================================
+Date: 2026-12-29. Status: probe code reverted (git clean); this file is the
+record. Goal was: read local player position/velocity, identify a spawnable
+human character body, then sync 4 remote avatars P2P (same-map gated).
+
+BUILD ENVIRONMENT (installed locally, persists)
+------------------------------------------------
+- No MSYS2/clang/Python existed on this machine (the 12/28 exe in build/local
+  embedded C:/msys64 paths; the folder had been removed). Installed via
+  winget + tools/setup_windows.ps1. Workarounds needed:
+  * winget must use --source winget (msstore source fails cert check here).
+  * make default goal is monocypher.o (first target in Makefile) — use
+    `make all B=build/local RELEASE=1`, not plain `make`.
+  * gen-helper: make gen-helper RANDO_PY="/c/Users/Admin/AppData/Local/Programs/Python/Python312/python.exe"
+    (no `py` launcher installed).
+- Zig 0.17 in build/PLA-test/zig only builds the game library at the start
+  screen; it cannot build the exe (SDL3/Vulkan/shaderc headers not in-tree).
+
+CRITICAL BUILD PIPELINE FACTS (learned the hard way)
+----------------------------------------------------
+- tools/pla_patches.py changes require BOTH: rebuilt exe (GAMELIB_ID) AND a
+  rebuilt lasgen helper (make gen-helper) deployed next to the exe. The
+  launcher regenerates game code with the bundled lasgen.exe, not repo files.
+- Invalidating a build: move BOTH extracted/lasgame.dll and lasgame.dll.id
+  aside. Deleting only the .id makes the loader FATAL ("built for another
+  version") instead of rebuilding.
+- `--play` skips the launcher and FATALs if the DLL is missing. To build
+  then play: launch without --play + LARECOMP_LAUNCHER_AUTOPLAY=1.
+- GAMELIB_ID stamps: a DLL built by an old lasgen gets the new exe's ID
+  stamped on it, so ID match does NOT imply the patches are in the DLL.
+  Verify via lasgen deployment + object symbols (objdump).
+- Rebuild cost: generation ~4 min; only changed chunks recompile
+  (build_cache keeps object receipts). Full compile ~16 min (2120 objects).
+- Scripted input (LARECOMP_INPUT=frame:ls:x/y:frames, frame:B:frames)
+  blocks real keyboard/mouse. Present-frame timing: field entry at ~frame
+  5200 after AUTOPLAY+title A-taps; schedule walks after frame 9000.
+
+VERIFIED GUEST STRUCTURES (PLA 1.1.1 main, AEE8F150DDA1B5A8)
+------------------------------------------------------------
+GameObject (pointers are guest VAs; resolves via ObjectHandle getter
+0x7001739c8c(handle*, out intrusive-ptr) — handle qwords are NOT the
+GameObject* directly):
+  +0x58  intrusive-ptr control block (refcount at target+0xC)
+  +0x7c  u32 type (2 = field character; checked in every integrator)
+  +0xd0  -> movement struct; movement+0xc0 = velocity vec4
+           (integrators zero the Y lane: planar velocity)
+CharacterControllerComponent (large; ~0xC80+ bytes), base of both
+field::player::PlayerControllerComponent and field::NpcControllerComponent
+(sol glue type strings at image 0x37a7905 / 0x3889baa — NPC body with swapped
+appearance + disabled AI remains the lead spawn strategy):
+  +0x5c0 sub-object ptr (its +0x7c type checked ==1 in one path, +0x80 float)
+  +0x618 sub-object (resolved at movement-dispatch entry)
+  +0x678 sub-object, +0x688 sub-object (vtable+0x30 getter -> float, scaled by dt)
+  +0x6a0 flag / +0x6b0 vec4 pending-target (zero at gravity site)
+  +0x710 qword data (NOT a float vec3; stores w24..26 in one path only)
+  +0x91d/+0x91e flags, +0x930 flag / +0x940 vec4 pending (zero at gravity site)
+  +0xad0 ObjectHandle<GameObject> (owner)
+  +0xbe8 gravity scale float, +0xbf8 flag
+Functions (exact bounds from .eh_frame_hdr via tools/analyze.py):
+  0x700198d7e4  controller movement update (gravity/velocity compose).
+    Site 0x700198da90 (diag5) FIRES on the gravity path (x0=1 arg,
+    x21=this+0xad0). Site 0x700198e024 (old "cc" probe) is on a rarely
+    taken branch (+0x840) and never fired in any session.
+  0x7001a0f278  movement dispatch: velocity.y sign check at +0x17c..;
+    scaled-dt call to 0x7001713904(subobj@+0x618, s8*dt) where s8 comes
+    from vtable+0x30 on [this+0x688]. Sites 0x7001a0f49c (diag12, inside a
+    thread-safe static-init guard for global *0x70042794d0) and
+    0x7001a0f560 (diag13) fire in the field.
+  0x7001a173b0  big character update (0x22a4): after position integration
+    (site 0x7001a17b14, v4=pos, v2=planar vel, GameObject at [sp,#0x100])
+    it does a hash-map component lookup — likely the Transform write.
+    BUT this function (and site 0x700257ce3c in 0x700257af70, player/mount
+    with +0xc62 flag) did NOT fire during on-foot field movement in any
+    probe run (scripted or manual). Do not assume the pla_patches comments
+    ("Character position +=" etc.) mark the live on-foot path.
+  Getter 0x7001739c8c: resolves ObjectHandle -> intrusive ptr; registries
+  at guest 0x700427a580/0x700427a590, 0x70042794d0/0x70042794d8.
+
+SAVE SINGLETON / POINTER CHAINS
+-------------------------------
+Global guest 0x70042a6ed8 -> singleton; [singleton]+0x260+0x6c = money
+(verified live: 116 on the camp save). The public 1.0.2 teleport chains
+from the same singleton (+0x18 -> +0x1a8 -> +0x220 floats, and
++0x18 -> +0x48 -> +0x1f0 -> +0x18 -> +0x370 -> +0x90) are BROKEN in 1.1.1:
+[singleton]+0x18 = 0x350 (a count, not a pointer). Singleton pointer fields
+(one-time dump, offsets): +0x0 vtable 0x70040f2b98, +0x8/+0x60/+0x80 shared
+ptr, +0x10 self, +0x58/+0x68/+0x98/+0x108/+0x128 shared ptr,
++0x78/+0x88/+0xa0 shared ptr, +0xb8, +0xd0, +0xe0, +0x100.
+A depth-2 GameObject scan (type==2 + velocity) over those fields and one
+level down (offsets 0/0x18/0x48/0x1a8/0x1f0/0x370) found NO candidate in
+3+ minutes of field time. Player reachable deeper (1.0.2 chain was depth 4).
+
+APPEARANCE (save file, decrypted with runtime/net_lobby.c parser)
+-----------------------------------------------------------------
+KMyStatus block (key 0xF25C070E, 128 B): TID u32 @+0x10, 0x2f(47) @+0x14,
+0x00 @+0x15 (gender? male), language 2 @+0x17, trainer name UTF-16LE @+0x20,
+0x04 @+0x3b, u32 1 @+0x50. All local saves are the same male trainer
+(GHA/606332) — sex/look/outfit fields need a female or outfit-changed save
+diff to pin down. Clothing is likely item-based elsewhere in the save.
+EventWork (key 0x549B6033, 512 entries of 24 B): now_quest=5 verified at
+key 0x1cb3542e27b0aa2a. That hash is NOT FNV-1a64, FNV-1, or xxHash64 of
+"now_quest" (the FNV attribution in net_lobby.c does not reproduce) —
+algorithm unknown; dictionary attack on area keys is blocked until solved.
+
+PROBE HISTORY (what was tried, in order)
+----------------------------------------
+1. Combined dt+probe patches at 0x7001a17b14 / 0x700257ce3c / 0x700198e024:
+   never fired (manual + scripted movement). [initial 3 sites]
+2. Widened diag (21 character-motion sites from pla_patches comments):
+   only diag5 (0x700198da90), diag12 (0x7001a0f49c), diag13 (0x7001a0f560)
+   fired. Diag5 controller dump: fields +0x6b0/+0x940 zero at that site,
+   +0x710 garbage as float. Two controller vtables seen across objects
+   (0x700413ef88, 0x700413cad8) — player vs NPC subclass not yet assigned.
+3. Singleton pointer chains (1.0.2 offsets): broken in 1.1.1 (above).
+4. Depth-2 GameObject scan from singleton fields: no hits.
+
+ORIGINAL PROBE PLAN (superseded)
+---------------------
+1. Depth-3/4 GameObject scan from the singleton (follow the shared ptrs
+   744483b9a0-family objects), or resolve the player controller's owner
+   handle by calling guest getter 0x7001739c8c from a guest-thread probe
+   (guest_call with a guest-memory handle copy) at diag5/diag13 sites —
+   that yields the player GameObject directly once the player controller
+   is identified by vtable.
+2. Trace the Transform write-back in f_7001a173b0 after its hash-map
+   lookup (~0x7001a17ce4 onward): found component [entry+0x108] range is
+   the likely Transform; position offset there is the write target for
+   remote avatars. Note that function only runs in some contexts — find
+   its caller context (cutscene/move-by-wire?) vs the per-frame path in
+   f_700198d7e4 -> PhysicsData out struct (x8 arg, caller 0x7001a3de2c
+   memcpys 0xa0 bytes) — position likely inside that PhysicsData.
+3. Identify player vtable: correlate vt=0x700413ef88 vs 0x700413cad8 with
+   "only this object moves when I walk alone in an empty area" captures.
+4. Appearance: create a female save + outfit change in a scratch instance,
+   diff KMyStatus + clothing blocks byte-wise.
+5. Reuse the probe skeleton (pla_world_probe.c pattern: env-gated,
+   throttled, capped; diag sites via _pla_world_diag_dt) — it worked
+   end-to-end (patch -> lasgen -> gamelib -> runtime callback -> log).
+
+Files changed during probing (all reverted; git clean at time of writing):
+tools/pla_patches.py (3 probe sites + 21 diag sites), runtime/pla_world_probe.c
+(new, deleted). build/PLA-test restored to a consistent pre-probe set
+(exe + lasgen rebuilt from reverted source; next launch regenerates
+lasgame.dll). MSYS2 + Python venvs remain installed.
+
+==========================================================================
+UPDATE (same day, later): MrWifi's LZA-Recomp ported — working implementation
+==========================================================================
+Source: https://github.com/MrWifi1143/LZA-Recomp branch LegendsA (PLA 1.1.1,
+MIT). Their runtime/hle/pla_npc.c (2921 lines) + pla_world.c implement this
+exact feature in production (world server). We studied it and ported the
+mechanisms into our runtime (adapted, MIT attribution in file headers).
+Our earlier dead ends are now explained: player position does NOT come from
+the save singleton chains; it comes from the player's BODY object (below).
+
+FNHOOK INFRASTRUCTURE (runtime/fnhook.c + cpu.h FN_ENTER)
+----------------------------------------------------------
+- cpu.h FN_ENTER now also checks g_fnhook_bits and calls rt_fnhook(c,addr);
+  a hook returning 1 handles the call (guest fn returns at once).
+  rt_call_original(c,addr) runs the guest fn from inside a hook (bypass flag).
+  rt_register_fnhook_at(addr,fn) registers by absolute guest address.
+  Hook-dump research tool kept (LARECOMP_HOOK_DUMP="<addr>:x0:40,...").
+- cpu.h is a GAMELIB_BASE source: changing it forces a FULL gamelib
+  recompile (~18 min at the start screen, one-time). The launcher compiles
+  the gamelib with gamelib-src/cpu.h — after editing runtime/cpu.h, copy it
+  to the test copy's gamelib-src/ or the rebuild uses the old macro.
+  lasgen does NOT embed cpu.h (only emits FN_ENTER text), so cpu.h changes
+  need no lasgen rebuild; pla_patches.py changes DO (make gen-helper).
+- Hook bits are (addr>>2) mod 2^20: collisions just cost a hash probe.
+
+PLAYER POSITION (finally): body object capture
+----------------------------------------------
+- BODY_VTABLE 0x7004187048. Body object: +0x60 axes matrix (16 floats,
+  position at [12..14]), +0x80 z-axis row, +0x90 position float3.
+- Capture: hook fn at 0x7002fee4e0 (entered with candidate bodies in x0);
+  keep the one whose +0x90 equals the camera target (camera object from the
+  camera-update hook 0x7002994b70 x0, target at cam+0x320) within 1e-3.
+  Yaw = atan2(z[0], z[2]) from body+0x80.
+- VERIFIED live: "[world] player body ... (pos 511.08 60.43 455.75)" (camp).
+- IMPORTANT: guest heap objects live at 0x72..0x77+; the kernel-heap window
+  macro in_heap (HEAP_BASE 0x7240..+3.25GB) rejects most PLA allocations.
+  Use guest-range checks + vtable validation instead (cost us a session).
+
+LEVEL PLACEMENTS + AREA TAG
+---------------------------
+- Placement file bin/field/param/placement/<area>/npc/npc.bin (FlatBuffer:
+  entry {0 name, 1 name-hash, 2 character hash, 4 variants[] {7 position
+  {0 x,1 y,2 z}, 8 rotation, 9 scale}}). Level load walks it via
+  0x7001e677a4 calling PLACE_NPC 0x7001e6d130(mgr, [[0x70042a6f80]+0x100],
+  entry, out, req) per entry (return addr 0x7001e678a8 = load call).
+  Factory create 0x70008ad7f0 id 1 marks entries "made".
+- We record (manager, entry ptr, name, character hash, made) per load:
+  verified 101 placements at camp. Area tag = majority "areaNN" prefix
+  among first 64 entry names, FNV-1a32 (verified: 5a0e19c4 at camp).
+  Same-map gate = tag equality (0 = unknown).
+- FNV variant used by the game for placement/outfit hashes: offset basis
+  0xcbf29ce484222645 (NOT the standard ...2325), prime 0x100000001b3.
+  Empty hash = the basis itself.
+
+SPAWNING A PERSON (proven visually: stage-3 screenshot, walking beside player)
+-------------------------------------------------------------------------------
+- copy_entry: copy a 0x30000 window of the loaded placement file around a
+  made entry into hle_alloc memory (all FlatBuffer offsets are relative);
+  rename to "mpplayer_<k>" (+fnv hash field), set character hash, set every
+  variant position to the spawn spot. Preference: "_npc_g" entries the level
+  made, never senior entries (story).
+- Request struct (0x60 B): u32 state@0, u32 0x26@4, u64 empty-hash@8,
+  vtable 0x7004128f60@0x10, 16 B from 0x7003984030@0x40. Call
+  PLACE_NPC(mgr, [[0x70042a6f80]+0x100], copy, &out16, req) via guest_call
+  from the camera-update hook (game's thread). State 0 in req = made.
+- Character hashes: senpai male tr0036 0x2d992cf818c93910, female tr0037
+  0xfca68432c5c9b79e (default player looks).
+
+NAVIGATOR WALKING
+-----------------
+- Navigator (vtable 0x7004127458) captured via thread-local chain:
+  CHAR_BUILD 0x7001c271f4 (clear) -> ANIM_CTOR 0x7001ade124 (t_actl=x0) ->
+  NPC_MODEL_CTOR 0x7001ae21a8 (t_chr=x0) -> NAV_POS_FN 0x70017199f4 with
+  lr==0x7001718908 queues (nav x0, actl, chr); matched on cam tick by spot
+  (nav+0x3e0 within 1 m of spawn).
+- Controller via SetNavigator hook 0x700197344c (weak ref arg): ctrl stored,
+  navigator = [entry+0x18]-0x50. CC (physics character, vtable
+  0x700413cad8) via nav+0x1f0 -> [e+0x18]-0x50 (CC_VTABLE check).
+- unfix: clear ctrl+0x240 ("stands at its spot" byte) or it never walks.
+- Orders: NAV_SET_DEST 0x700171bb88(nav,&vec3) (returns taken in x0 bit0),
+  NAV_SET_MOVESTATE 0x700171d458 (1 run / 2 walk), NAV_SET_STEERING
+  0x700171e30c(nav,0), NAV_STOP 0x700171b198. Goal-tolerance hook
+  0x700171b79c: answer for ours with 0.35 m (1 m vertical) or orders refuse.
+- Stage-3 result: person spawned 6 m ahead, walked beside player, ran back.
+  Navigator lag on turns/sprints is inherent (their production fix is the
+  puppet path below; early tests used navigator + CC_WARP catch-up).
+
+DRESSING (outfit + hair correct, verified both directions after fixes)
+-----------------------------------------------------------------------
+- Sender outfit: save dress-up data (captured via SAVE_DRESS_SLOT
+  0x700101b7c0, lr 0x7001c5a268, x0 = data) +0x68: 12 u64 item hashes.
+  Player dress comp: DRESS_MAKE 0x7001253354 x0-in = owner, x0-out = comp
+  (capture AFTER call-original; capturing at entry gives the owner — this
+  bug cost a session: gender/comp matching never fired).
+- Gender: MODEL_BUILD 0x7001a2b778 hook, comp+0x248 != 0 = p2/female body.
+  In practice it did not fire for the player in our runs; fallback = save
+  KMyStatus byte +0x15 (net_lobby_self_gender, from snapshot build; camp
+  save male = 0 verified consistent). Female-save verification pending.
+- Remote person dressed: model-job hook (NPC_MODEL_JOB 0x7001ae417c,
+  t_job_chr) + CREATE_MODEL 0x700142b4a4 hook (lr == NPC_MODEL_LR
+  0x7001ae48bc): if the slot has an outfit heard and the desc path is the
+  senpai model, swap desc for PLAYER_DESC 0x700125eb8c(alloc, gender, desc)
+  (player body) and call original. Then entity callback hook
+  (NPC_ENTITY_CB 0x70018fd9ec) -> dress_owner: builds 3 handles from owner
+  via 0x700125be64/0x700125c050/0x700142f590 + registers entity resources
+  (+0x70/+0x78/+third), fills params (item11 @+0x50, gender @+0x58), calls
+  DRESS_MAKE(owner, ent+0xb0, params) -> comp, then MODEL_BUILD(comp,&hash)
+  per worn slot 0..10. LOD: mask at [comp+0x1f0]+0x178 must be set to 1 or
+  nothing draws. Owner freeze byte +0x33c cleared per frame (unfreeze).
+- Match races (cost us sessions): slot chr is known only at nav_match;
+  model job can run before/after. Match by queued navigator chr history +
+  spot (g_navchr full history, not just undrained queue). take() must skip
+  modeled-but-undressed senior slots when an outfit is wanted (they can
+  never redress; a dressed one re-dresses via MODEL_BUILD per changed slot).
+
+HISTORICAL ROOT-MOTION EXPERIMENT
+----------------------------------
+SetVelocity 0x7001982398 writes cc+0x6b0 and flag +0x6a0. With NAV_STOP
+the root-motion sample at owner+0xd0 alternated between zero and nonzero.
+Velocity driving barely moved the character. Without NAV_STOP the navigator
+consumed root motion before the camera hook. The unused walker was removed.
+The current model getter and animation approach is described at the top.
