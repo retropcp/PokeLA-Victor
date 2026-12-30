@@ -484,6 +484,11 @@ int main(void) {
     test_delayed_link();
     test_round_trip();
     float origin[3] = {0};
+    float village[] = {511.08f, 60.43f, 455.75f};
+    assert(!world_pose_near_body(village, origin));
+    assert(!world_pose_near_body(village, (float[]){511.08f, 57.43f, 455.75f}));
+    assert(world_pose_near_body(village, (float[]){511.09f, 60.43f, 455.76f}));
+    assert(world_pose_near_body(origin, origin));
     assert(world_update_interval(origin, (float[]){0,0,28}) == 16);
     assert(world_update_interval(origin, (float[]){50,0,0}) == 80);
     assert(world_update_interval(origin, (float[]){0,0,78}) == 200);

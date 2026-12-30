@@ -143,6 +143,11 @@ typedef struct {
     BodyPose body;
 } Playback;
 
+static bool world_pose_near_body(const float body[3], const float pose[3]) {
+    float dx = body[0]-pose[0], dy = body[1]-pose[1], dz = body[2]-pose[2];
+    return dx*dx + dy*dy + dz*dz <= 4.f;
+}
+
 static unsigned world_update_interval(const float a[3], const float b[3]) {
     float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
     float d2 = x*x + y*y + z*z;

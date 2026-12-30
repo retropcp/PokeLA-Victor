@@ -102,6 +102,21 @@ Spawning and placement
   test on drawing. Check turns even at constant XYZ when moving the
   nearby controller. Keep the wrist in trainer space and transform it
   using the current interpolated P2 yaw and position on item draw.
+* The blue trainer disappeared on the orange trainer's client on a
+  second behind-camera route. P2 and B3 kept arriving but the trainer
+  skeleton stopped updating at frame 1293 near X 511.08. The field
+  visibility job at 0x7001d1054c can write owner+0x33c at 0x7001d10ff4
+  after the camera has cleared it. At 0x700299d20c, return awake only
+  for calls from 0x7001d10ec0 whose component reference matches a live
+  peer's model owner in both directions. Leave ordinary NPCs alone.
+  Replaying the same route brought the blue trainer back into view
+  while the orange trainer stood still. Both were visible at frame
+  1440 and the skeleton still updated at frame 3269.
+* A separate startup race placed a trainer at (2, 0, 0) when the first
+  skin transform was still at the origin. The party appeared without
+  a visible trainer or trainer contact. Wait for a current local body
+  to create the peer and to send position. Only use a skin position
+  within 2 m of that body. Keep an existing peer through missed samples.
 
 Packets and animation
 ---------------------
@@ -315,6 +330,12 @@ Field Pokémon (PLA 1.1.1)
   deployed field roots before any replay offset or network throttling.
   Use the current interpolated position for visitors. Keep local AI
   and Speak on the native actor. Visitors have no conversation controller.
+* Replayed the two village saves one at a time with Alpha Croagunk,
+  Snover, Gible, Drifloon and Combee out. The owner had Speak at
+  frame 2060 about 0.86 m from Croagunk. Pressing A at frame 2075
+  triggered a reaction by frame 2120. In the reverse replay the
+  visitor stopped about 0.78 m from Croagunk's center, matching its
+  0.50 m footprint plus the 0.28 m player clearance.
 * Tested Oshawott and Bidoof in a scratch save, with the second player
   simulated by mode 2. Also tested two avatars about 0.88 m apart with
   a temporary shiny/Alpha/max-height override on the receiver's copy.

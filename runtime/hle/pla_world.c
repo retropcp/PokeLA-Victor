@@ -818,7 +818,6 @@ typedef struct {
 static Peer g_peers[MAXPEER];
 
 static bool sending_partners, send_details;
-static volatile uint64_t g_me_frame;
 
 static void peer_let_go(Cpu *c, Peer *p, const char *why) {
     throw_peer_release(c, (int)(p - g_peers));
@@ -1086,7 +1085,7 @@ static void world_net_tick(Cpu *c) {
         world_disconnect(c);
         memcpy(room, id, 6);
         level = g_level;
-        last_me_ns = sent_ms = st_ms = outfit_ms = g_me_frame = 0;
+        last_me_ns = sent_ms = st_ms = outfit_ms = 0;
         my_speed = 0;
         g_connected = true;
     }
@@ -1100,10 +1099,13 @@ static void world_net_tick(Cpu *c) {
     pthread_mutex_unlock(&render_lock);
     // A slow present may take hundreds of ms with no game ticks. The
     // previous pose is still current then. The physics yaw can lag a turn.
-    if (sample.frame && sample.owner == g_player_owner && g_frame - sample.frame <= 3) {
+    // During loading the first valid palette can still be at the model
+    // origin. Wait for the local walking body before advertising a spawn
+    // or placing a peer. Ignore a stale pre-warp palette as well.
+    if (me_ok && sample.frame && sample.owner == g_player_owner && g_frame - sample.frame <= 3 &&
+        world_pose_near_body(pos, sample.at)) {
         memcpy(pos, sample.at, sizeof pos);
         yaw = sample.at[3];
-        me_ok = true;
     } else {
         // At rest a missing skin update must not alternate between the
         // displayed facing and the collision controller's yaw.
@@ -1113,7 +1115,7 @@ static void world_net_tick(Cpu *c) {
         sample.valid = false;
     }
     if (me_ok) {
-        g_me[0] = pos[0], g_me[1] = pos[1], g_me[2] = pos[2], g_me[3] = yaw, g_me_frame = g_frame;
+        g_me[0] = pos[0], g_me[1] = pos[1], g_me[2] = pos[2], g_me[3] = yaw;
         float dt = last_me_ns ? (float)(now - last_me_ns) * 1e-9f : 0;
         if (dt > 0.02f) {
             float dx = pos[0] - last_me[0], dz = pos[2] - last_me[2], v = sqrtf(dx * dx + dz * dz) / dt;
@@ -1207,7 +1209,6 @@ static void world_net_tick(Cpu *c) {
     int n;
     while (in_lobby && (n = net_lobby_recv_world(&from, b, sizeof b)) > 0)
         receive_world(c, from, b, n, now, area);
-    bool me_fresh = g_me_frame && g_frame - g_me_frame < 10;
     for (int i = 0; i < MAXPEER; i++) {
         Peer *p = &g_peers[i];
         if (!p->have) continue;
@@ -1225,7 +1226,7 @@ static void world_net_tick(Cpu *c) {
         if (p->own >= 0 && g_own[p->own].state == 0) p->own = -1, p->bound = false, p->retry_ns = now + 500000000ull;  // (gone with a level)
         // Only initial creation needs a fresh local transform. Losing a
         // camera sample must never unbind a visible same-area avatar.
-        if (p->own < 0 && me_fresh && now >= p->retry_ns) {
+        if (p->own < 0 && me_ok && now >= p->retry_ns) {
             float dx = p->play.tgt[0] - g_me[0], dy = p->play.tgt[1] - g_me[1], dz = p->play.tgt[2] - g_me[2];
             float d2 = dx*dx + dy*dy + dz*dz;
             if (d2 < 0.64f * 0.64f) continue; // coincident saves
@@ -2557,8 +2558,27 @@ static void lod_show(Own *o) {
     }
 }
 
-// Its model owner's freeze byte (+0x33c) cleared each frame (left set, a person that left the
-// view froze there and never came back).
+// The field visibility job writes owner+0x33c *after* the camera tick.
+// If a remote trainer leaves the view, suspending the skeleton here
+// prevents its bounds from ever following the next network sample.
+// Keep the job running only for live, dressed peer owners. Ordinary
+// NPCs and retired slots keep the game's visibility decision.
+static int trainer_sleep_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (!g_connected || c->x[30] != 0x7001d10ec0ull || !in_heap(c->x[0])) return 0;
+    uint64_t ref = *(const uint64_t *)(c->x[0] + 0x1a8);
+    if (!in_heap(ref)) return 0;
+    for (int i = 0; i < NOWN; ++i) {
+        uint64_t owner = g_render[i].owner;
+        if (owner && *(const uint64_t *)(owner + 0x58) == ref &&
+            *(const uint64_t *)(ref + 0x18) == owner + 0x50) {
+            c->x[0] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void unfreeze(uint64_t owner) {
     if (!in_heap(owner) || *(const uint64_t *)(uintptr_t)owner != MODEL_OBJ_VTABLE) return;
     uint8_t *f = (uint8_t *)(uintptr_t)(owner + 0x33c);
@@ -2968,7 +2988,7 @@ RT_ON_RESET(pla_world_reset) {
     redress_item = g_hash_slot = NULL;
     warp_vec = NULL;
     g_connected = false;
-    g_cam = g_seen_body = g_mgr = g_frame = g_me_frame = 0;
+    g_cam = g_seen_body = g_mgr = g_frame = 0;
     g_player_comp = g_player_owner = g_save_dress = 0;
     g_gender = -1;
     g_player_gait = -1;
@@ -3141,6 +3161,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
     return 0;
 }
 __attribute__((constructor)) static void pla_world_init(void) {
+    rt_register_fnhook_at(0x700299d20cull, trainer_sleep_hook);
     rt_register_fnhook_at(0x7002a6ba60ull, pose_hook);
     rt_register_fnhook_at(SKIN_PALETTE, palette_hook);
     rt_register_fnhook_at(CAM_FN, cam_hook_full);
