@@ -191,6 +191,36 @@ static void test_throw_and_held(void) {
     assert(xyz[0] == vals[0] - 3 && xyz[1] == vals[1] && xyz[2] == vals[2] + 1.6f);
     assert(!memcmp(buf, bad, 10) && !memcmp(buf+22, bad+22, sizeof buf - 22));
 
+    uint8_t ordered[WORLD_POSE_BYTES + WORLD_HAND_BYTES] = {0};
+    uint8_t *hand = ordered + WORLD_POSE_BYTES;
+    hand[0] = 'H';
+    hand[1] = '2';
+    assert(world_pose_hand(&got, ordered, sizeof ordered) && !got);
+    item = 1632; // Dazzling Honey
+    memcpy(hand+2, &item, 2);
+    assert(world_pose_hand(&got, ordered, sizeof ordered) && got == item);
+    assert(world_pose_hand(&got, hand-37, 41) && got == item);
+    assert(!world_pose_hand(&got, ordered, sizeof ordered-1));
+    for (int i = 0; i < 2; ++i) {
+        uint8_t data[WORLD_POSE_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES] = {'P','2'};
+        int base = (i ? WORLD_POSE_BYTES : 37) + WORLD_HAND_BYTES;
+        memcpy(data + base - WORLD_HAND_BYTES, hand, WORLD_HAND_BYTES);
+        uint8_t *state = data + base;
+        state[0] = 'S'; state[1] = '1'; state[6] = NMIRROR;
+        int bytes = base + WORLD_STATE_BYTES;
+        assert(world_pose_state(data, bytes) == WORLD_STATE_BYTES);
+        assert(world_pose_hand(&got, data, bytes-world_pose_state(data, bytes)) && got == item);
+        assert(!world_pose_state(data, bytes - 1));
+        assert(!world_pose_state(data, base));
+        state[2]++;
+        assert(!world_pose_state(data, bytes));
+        state[2]--;
+        state[6] = 0;
+        assert(!world_pose_state(data, bytes));
+    }
+    hand[3] = 255;
+    assert(!world_pose_hand(&got, ordered, sizeof ordered));
+
     uint8_t hb[WORLD_HELD_BYTES] = {'H', '1', 0xae, 0x06, 1, 0};
     memcpy(hb + 6, &area, 4);
     bool vis = false;
@@ -232,18 +262,190 @@ static void test_delayed_link(void) {
     printf("Delayed link: %d frames, %d holds, %d stale packets ignored\n", frames, holds, old);
 }
 
+static void test_round_trip(void) {
+    Playback p = {0};
+    float me[3] = {0};
+    int next = 0, far_packets = 0, near_packets = 0;
+    bool left = false, returned = false;
+    for (int ms = 0; ms < 16000; ms += 8) {
+        float distance = 3 + 0.01f * fminf(ms, fmaxf(0, 15000 - ms));
+        float sample[5] = {distance, 0, 0, 0, 0};
+        if (ms >= next) {
+            unsigned interval = world_update_interval(me, sample);
+            far_packets += interval == 200;
+            near_packets += interval == 16;
+            next = ms + interval;
+            assert(playback_push(&p, ms, ms, sample) == SNAP_OK);
+        }
+        playback_draw(&p, ms);
+        if (!p.started) continue;
+        if (p.tgt[0] > 75) left = true;
+        if (left && p.tgt[0] < 17) returned = true;
+    }
+    assert(left && returned && far_packets > 10 && near_packets > 150);
+    assert(fabsf(p.tgt[0] - 3) < 0.01f);
+}
+
+static void test_partner_root(void) {
+    WorldPartner party[WORLD_PARTNERS] = {{.species=453, .scale=0.1f}};
+    assert(world_partner_flying(party));
+    party[0].at[3] = 1.37f;
+    assert(!world_partner_flying(party));
+    party[0].at[3] = 0;
+    party[0].scale = 1;
+    assert(!world_partner_flying(party));
+    // Even a long sit, the first sample, and the densest pose must
+    // override the detached skin's terrain-adjusted body joint.
+    RigState last = {0}, pose = {.count=PARTNER_JOINTS};
+    RigActivity motion = {0};
+    for (int i = 0; i < pose.count; ++i) pose.q[i][3] = 1;
+    pose.xyz[3][1] = 0.3375f;
+    for (int i = 0; i < 60; ++i) {
+        memset(pose.animated, 0, sizeof pose.animated);
+        rig_sample(&pose, &last, &motion);
+        assert(pose.animated[3] == (RIG_POSITION | RIG_ROTATION));
+        last = pose;
+    }
+    memset(pose.animated, RIG_POSITION | RIG_ROTATION, sizeof pose.animated);
+    uint8_t buf[640 - WORLD_PARTY3_BYTES];
+    RigCursor cursor = {0};
+    assert(!rig_encode(buf, sizeof buf, 0, &pose, &cursor, false));
+    assert(!rig_encode(buf, 67, 0, &pose, &cursor, true));
+    memset(&last, 0, sizeof last);
+    for (int round = 0; round < 32; ++round) {
+        int size = rig_encode(buf, sizeof buf, 0, &pose, &cursor, true);
+        assert(size >= 68 && size <= (int)sizeof buf);
+        if (round % 5 == 2) continue; // lost datagram
+        RigState decoded[WORLD_PARTNERS] = {0};
+        assert(rig_decode(decoded, party, buf, size, true));
+        assert(decoded[0].animated[3] == (RIG_POSITION | RIG_ROTATION));
+        assert(fabsf(decoded[0].xyz[3][1] - pose.xyz[3][1]) < 0.00013f);
+        rig_continue(decoded, &last);
+        last = decoded[0];
+    }
+    assert(last.count == PARTNER_JOINTS);
+    for (int i = 0; i < last.count; ++i)
+        assert(last.animated[i] == (RIG_POSITION | RIG_ROTATION));
+
+    float bones[5][12] = {0};
+    for (int i = 0; i < 5; ++i) bones[i][7] = 1;
+    bones[1][9] = -57.9f;
+    bones[2][7] = NAN;
+    bones[3][9] = 0.338f;
+    rig_capture(&pose, bones, 5);
+    int bytes = rig_encode(buf, sizeof buf, 0, &pose, &cursor, false);
+    RigState decoded[WORLD_PARTNERS] = {0};
+    assert(rig_decode(decoded, party, buf, bytes, true));
+    assert(decoded[0].count == 5);
+    assert(decoded[0].animated[1] == RIG_ROTATION);
+    assert(decoded[0].animated[2] == RIG_POSITION);
+    assert(fabsf(decoded[0].xyz[3][1] - 0.338f) < 0.00013f);
+}
+
+static void test_held_turn(void) {
+    // Reuse the same wrist while the skin is out of view. The trainer
+    // turns a half rotation and changes position before rendering again.
+    const float scale[3] = {1, 1, 1};
+    const float wrist[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0.2f,1.4f,0.3f,1};
+    float hand[16];
+    memcpy(hand, wrist, sizeof hand);
+    world_hand_matrix(hand, (float[]){3,2,5,0}, scale);
+    assert(fabsf(hand[12]-3.2f) < 1e-5f && fabsf(hand[14]-5.3f) < 1e-5f);
+    memcpy(hand, wrist, sizeof hand);
+    world_hand_matrix(hand, (float[]){8,2,7,3.14159265f}, scale);
+    assert(fabsf(hand[12]-7.8f) < 1e-5f && fabsf(hand[14]-6.7f) < 1e-5f);
+    assert(fabsf(hand[13]-3.4f) < 1e-5f && hand[10] < -0.99f && hand[15] == 1);
+}
+
+static void test_partner_contact(void) {
+    float bounds[3], origin[3] = {10, 5, 7};
+    trainer_bounds(bounds, origin, (float[]){16,5,10});
+    assert(bounds[0] == 16 && bounds[1] == 5 && bounds[2] == 10);
+    trainer_bounds(bounds, origin, (float[]){-38,5,71});
+    assert(bounds[0] == 4 && bounds[1] == 5 && bounds[2] == 15);
+    WorldPartner local = {.species=453, .scale=1, .at={4,0,3,0}};
+    PartnerSize size = {50,140};
+    PartnerContact owner, visitor;
+    assert(partner_contact(&owner, &local, size));
+    assert(partner_contact(&visitor, &local, size));
+    for (int i = 0; i < 2; ++i) {
+        float at[3] = {3.2f,0,3}, step[3] = {5,0,0};
+        partner_slide(i ? &owner : &visitor, at, step, 0.02f);
+        assert(fabsf(step[0]-1) < 0.001f);
+    }
+    local.scale = 0.1f;
+    assert(!partner_contact(&owner, &local, size));
+    local.scale = 1; local.species = 0;
+    assert(!partner_contact(&owner, &local, size));
+    PartnerContact trainer = trainer_contact((float[]){0,0,0});
+    for (int side = -1; side <= 1; side += 2) {
+        float at[3] = {side*0.85f,0,0}, step[3] = {-side*10,1,0};
+        partner_slide(&trainer, at, step, 0.1f);
+        assert(fabsf(at[0]+0.1f*step[0]-side*(trainer.radius+TRAINER_RADIUS)) < 0.0001f);
+        assert(step[1] == 1);
+    }
+    PartnerContact rhyhorn = {.radius=0.96f, .height=1.44f};
+    float pos[3] = {-1.3f, 0, 0}, v[3] = {5, 1, 0};
+    partner_slide(&rhyhorn, pos, v, 0.02f);
+    assert(fabsf(v[0]-3) < 0.001f && v[1] == 1);
+    pos[0] = -1.23f;
+    v[2] = 2;
+    partner_slide(&rhyhorn, pos, v, 0.02f);
+    assert(fabsf(v[0]) < 0.001f && v[2] == 2);
+    v[0] = -5;
+    partner_slide(&rhyhorn, pos, v, 0.02f);
+    assert(v[0] == -5);
+    pos[1] = 2;
+    v[0] = 5;
+    partner_slide(&rhyhorn, pos, v, 0.02f);
+    assert(v[0] == 5);
+}
+
 static void test_partners(void) {
+    // A sparse party member should not pause a fast idle or reverse
+    // its own playback when its sample interval suddenly increases.
+    int64_t fast = 1000, slow = 1000;
+    for (int t = 1016; t <= 1600; t += 16) {
+        fast = rig_draw_time(t, t-16, fast, 40);
+        int64_t next = rig_draw_time(t, t-16, slow, t < 1300 ? 200 : 65);
+        assert(fast == t && next >= slow + 12 && next <= slow + 20);
+        slow = next;
+    }
     PartnerPose pose;
     uint8_t arm[] = {0, 1, 0, 0, 0, 127};
     assert(partner_pose_decode(&pose, arm, sizeof arm));
-    PartnerPose bpose = {.count=1, .q={{0, 0, -90, -90}}}, mix;
-    partner_pose_blend(&mix, &pose, &bpose, 0.5f);
-    assert(mix.q[0][2] == 45 && mix.q[0][3] == 109);
-    partner_pose_blend(&mix, &pose, &bpose, 1);
-    assert(mix.q[0][2] == -90);
-    bpose.slot = 1;
-    partner_pose_blend(&mix, &pose, &bpose, 0.5f);
-    assert(!memcmp(&mix, &pose, sizeof pose));
+    RigState a = {.count=1, .q={{0, 0, 0, 1}}};
+    RigState bpose = {.count=1, .q={{0, 0, -0.70710678f, -0.70710678f}}, .xyz={{0.1f}}};
+    RigActivity motion = {0};
+    rig_sample(&bpose, &a, &motion);
+    assert(bpose.animated[0] == (RIG_ROTATION | RIG_POSITION));
+    a.animated[0] = bpose.animated[0];
+    uint8_t packet[40];
+    RigCursor cursor = {0};
+    assert(!rig_encode(packet, 19, 0, &a, &cursor, false));
+    assert(rig_encode(packet, 20, 0, &a, &cursor, false) == 20);
+    assert(rig_encode(packet+20, 20, 2, &bpose, &cursor, false) == 20);
+    WorldPartner field[WORLD_PARTNERS] = {{.species=501}, {0}, {.species=403}};
+    RigState rigs[WORLD_PARTNERS] = {0}, mix;
+    assert(rig_decode(rigs, field, packet, sizeof packet, true));
+    rig_blend(&mix, rigs, rigs+2, 0.5f);
+    assert(fabsf(mix.q[0][2] - 0.35355f) < 0.0001f);
+    assert(fabsf(mix.xyz[0][0] - 0.05f) < 0.0001f);
+    memset(rigs, 0, sizeof rigs);
+    assert(!rig_decode(rigs, field, packet, sizeof packet-1, true));
+    memset(rigs, 0, sizeof rigs);
+    packet[20] = 0; // duplicate slot
+    assert(!rig_decode(rigs, field, packet, sizeof packet, true));
+    memset(rigs, 0, sizeof rigs);
+    packet[4] = 1; // out-of-range bone
+    assert(!rig_decode(rigs, field, packet, 20, true));
+    packet[4] = 0;
+    memset(rigs, 0, sizeof rigs);
+    memset(packet+5, 0, 8);
+    assert(!rig_decode(rigs, field, packet, 20, true)); // zero quaternion
+    uint8_t legacy[12] = {0, 1, 1, 0, 0,0, 0,0, 0,0, 255,127};
+    memset(rigs, 0, sizeof rigs);
+    assert(rig_decode(rigs, field, legacy, sizeof legacy, false));
     assert(!partner_pose_decode(&pose, arm, sizeof arm-1));
     arm[0] = WORLD_PARTNERS;
     assert(!partner_pose_decode(&pose, arm, sizeof arm));
@@ -270,6 +472,9 @@ static void test_partners(void) {
 
 int main(void) {
     test_pose();
+    test_partner_root();
+    test_held_turn();
+    test_partner_contact();
     test_partners();
     assert(world_fade(0) == 0 && world_fade(WORLD_FADE_MS / 2) == 0.5f);
     for (int i = 0; i <= WORLD_FADE_MS; i++) assert(world_fade(i+1) >= world_fade(i));
@@ -277,6 +482,11 @@ int main(void) {
     test_wrap_and_turn();
     test_jitter();
     test_delayed_link();
+    test_round_trip();
+    float origin[3] = {0};
+    assert(world_update_interval(origin, (float[]){0,0,28}) == 16);
+    assert(world_update_interval(origin, (float[]){50,0,0}) == 80);
+    assert(world_update_interval(origin, (float[]){0,0,78}) == 200);
     test_outfit();
     test_throw_and_held();
     puts("PLA world playback tests passed");

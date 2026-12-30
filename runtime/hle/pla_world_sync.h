@@ -26,6 +26,28 @@ typedef struct {
     int16_t q[BODY_JOINTS][4], hip[3];
 } PackedPose;
 #define WORLD_POSE_BYTES (38 + BODY_JOINTS * 8 + 6)
+#define WORLD_HAND_BYTES 4
+
+// S1 can follow H2 in the same P2 datagram. Its timestamp must match
+// the pose, so a lost or late packet can't fire an unrelated action.
+static int world_pose_state(const uint8_t *b, int n) {
+    int start = (n > WORLD_POSE_BYTES ? WORLD_POSE_BYTES : 37) + WORLD_HAND_BYTES;
+    if (n < start + 13 || n > start + WORLD_STATE_BYTES) return 0;
+    const uint8_t *s = b + start;
+    if (s[-4] != 'H' || s[-3] != '2' || s[0] != 'S' || s[1] != '1' ||
+        memcmp(s+2, b+4, 4) || 7 + 6*s[6] != n-start) return 0;
+    return n-start;
+}
+
+// Optional P2 suffix on near-field samples. Zero means an empty hand.
+// A delayed standalone H1 must never override this ordered state.
+static bool world_pose_hand(uint16_t *item, const uint8_t *b, int n) {
+    if (n != WORLD_POSE_BYTES + WORLD_HAND_BYTES && n != 37 + WORLD_HAND_BYTES) return false;
+    const uint8_t *p = b + n - WORLD_HAND_BYTES;
+    if (p[0] != 'H' || p[1] != '2') return false;
+    memcpy(item, p + 2, 2);
+    return *item <= WORLD_THROW_MAX_ITEM;
+}
 _Static_assert(sizeof(PackedPose) == WORLD_POSE_BYTES - 38, "pose layout");
 typedef struct {
     bool valid;
@@ -89,6 +111,21 @@ static void pose_blend(BodyPose *out, const PackedPose *a, const PackedPose *b, 
     out->valid = true;
 }
 
+// Convert an evaluated wrist from trainer space to the current P2
+// transform. Translation is applied once, only to the final row.
+static void world_hand_matrix(float hand[16], const float at[4], const float scale[3]) {
+    float sn = sinf(at[3]), cs = cosf(at[3]);
+    for (int i = 0; i < 16; i += 4) {
+        float x = hand[i] * scale[0], z = hand[i+2] * scale[2];
+        hand[i] = x*cs + z*sn;
+        hand[i+1] *= scale[1];
+        hand[i+2] = z*cs - x*sn;
+        hand[i+3] = 0;
+    }
+    for (int i = 0; i < 3; ++i) hand[12+i] += at[i];
+    hand[15] = 1;
+}
+
 typedef struct {
     int64_t ms;
     PackedPose pose;
@@ -105,6 +142,13 @@ typedef struct {
     bool started;
     BodyPose body;
 } Playback;
+
+static unsigned world_update_interval(const float a[3], const float b[3]) {
+    float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
+    float d2 = x*x + y*y + z*z;
+    if (d2 <= 28*28) return 16;
+    return d2 <= 60*60 ? 80 : 200;
+}
 
 static float world_fade(uint64_t elapsed_ms) {
     float t = fminf(1, (float)elapsed_ms / WORLD_FADE_MS);
@@ -186,6 +230,66 @@ typedef struct {
 _Static_assert(sizeof(WorldPartner) == 32, "B1 record");
 #define WORLD_PARTNER_BYTES (10 + WORLD_PARTNERS * sizeof(WorldPartner))
 
+typedef struct {
+    uint16_t radius, height; // centimetres
+} PartnerSize;
+#define WORLD_PARTY3_BYTES (WORLD_PARTNER_BYTES + WORLD_PARTNERS * sizeof(PartnerSize))
+
+typedef struct {
+    float at[3], radius, height;
+} PartnerContact;
+
+#define TRAINER_RADIUS 0.28f
+// Keep the culling proxy on the bearing of the visible trainer while
+// staying inside the native NPC update range. Never move the mesh here.
+static void trainer_bounds(float out[3], const float local[3], const float remote[3]) {
+    float length2 = 0;
+    for (int i = 0; i < 3; ++i) {
+        float d = remote[i] - local[i];
+        length2 += d*d;
+    }
+    float scale = length2 > 100 ? 10.f/sqrtf(length2) : 1.f;
+    for (int i = 0; i < 3; ++i) out[i] = local[i] + (remote[i]-local[i])*scale;
+}
+
+static PartnerContact trainer_contact(const float at[3]) {
+    return (PartnerContact){.at={at[0],at[1],at[2]}, .radius=0.42f, .height=1.45f};
+}
+
+static bool partner_contact(PartnerContact *out, const WorldPartner *mon, PartnerSize size) {
+    if (!mon->species || mon->scale < 0.9f || !size.radius || !size.height) return false;
+    memcpy(out->at, mon->at, sizeof out->at);
+    out->radius = size.radius * 0.01f;
+    out->height = size.height * 0.01f;
+    return true;
+}
+
+// Limit the incoming part of a player step at the first point of
+// contact. The native movement solver still handles terrain and walls.
+static void partner_slide(const PartnerContact *m, const float p[3], float v[3], float dt) {
+    if (!(dt > 0 && dt <= 0.2f) || p[1] >= m->at[1] + m->height ||
+        p[1] + 1.45f <= m->at[1]) return;
+    float x = p[0] - m->at[0], z = p[2] - m->at[2], radius = TRAINER_RADIUS + m->radius;
+    float dx = v[0]*dt, dz = v[2]*dt;
+    float a = dx*dx + dz*dz, b = x*dx + z*dz, c = x*x + z*z - radius*radius;
+    float disc = b*b - a*c;
+    if (!(a > 1e-12f && b < 0 && disc > 0)) return;
+    float t = c > 0 ? c / (sqrtf(disc) - b) : 0;
+    if (t >= 1) return;
+    x += dx*t;
+    z += dz*t;
+    float remove = (1-t) * (v[0]*x + v[2]*z) / fmaxf(1e-8f, x*x + z*z);
+    v[0] -= remove*x;
+    v[2] -= remove*z;
+}
+
+// On release the field root rides the ball at one tenth scale with
+// identity rotation. At impact it turns to face the trainer, then grows.
+// Only use this test on a new slot, since recall also shrinks the root.
+static bool world_partner_flying(const WorldPartner *p) {
+    return p->species && fabsf(p->scale - 0.1f) < 0.001f && fabsf(p->at[3]) < 0.0001f;
+}
+
 static bool world_partner_valid(const WorldPartner *p) {
     // Supported PLA 1.1.1 species/form ranges from the field dex.
     // Bits 7..5 are the first form, bits 4..0 are the exclusive upper bound.
@@ -240,10 +344,11 @@ static bool world_partner_valid(const WorldPartner *p) {
 // One optional rig per snapshot, rotating through the active partners.
 // The model provides the bind lengths. Bound the rotation prefix to keep
 // even large rigs within one lobby datagram.
-#define PARTNER_JOINTS 108
+#define LEGACY_JOINTS 108
+#define PARTNER_JOINTS 256
 typedef struct {
     uint8_t slot, count;
-    int8_t q[PARTNER_JOINTS][4];
+    int8_t q[LEGACY_JOINTS][4];
 } PartnerPose;
 
 static bool partner_pose_decode(PartnerPose *out, const uint8_t *b, int n) {
@@ -260,24 +365,212 @@ static bool partner_pose_decode(PartnerPose *out, const uint8_t *b, int n) {
     return true;
 }
 
-// Interpolate on the sender clock. Opposite signs can encode exactly
-// the same rotation. The palette normalizes the result before use.
-static void partner_pose_blend(PartnerPose *out, const PartnerPose *a, const PartnerPose *b, float t) {
+// B2 carries sparse absolute samples for animated channels only. The
+// receiver's native animation still runs on the rest of the rig. Retain
+// motion across brief holds, then retire initialization-only differences.
+enum { RIG_ROTATION = 1, RIG_POSITION = 2 };
+typedef struct {
+    uint16_t count;
+    uint8_t animated[PARTNER_JOINTS];
+    float q[PARTNER_JOINTS][4], xyz[PARTNER_JOINTS][3];
+} RigState;
+
+// Reject an unrepresentable channel locally, without dropping the whole
+// snapshot (or preventing the model from ever appearing). Zero quaternion
+// and NaN translation are local-only markers, never encoded.
+static void rig_capture(RigState *pose, const float (*locals)[12], int count) {
+    pose->count = count;
+    for (int i = 0; i < count; ++i) {
+        const float *q = locals[i] + 4, *xyz = locals[i] + 8;
+        float norm = 0;
+        for (int j = 0; j < 4; ++j) norm += q[j]*q[j];
+        if (norm > 0.9f && norm < 1.1f) {
+            float inv = 1.f / sqrtf(norm);
+            for (int j = 0; j < 4; ++j) pose->q[i][j] = inv*q[j];
+        } else memset(pose->q[i], 0, sizeof pose->q[i]);
+        if (fabsf(xyz[0]) < 7.999f && fabsf(xyz[1]) < 7.999f && fabsf(xyz[2]) < 7.999f)
+            memcpy(pose->xyz[i], xyz, sizeof pose->xyz[i]);
+        else pose->xyz[i][0] = NAN;
+    }
+}
+
+typedef struct {
+    uint8_t rotation[PARTNER_JOINTS], position[PARTNER_JOINTS];
+} RigActivity;
+
+static void rig_sample(RigState *r, const RigState *last, RigActivity *activity) {
+    // Even a motionless root can differ from the detached model's
+    // terrain correction. Include the root chain on the first sample
+    // and throughout held poses (pelvis is joint 3 on Croagunk).
+    for (int i = 0; i < r->count && i < 4; ++i)
+        r->animated[i] |= RIG_POSITION | RIG_ROTATION;
+    if (last->count != r->count) {
+        memset(activity, 0, sizeof *activity);
+        return;
+    }
+    for (int i = 0; i < r->count; ++i) {
+        float dot = 0, dq = 0, dx = 0;
+        for (int j = 0; j < 4; ++j) dot += r->q[i][j] * last->q[i][j];
+        for (int j = 0; j < 4; ++j)
+            dq += fabsf(r->q[i][j] - (dot < 0 ? -1 : 1) * last->q[i][j]);
+        for (int j = 0; j < 3; ++j) dx += fabsf(r->xyz[i][j] - last->xyz[i][j]);
+        if (dq > 0.00002f) activity->rotation[i] = 24;
+        if (dx > 0.00001f || !isfinite(dx)) activity->position[i] = 24;
+        if (activity->rotation[i]) {
+            --activity->rotation[i];
+            r->animated[i] |= RIG_ROTATION;
+        }
+        if (activity->position[i]) {
+            --activity->position[i];
+            r->animated[i] |= RIG_POSITION;
+        }
+    }
+}
+
+// B3 uses a full byte for each joint index. Rotations precede
+// translations. The first four joints are present in every sample.
+// Refresh static channels too, so a late joiner can see a held pose.
+typedef struct { unsigned moving, refresh; } RigCursor;
+
+static int rig_encode(uint8_t *b, int cap, unsigned slot, const RigState *r,
+                      RigCursor *cursor, bool allow_partial) {
+    if (cap < 4 || !r->count || r->count > PARTNER_JOINTS || slot >= WORLD_PARTNERS) return 0;
+    uint8_t mask[PARTNER_JOINTS] = {0};
+    int left = cap - 4;
+    int roots = r->count < 4 ? r->count : 4;
+    if (left < roots * 16) return 0;
+    left -= roots * 16;
+    memset(mask, RIG_ROTATION | RIG_POSITION, roots);
+    RigCursor next = *cursor;
+    unsigned count = r->count - roots;
+    if (count) {
+        // A bounded refresh also advances on rigs with continuous motion.
+        for (int j = 0; j < 2 && left >= 16; ++j) {
+            unsigned i = roots + next.refresh++ % count;
+            if (mask[i]) break;
+            mask[i] = RIG_ROTATION | RIG_POSITION;
+            left -= 16;
+        }
+        for (unsigned j = 0; j < count; ++j) {
+            unsigned i = roots + next.moving % count;
+            int flags = r->animated[i] & ~mask[i];
+            int cost = (flags & RIG_POSITION ? 7 : 0) + (flags & RIG_ROTATION ? 9 : 0);
+            if (cost > left) {
+                if (!allow_partial) return 0;
+                break; // resume here next time, including high-index feet
+            }
+            mask[i] |= flags;
+            left -= cost;
+            ++next.moving;
+        }
+    }
+    *cursor = next;
+    b[0] = slot;
+    b[1] = r->count - 1;
+    b[2] = b[3] = 0;
+    int n = 4;
+    for (int pos = 0; pos <= 1; ++pos) {
+        for (int i = 0; i < r->count; ++i) {
+            if (!(mask[i] & (pos ? RIG_POSITION : RIG_ROTATION))) continue;
+            const float *v = pos ? r->xyz[i] : r->q[i];
+            if (pos ? !isfinite(v[0]) : !(v[0] || v[1] || v[2] || v[3])) continue;
+            ++b[2+pos];
+            b[n++] = i;
+            for (int j = 0; j < (pos ? 3 : 4); ++j) {
+                int16_t x = (int16_t)lroundf(v[j] * (pos ? 4096.f : 32767.f));
+                memcpy(b+n, &x, 2);
+                n += 2;
+            }
+        }
+    }
+    return n;
+}
+
+static bool rig_decode(RigState out[WORLD_PARTNERS], const WorldPartner *mon,
+                       const uint8_t *b, int n, bool wide) {
+    if (n <= 0) return false;
+    int header = wide ? 4 : 3;
+    while (n > 0) {
+        if (n < header || b[0] >= WORLD_PARTNERS || !mon[b[0]].species || out[b[0]].count ||
+            (!wide && (!b[1] || b[1] > LEGACY_JOINTS))) return false;
+        RigState *r = &out[b[0]];
+        r->count = b[1] + (wide ? 1 : 0);
+        int positions = wide ? b[3] : 0;
+        int channels = b[2] + positions;
+        n -= header;
+        b += header;
+        while (channels--) {
+            if (n < 7) return false;
+            unsigned i = wide ? *b : *b & 127;
+            bool pos = wide ? channels < positions : (*b & 128) != 0;
+            int flag = pos ? RIG_POSITION : RIG_ROTATION;
+            if (i >= r->count || (r->animated[i] & flag) || (!pos && n < 9)) return false;
+            r->animated[i] |= flag;
+            ++b;
+            --n;
+            float *v = pos ? r->xyz[i] : r->q[i];
+            float norm = 0;
+            for (int j = 0; j < (pos ? 3 : 4); ++j) {
+                int16_t x;
+                memcpy(&x, b, 2);
+                v[j] = x / (pos ? 4096.f : 32767.f);
+                norm += v[j]*v[j];
+                b += 2;
+                n -= 2;
+            }
+            if (!pos && fabsf(norm-1) > 0.001f) return false;
+        }
+    }
+    return true;
+}
+
+// Slots are reset on recall and identity changes. Never fall back to
+// the receiver's idle or ground IK between updates of a held joint.
+static void rig_continue(RigState *sample, const RigState *last) {
+    if (last->count != sample->count) return;
+    for (int i = 0; i < sample->count; ++i) {
+        int keep = last->animated[i] & ~sample->animated[i];
+        if (keep & RIG_POSITION) memcpy(sample->xyz[i], last->xyz[i], sizeof sample->xyz[i]);
+        if (keep & RIG_ROTATION) memcpy(sample->q[i], last->q[i], sizeof sample->q[i]);
+        sample->animated[i] |= keep;
+    }
+}
+
+// Each rig has its own sample cadence. A late sample for one member
+// must not stall the rest of the party or jump their clocks forward.
+static int64_t rig_draw_time(int64_t t, int64_t last, int64_t previous, int64_t gap) {
+    int64_t target = t;
+    if (gap > 65 && gap < 350) target -= gap - 65;
+    if (!last || !previous || t < last || t-last >= 650) return target;
+    int64_t dt = t-last, slack = dt/4;
+    int64_t next = previous + dt;
+    if (target < next-slack) return next-slack;
+    if (target > next+slack) return next+slack;
+    return target;
+}
+
+// Keep sub-byte motion at render time, including on legacy B1 packets.
+static void rig_blend(RigState *out, const RigState *a, const RigState *b, float t) {
     *out = *a;
-    if (!a->count || a->slot != b->slot || a->count != b->count || t <= 0) return;
+    if (a->count != b->count || t <= 0) return;
     if (t >= 1) { *out = *b; return; }
     for (int i = 0; i < a->count; ++i) {
-        int dot = 0;
+        int both = a->animated[i] & b->animated[i];
+        if (both & RIG_POSITION)
+            for (int j = 0; j < 3; ++j)
+                out->xyz[i][j] += t * (b->xyz[i][j] - a->xyz[i][j]);
+        if (!(both & RIG_ROTATION)) continue;
+        float dot = 0;
         for (int j = 0; j < 4; ++j) dot += a->q[i][j] * b->q[i][j];
         float weight = dot < 0 ? -t : t;
         for (int j = 0; j < 4; ++j)
-            out->q[i][j] = (int8_t)lroundf((1-t) * a->q[i][j] + weight * b->q[i][j]);
+            out->q[i][j] = (1-t) * a->q[i][j] + weight * b->q[i][j];
     }
 }
 
 static bool world_partners_decode(WorldPartner out[WORLD_PARTNERS], uint32_t *stamp,
                                   const uint8_t *b, int n, uint32_t area) {
-    if (!b || n != (int)WORLD_PARTNER_BYTES || b[0] != 'B' || b[1] != '1' || !area) return false;
+    if (!b || n != (int)WORLD_PARTNER_BYTES || b[0] != 'B' || b[1] < '1' || b[1] > '3' || !area) return false;
     uint32_t tag;
     memcpy(&tag, b + 6, 4);
     if (tag != area) return false;

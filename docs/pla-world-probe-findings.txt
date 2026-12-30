@@ -10,7 +10,7 @@ Spawning and placement
   That led to an undressed spawn, then a second NPC when the outfit arrived.
   An outfit can now arrive first. A missing outfit holds the spawn until the
   next broadcast. A room or level change clears the old peer bindings.
-* Request at the received position. The old 1.5 m player exclusion rejected
+* Request nearby avatars at the received position. The old 1.5 m player exclusion rejected
   valid navigators and the workaround displaced people by 3 m. Match the
   closest pending request with compatible character, X/Z and height. The
   NPC model constructor can precede CHAR_BUILD. Keep t_chr until NAV_POS.
@@ -40,7 +40,7 @@ Spawning and placement
   player. A controller parked 20 m below spawn stayed at Y=40.43
   instead of Y=60.43 after rebind. Alpha reached 1 but skin updates
   never restarted. Changing the cached matrix alone did not help.
-  Park 3 m below spawn, clear the owner freeze byte even while parked,
+  Park 3 m below the local player, clear the owner freeze byte while parked,
   and reactivate the live LOD pass (+0x180) and refresh native alpha.
   The repeat showed both players back at Y=60.43 and holding aim through
   a simulated gap of over 100 frames with position but no pose packets.
@@ -51,27 +51,85 @@ Spawning and placement
   Once spawned, the avatar keeps its opacity when approached. The old
   distance multiplier restarted the arrival fade during close contact.
   The shadow can show before the model finishes fading.
-* Keep at most four nearest players. Fresh requests within 30 m, existing
-  models retained to 55 m. A released slot stays hidden and may be reused
-  if its body and clothing are compatible. There are eight slots per level.
+* A continuous 78 m outbound and return trace exposed another failure.
+  The controller stopped at X=486.22 while the local player was at 511.08.
+  Packets continued, but the last skin was frame 1192 and the avatar
+  remained invisible after trying to rebind at 50 m. The earlier 22 m
+  hide / 17 m rebind workaround caused a visible pop on the main road.
+  Keep the render binding across the entire map. Stage distant arrivals
+  near the local trainer so the navigator can start. Park only the
+  collision controller past 7 m and restore it inside 5 m. Keep a
+  second contact check against the rendered trainer during handoff.
+  Follow the local trainer while parked. Keep using P2 for the rendered
+  transform. A same-area discontinuity resets playback and actions.
+  Map changes still release the trainer, hand and field party together.
+  A mode 2 test turned away on the outbound leg, held the local trainer
+  still, then turned back. Frame 1910 showed both trainers, frame 2080
+  hid the remote on a different map and frame 2220 showed both again.
+  A separate raised test path cleared the uphill terrain and showed the
+  remote skin about 81 m away at frame 1410.
+* With the camera pitched down after two throws, applying the render
+  offset to every matrix query stopped the trainer's updates around
+  60 m. P2 still came back to the starting point but the owner stayed
+  parked at Y=57.43. The initial fix limited the override to three
+  skeleton callers (0x70029abef4, 0x70029abfcc and 0x70029ac084). Repeating the
+  same route restored the owner to Y=60.43 and both trainers were
+  visible at frame 2430 without changing either camera on return.
+* A replay between two different saves exposed a fourth caller. The
+  skeleton was at X=504.40, Y=60.44 with the wrist 1.22 m up during
+  aim. The dressed mesh pass still read X=511.20, Y=57.54 from the
+  parked controller. Parking at ground level made the trainer appear
+  at the wrong position and yaw. LR 0x7002997e0c passes this matrix
+  to 0x7002a3781c for each part. Give it the same transform as the
+  skeleton. Leave simulation and proximity queries local.
+  Captured the blue trainer's outgoing packets and replayed them with
+  the red trainer stationary after stepping to one side. The remote
+  ran to X=483.73, passed behind the camera to X=519.60, re-entered
+  at frame 1880 and faced up the road at 2030. The Ultra Ball and
+  party ball were held at 2110 and 2280. The party ball was in
+  flight at 2330 and Munchlax emerged by 2380. Sequential replay
+  exercises both saves without running both games simultaneously.
+  A second run extended the outbound leg and raised its endpoint to
+  clear the scenery. Frame 1320 showed the white-haired trainer above
+  the left banner by the 77 marker at (432.06, 71.49, 447.03), about
+  80 m from the receiver. This tests drawing at distance, not terrain
+  placement or the packet rate of a live network connection.
+* The earlier 18 m / 14 m collision switch still failed on the return
+  leg from BEHIND the camera. With the two recent outfits the last
+  visible trainer pose update was at frame 1630, around 14 m away.
+  Repeating with the shorter physics range restored the trainer at
+  frames 1760 and 1860 without a camera turn. There is no distance
+  test on drawing. Check turns even at constant XYZ when moving the
+  nearby controller. Keep the wrist in trainer space and transform it
+  using the current interpolated P2 yaw and position on item draw.
 
 Packets and animation
 ---------------------
 * World messages 26/27/28/29 use the existing room transport. Both receivers
   allow 100 packets/s per peer including bursts. The guest checks duplicates
-  before charging that budget. The maximum plaintext is 640 bytes.
+  before charging that budget. The maximum plaintext is 1144 bytes,
+  leaving 56 bytes for framing within a 1200-byte UDP payload.
 * P2 uses the original 33 bytes (seq, sender ms, XYZ, yaw, speed, body, area)
   plus optional float move_front at byte 33. The sender samples the player's
   real ANIM_SET_FLOAT. A 33-byte packet falls back to the speed curve.
-  When a body sample is available, P2 is 636 bytes. Byte 37 is version 1.
+  The body sample fills the first 636 bytes. Byte 37 is version 1.
   It carries 74 xyzw rotations as normalized signed 16-bit components,
   then hip translation as three signed 16-bit values at 0.1 mm resolution.
   This is the same timestamp as XYZ and yaw. Both players need this build.
-  Older receivers with a 128-byte cap will drop the entire extended P2.
-  O1 holds all 12 item hashes (up to 101 bytes) and repeats every second.
-  S1 holds all 19 mirrored fields (up to 121 bytes). State changes are
-  coalesced to 32 ms (90 ms with field partners active) and repeated
-  every 500 ms. This leaves room for partner updates in the same budget.
+  Nearby P2 includes H2 and a u16 held ID (zero for empty). This makes
+  the packet 41 or 640 bytes before the optional S1 record.
+  O1 holds all 12 item hashes (up to 101 bytes) and repeats every second
+  at all distances. On entering close range refresh O1, P2 and S1.
+* All guests and the host share a room broadcast. The nearest peer on
+  the current map controls the rate. Up to 28 m send full data every
+  16 ms including with deployed partners. Through 60 m send positions
+  every 80 ms. Beyond that use a 200 ms heartbeat. Include available
+  poses at this lower rate. This still discovers returning players. No separate
+  destination-specific routing or change to lobby admission.
+  S1 holds up to 19 mirrored fields (121 bytes). Append changes to the
+  next nearby P2 with the same sample time and repeat after 500 ms.
+  This replaces the 90 ms wait with field partners active. Still accept
+  standalone S1. Both peers need this build for the larger packets.
 * 0x7002a6ba60 wraps the field pose. At the skin upload 0x70029c983c
   (LR 0x7002a6bb88) the skeleton is locked. sk+0x270 points to local SRTs
   (48 bytes per bone), +0x100 to parent indices and +0x350 to palette
@@ -126,13 +184,24 @@ Held and thrown items (current implementation, PLA 1.1.1)
   Applying a constant 0.625 made the balls much too small.
   Never store the hand's world position in the item's local translation.
   That produced large offsets when the item became a moving projectile.
-  On release unbind the hand and call the object's native launch method.
-  On cancellation hide it via 0x7001a76b84. A hidden object can be reused.
+  Store the wrist relative to the trainer. Apply the current drawn
+  position, yaw and skeleton scale on every held matrix query, including
+  frames without a new palette. For both kinds of throw unbind the hand
+  and call the object's native launch method. Only use the field root
+  for a partner ball's rebound as described below.
+  On cancellation hide it via 0x7001a76b84 and release the wrapper.
+  Clear a hold on any native hide of that object. Allow 250 ms after ZR
+  release for normal launch even when a cancel callback never arrives.
+  Ordered P2 hand state supersedes legacy H1. Expire after 900 ms of
+  silence. Only offline fixtures send standalone H1 now. With H1
+  hides deliberately dropped the old test showed Dazzling Honey still
+  held at frame 849 after B at 812. H2 cleared it by the same frame.
+  Re-aim and launch still worked after range and map changes.
 * H1 and T1 keep their 10- and 90-byte layouts. They have no dedicated
   timestamp, so use the most recent P2 time for each peer. A missing H1
   can be recovered by T1. A lost T1 cannot be recovered by H1 alone.
   Live launches use sender coordinates. Only offline mode 2 translates
-  P2, T1 and B1 by (-3, 0, +1.6). Preserve rotation, velocity and flags.
+  P2, T1 and party packets by (-3, 0, +1.6). Preserve rotation, velocity and flags.
 * Test with LARECOMP_WORLD=1, LARECOMP_WORLD_TEST=2 and
   LARECOMP_THROW_LOOP=1, with LARECOMP_HELD_TEST unset for actual input.
   Tested aiming, B cancel, re-aim, launch, and switching from Poké Ball
@@ -154,9 +223,19 @@ Held and thrown items (current implementation, PLA 1.1.1)
 
 Field Pokémon (PLA 1.1.1)
 -------------------------
-* The empty ball and the partner ball can both be 0x6ae. T1 still
-  launches the visible projectile. The sender's field party determines
-  which Pokémon emerge and which return. The receiving client never
+* The empty ball and the partner ball can both be 0x6ae. T1 byte 4
+  distinguishes the partner-ball launcher from ordinary projectiles.
+  Use the original native T1 launch for both. For loaded balls keep
+  the wrapper until impact and follow the sender's field root only
+  during the rebound toward the emergence point. Hide the ball at
+  growth. The root starts at scale 0.10 with identity
+  yaw, then turns toward the trainer on impact before growing. Limit
+  this check to newly appearing slots. Recall also uses scale 0.10.
+  A slow first throw can leave a gap over 160 ms between consecutive
+  samples. Allow up to 650 ms for the field track, with a total flight
+  limit of 3000 ms. Checked both loaded balls in flight and an empty
+  Jet Ball (0x6d3) still going through the ordinary launcher.
+  The sender determines which Pokémon emerge and return. The receiver never
   selects a local party member, imports a PA8 or creates a gameplay actor.
 * Watch 0x7001c92924 from LR 0x7001ba1920 for the buddy path. Inside it
   0x7001c39894 from LR 0x7001c94470 takes the owner, allocator and local
@@ -173,12 +252,36 @@ Field Pokémon (PLA 1.1.1)
   record carries appearance, XYZ, yaw and the current emergence scale.
   Validate forms against the PLA dex ranges before invoking the factory.
   B1 is 202 bytes plus an optional slot, count and up to 108 signed-byte
-  xyzw rotations. Maximum 636 bytes. Sample one active rig per update
-  in rotation at most every 50 ms. Later joints keep their native transforms.
-  Blend signed quaternions between samples for the same rig on the P2
-  clock. With multiple active slots, buffer an extra 60 ms per additional
-  rig for rotation playback. Reset the sample history on identity changes.
+  xyzw rotations. Maximum 636 bytes. Still accept incoming legacy samples.
+* Legacy B2 uses that same 202-byte header and field party. Add one or more
+  records up to 640 bytes. Each starts with u8 slot, joint count and
+  channel count. Per channel a u8 joint index precedes four signed shorts
+  (xyzw / 32767), or bit 7 selects three shorts (position / 4096).
+* B3 sends the same 202-byte party plus six radius/height pairs
+  (unsigned 16-bit centimetres). Each rig starts with slot, joint
+  count minus one, rotation count and translation count (four bytes).
+  The rotations precede translations, each with a full byte index.
+  This covers all 256 joints supported by the skin hook. Skip invalid
+  rotations and unencodable translations individually. Keep the
+  first four joints, rotate through moving channels when capacity is
+  exceeded and refresh other joints over time. Carry forward omitted
+  channels within a generation so a planted foot or seated pose does
+  not switch back to the detached animation. Both clients should
+  update. Older receivers do not understand B3.
+  Update at most every 33 ms. Resume with the first rig that did not fit.
+  Reset on identity changes and interpolate in float on P2 playback time.
+  Multiple rigs share a packet when possible. B3 has 918 bytes for
+  poses instead of 414. Each slot has its own interpolation clock so
+  one delayed partner cannot pause the others. Unseen joints run natively.
+  Oshawott source and copy both updated every frame. Their native idle
+  cycles differed by about eight frames. The source animated 20 rotations
+  and five translations over 135 frames. B1 lacked translation and rounded
+  interpolated motion back to bytes. B2 synchronizes the evaluated pose,
+  with no raw controller handles or animation clip IDs transmitted.
   Reject stale updates and use P2 playback time for placement and recall.
+  In the two-partner replay, Oshawott and Bidoof were both deployed.
+  Frames 1610 through 1800 showed both pairs. Bidoof then recalled
+  with the trainer call and both ball events returning playback IDs.
 * Create a detached owner with 0x7001745684 and load its model via
   0x7001c39894. All handles come from this client's field. The skin
   owner's parent weak reference at +0x270 identifies the matching rig.
@@ -186,12 +289,38 @@ Field Pokémon (PLA 1.1.1)
   [component+0x1f0]+0x180 (component vtable 0x70041801a0). This was the
   missing step when the skeleton loaded but the Pokémon was invisible.
   Release the owning reference on recall, replacement or peer departure.
+* Reproduced missing Croagunk with a scratch copy of the test party.
+  At frame 1200 both world roots had Y=60.46. Joint 3 had local Y=0.338
+  on the source and -57.909 on the detached rig. Correcting only the
+  private upload left the native bounds wrong. Switching the resolved
+  matrices into the locked joint vector (sk+0x2a8..0x2b0, stride 64)
+  restored the model and shadow. Validate owner, parent hierarchy and
+  vector size first. Only the detached remote partner uses this path.
+  Trainer skins retain their private upload. Verified Croagunk and
+  Alpha Sneasel individually and together in simulated playback.
+  Release replay with four deployed partners (also Ponyta and Alpha
+  Shinx) showed Croagunk sleeping on both sides at frame 1190 before
+  the other throws, and grounded Alpha Sneasel through idle turns
+  at frames 2320, 2760, 2990 and 3550. Also tested a scratch copy of
+  the six-member red trainer party with Carnivine, Alpha Murkrow,
+  Alpha Croagunk, Buizel, Rufflet and Alpha Rhyhorn. All six loaded
+  in the same replay. This does not establish every species or form.
+* Contact uses the source partner controller (0x700413ef88,
+  parameters at +0x580) for size. Apply a swept footprint to the local
+  character's velocity at BODY_FN from LR 0x7002ff4518 before native
+  terrain resolution. Keep vertical velocity and sliding. Clear contact
+  on recall, disappearance or disconnect. A straight walk into the
+  replayed Alpha Rhyhorn (0.96 m radius plus 0.28 m player clearance)
+  slid along its perimeter. Apply the same footprint to the owner's
+  deployed field roots before any replay offset or network throttling.
+  Use the current interpolated position for visitors. Keep local AI
+  and Speak on the native actor. Visitors have no conversation controller.
 * Tested Oshawott and Bidoof in a scratch save, with the second player
   simulated by mode 2. Also tested two avatars about 0.88 m apart with
   a temporary shiny/Alpha/max-height override on the receiver's copy.
   The Oshawott model scale changed from 1.21 to 2.00. Removed overrides.
   No separate wearable was identified in the native partner descriptor.
-  No add-on cosmetics, material animation, cries, interaction or battle
+  No add-on cosmetics, material animation, interaction or battle
   logic are replicated here. No live two-client verification yet.
 * Native send-out and recall effects (1.1.1). At partner construction,
   call 0x70016d31f8 with local resource key and owner references, x8 out.
@@ -204,6 +333,17 @@ Field Pokémon (PLA 1.1.1)
   scale sample before the empty slot arrives. Packet loss can skip it.
   Verified both Oshawott flashes and return trail in mode 2 frames
   840, 868, 1018 and 1044. These are particle effects on a visual replica.
+* Character emitter 0x7004175588 is attached to the skin owner. Post
+  local descriptors via 0x700280b66c once per transition, including
+  PLAY_BA_SYS_POKE_APPERANCE (native spelling), PLAY_PV_501_00_00 for
+  Oshawott, appear effect, trainer call, ball and return. Use species and
+  form for the cry and S or LL for the appear effect based on Alpha.
+  Nonzero playback IDs observed in single-instance replay. Sound output
+  was muted during automation. Unverified for individual forms and sizes.
+  First ZR produced separate PLAY_PL_CP_SPRINKLE_FULL and BALL_READY
+  events. The intermittent duplicate was not reproduced. Only suppress
+  identical same-emitter retriggers within 65 ms for these two events
+  and PLAY_BA_SYS_BALL_THROW_NORMAL_FAR while connected.
 
 Randomized Windows test sessions
 --------------------------------
@@ -230,7 +370,7 @@ Verification and remaining work
     build/test_pla_world_udp.exe
   Passed playback, wrapping, jitter, gap, outfit and fade checks. The UDP
   fixture sent encrypted position, maximum-size outfit and animation bursts
-  plus H1, T1 and both B1 sizes in both directions over localhost.
+  plus H1, T1, both B1 sizes and full-size P2/B2 in both directions over localhost.
   It does not exercise lobby admission. A separate synthetic test with
   40-100 ms one-way delay, reordering and 5% loss exercised constant-speed
   movement for eight seconds. This cannot predict a particular WAN route.

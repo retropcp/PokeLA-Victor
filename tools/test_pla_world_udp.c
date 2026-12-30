@@ -30,11 +30,13 @@ static void select_side(bool host, net_sock_t sock) {
 }
 
 static void burst(bool host, net_sock_t src, net_sock_t dst) {
-    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3};
-    static const int sizes[] = {636, 101, 121, 90, 10, 202, 636};
-    uint8_t data[7][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}, {'T','1'}, {'H','1'}, {'B','1'}, {'B','1'}};
+    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3, 0, 3, 3, 3, 0, 3};
+    static const int sizes[] = {636, 101, 121, 90, 10, 202, 636, 640, 640, 226, 640, 761, NET_WORLD_MAX};
+    enum { COUNT = sizeof kinds / sizeof kinds[0] };
+    uint8_t data[COUNT][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}, {'T','1'}, {'H','1'}, {'B','1'}, {'B','1'},
+                                          {'P','2'}, {'B','2'}, {'B','3'}, {'B','3'}, {'P','2'}, {'B','3'}};
     select_side(host, src);
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < COUNT; i++) {
         data[i][sizes[i]-1] = 42 + i;
         assert(net_lobby_send_world(kinds[i], data[i], sizes[i]));
     }
@@ -43,7 +45,7 @@ static void burst(bool host, net_sock_t src, net_sock_t dst) {
     uint8_t buf[NET_WORLD_MAX];
     uint64_t sender;
     int count = 0;
-    for (uint64_t start = now_ms(); now_ms() - start < 1000 && count < 7;) {
+    for (uint64_t start = now_ms(); now_ms() - start < 1000 && count < COUNT;) {
         recv_loop(dst, false);
         int n = net_lobby_recv_world(&sender, buf, sizeof buf);
         if (!n) continue;
@@ -51,7 +53,7 @@ static void burst(bool host, net_sock_t src, net_sock_t dst) {
         assert(n == sizes[count] && memcmp(buf, data[count], n) == 0);
         count++;
     }
-    assert(count == 7);
+    assert(count == COUNT);
     assert(net_lobby_recv_world(&sender, buf, sizeof buf) == 0);
 }
 

@@ -1,0 +1,172 @@
+CO-OP GAMEPLAY SYSTEMS — ARCHITECTURE & TODO (FUTURE, NOT YET IMPLEMENTED)
+==========================================================================
+Goal: build true multi-player Hisui exploration on top of the existing
+encrypted world transport (`runtime/net_lobby.c`, `runtime/hle/pla_world.c`,
+`runtime/hle/pla_world_sync.h`) while keeping bandwidth low and avoiding
+full-world lockstep.
+
+These systems are NOT implemented yet. Current live milestone is player
+movement/joints/outfits/animations (`P2`/`O1`/`S1`) plus held-item and
+thrown-projectile sync (`H1`/`T1`).
+
+--------------------------------------------------------------------------
+1. POKEMON SPAWNS & FIELD AI (HOST-AUTHORITATIVE, LOW-BANDWIDTH DELTAS)
+--------------------------------------------------------------------------
+Recommendation: DO NOT stream every wild Pokemon's full transform/frame
+state like a player avatar (that explodes bandwidth with 40–80 spawns).
+Instead, use a hybrid host-as-source-of-truth delta model:
+
+- Authority:
+  - The host's world owns the authoritative wild spawn table for each area
+    (species, form, gender, level, alpha, shiny, nature/IV seed, spawn slot
+    or deterministic `entity_id`, alive/fainted/captured/fled state).
+  - Guests disable or suppress independent local wild spawner rolls when in
+    a co-op lobby and spawn exact native PLA Pokemon from the host's table.
+- Bandwidth optimization (event-driven + interest-filtered):
+  - Full spawn packet sent ONCE on spawn or late-join snapshot (~24–40 B
+    per Pokemon: `entity_id`, `species`, `form`, `flags` [alpha/shiny/
+    aggressive], `level`, `seed`, `pos[3]`, `yaw`, `hp_pct`).
+  - Idle/wandering Pokemon: broadcast low-rate keyframes (~2–4 Hz) ONLY
+    for Pokemon within ~60 m of each peer (interest management). Guests run
+    local interpolation/native animations between keyframes.
+  - Discrete state events sent immediately (reliable or briefly repeated):
+    aggro target (`player_uid`), alerted/sleeping/eating (berry!), flee,
+    despawn, hit/stunned, captured (with winner `uid`), fainted.
+  - Estimated bandwidth for 20 nearby Pokemon @ 3 Hz x ~20 B = ~1.2 KB/s
+    per peer (tiny compared to `P2` player pose packets at ~38 KB/s).
+- Client control:
+  - Guests still run local rendering, collision, LOD, grass rustling, and
+    sound natively; host only arbitrates who aggros, damage/capture outcome,
+    and authoritative existence (no duplicate catches or phantom shinies).
+
+TODO:
+[ ] Reverse-engineer PLA 1.1.1 wild spawner creation, seed/parameter struct,
+    and despawn/capture hooks.
+[ ] Design compact reliable/idempotent spawn delta messages (`SPWN`, `PSTA`,
+    `PEVT`) keyed by host-assigned `uint32_t entity_id` and `area` tag.
+[ ] Add per-area spawn snapshot sync for players entering an area later.
+[ ] Suppress local wild spawns on guests so only host-approved Pokemon exist.
+[ ] Arbitrate capture rolls and berry/bait attraction on the host (first
+    valid hit/throw outcome wins; broadcast result to all peers).
+
+--------------------------------------------------------------------------
+2. CUTSCENES (INDIVIDUAL + REMOTE STATUS INDICATOR)
+--------------------------------------------------------------------------
+Feasibility: HIGH — cleanest and safest design for PLA's scripted events.
+
+- Design:
+  - Cutscenes run locally per player (prevents softlocks when players are
+    at different story spots or skip/mash dialog at different speeds).
+  - Detect local cutscene / event-camera / dialog lock state (input lock,
+    event runner active, or player controller flag) and add a `status_flags`
+    bit (e.g. `WORLD_FLAG_CUTSCENE`) to `S1` or player status.
+  - Remote clients display an "In Cutscene" icon/tag above the avatar (and
+    in the lobby player list), optionally fade the avatar to partial alpha,
+    and disable collision push / aggro targeting against that player until
+    their cutscene ends.
+  - Pre-boss / arena cutscenes can optionally offer a brief "Join Ready"
+    prompt for nearby players without forcing solo players to wait.
+
+TODO:
+[ ] Find PLA 1.1.1 event/cutscene active flag (field camera / input lock).
+[ ] Add `WORLD_FLAG_CUTSCENE` bit to player status/world state packet.
+[ ] Render overhead/list "In Cutscene" badge in the overlay UI.
+[ ] Suppress wild Pokemon aggro & player collision against players with
+    `WORLD_FLAG_CUTSCENE` set.
+
+--------------------------------------------------------------------------
+3. BOSS / NOBLE FIGHTS (HOST TRUTH, LATE-JOIN, DYNAMIC SCALING)
+--------------------------------------------------------------------------
+Feasibility: MEDIUM-HIGH — fits PLA's instanced/arena boss structure well.
+
+- Flow:
+  - Host owns boss arena state: `boss_id`, `phase`, `active_flag`,
+    `current_hp`, `max_hp`, `frenzy_gauge`, `enraged/stunned_timer`,
+    `player_count_scaled`, `defeated_flag`.
+  - Anyone can initiate the fight without waiting for the whole lobby.
+  - Players who finish the pre-boss cutscene together enter the arena
+    together; latecomers who enter afterward receive the host's live boss
+    snapshot (current HP, frenzy gauge, phase, attack timer) and join the
+    ongoing fight immediately (boss already damaged from earlier fighters).
+  - Host broadcasts boss attack/pattern IDs + target `player_uid` + RNG seed
+    so everyone dodges the same attacks with tight timing.
+  - Balm throws (`T1` already covers projectile launch!) report hits to
+    the host; host validates damage/cooldown, updates frenzy/HP, and relays
+    the authoritative bar values to all arena participants.
+- Proportional scaling (avoid flat `N * HP` sponge fights):
+  - Formula recommendation for `N` players participating:
+    - HP / Frenzy gauge: `base * (1.0 + 0.65 * (N - 1))`
+      (2p = 1.65x, 3p = 2.30x, 4p = 2.95x — tunable via lobby config).
+    - Defenses/stats: slight bump or leave unscaled (`1.0 + 0.10 * (N - 1)`)
+      because higher boss ATK can cause frustrating one-shots; scaling HP
+      and frenzy bar feels much better than scaling damage.
+    - When a latecomer joins mid-fight, scale `max_hp` up while preserving
+      the current HP **percentage** (`hp = new_max * (old_hp / old_max)`)
+      so joining never heals or chunks the boss unfairly.
+
+TODO:
+[ ] Reverse-engineer PLA 1.1.1 Noble/boss arena controller, HP/frenzy
+    memory offsets, phase transitions, and balm hit callback.
+[ ] Add host boss state machine (`BOSS_STATE`, `BOSS_ATK`, `BOSS_HIT`).
+[ ] Implement late-join snapshot + HP-percentage-preserving scaling.
+[ ] Prevent duplicate end-of-fight rewards; sync victory/rematch transition.
+
+--------------------------------------------------------------------------
+4. LIVE SEAMLESS MULTI-PLAYER BATTLES (GROUP WILD & CO-OP ASSIST)
+--------------------------------------------------------------------------
+Feasibility: MEDIUM-HARD — possible in PLA because battles run live in
+the 3D field without separate loading scenes, but turn/AI arbitration is
+the hardest piece of the entire roadmap.
+
+- Why PLA supports this unusually well:
+  - In PLA, wild Pokemon and player Pokemon already stand and animate in
+    the live overworld during battle; the camera just focuses on them.
+  - Non-participating players can already see the arena conceptually once
+    field Pokemon entities (`entity_id`) and battle actors are synced.
+- How to implement it cleanly:
+  - Spectator visibility (Phase 4a — easiest win):
+    - Broadcast battle start (`BSTART`: `battle_id`, list of wild
+      `entity_id`s, owner `player_uid`, active player Pokemon species/form/
+      shiny/level/pos/yaw, HP%).
+    - Remote clients spawn/pose the battler Pokemon in-world and replay
+      move animations/VFX/damage ticks (`BACT`) so nearby players watch
+      the fight live in real time.
+  - Joining a live battle / group battles (Phase 4b — full co-op):
+    - When another player throws a Pokeball (`T1`) into an active battle's
+      radius (or at one of the engaged wild Pokemon), their client sends
+      `BJOIN` with their thrown Pokemon's battle snapshot (validated
+      against lobby level cap / legality rules).
+    - Host adds the second player's Pokemon to the battle's ally list
+      (and supports multiple wild Pokemon already attacking together as a
+      bunch, using PLA's Agile/Strong action-order timeline!).
+    - Turn order arbitration: host maintains the unified Agile/Strong
+      timeline queue, prompts whichever player's Pokemon is up next,
+      receives their chosen move/style/target (`BMOVE`), computes damage
+      deterministically on the host (prevents desynced HP/crits/status),
+      and broadcasts the resulting turn event + updated timeline to all
+      participants and nearby spectators.
+    - Scale wild Pokemon HP proportionally in multi-player battles (same
+      `1.0 + 0.65 * (N - 1)` curve or per-player-count cap).
+    - Escape / faint / capture: host decides whose ball captures or who
+      gets KO credit; leaving/disconnecting removes only that player's
+      Pokemon without breaking the fight for everyone else.
+
+TODO:
+[ ] Reverse-engineer PLA 1.1.1 field battle manager, turn/action-order
+    queue (Agile/Strong speed timeline), and damage calculation entry.
+[ ] Phase 4a: spectator sync (`BSTART`, `BACT`, `BEND`) so nearby players
+    see wild & trainer battles live in-world.
+[ ] Phase 4b: `BJOIN` hook when throwing a Pokemon near an active battle,
+    multi-ally + multi-wild group battle list, and host turn arbitration.
+[ ] Handle player disconnect / flee mid-battle without softlocking peers.
+[ ] Reuse existing legality/level-cap validation on battle-joined Pokemon.
+
+--------------------------------------------------------------------------
+SUGGESTED BUILD ORDER (RISK-MINIMIZED)
+--------------------------------------------------------------------------
+1. Held items & thrown projectiles (`H1`/`T1`) — current milestone.
+2. Cutscene status flag (`WORLD_FLAG_CUTSCENE`) — tiny, high polish.
+3. Host-authoritative wild Pokemon spawns + interest-filtered sync.
+4. Spectator live battles (Phase 4a) — huge "wow" factor, moderate work.
+5. Boss / Noble arena co-op with scaling & late-join.
+6. Multi-player joinable turn-based battles (Phase 4b) — most complex.

@@ -138,7 +138,7 @@ int  net_lobby_get_dm_tabs(NetDmTab *out, int cap);
 bool net_lobby_send_dm(uint64_t peer_uid, const char *text);
 int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
 
-#define NET_WORLD_MAX 640  // P2 with the full body pose is 636 bytes
+#define NET_WORLD_MAX 1144  // 1200-byte UDP payload including 8-byte header and 48-byte envelope
 // In-field world sync (runtime/hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state.
 // P2P direct when endpoints are known (STATE), host relays otherwise; disabled in Trade lobbies.
 bool net_lobby_send_world(int kind, const uint8_t *data, int len);
