@@ -89,7 +89,8 @@ enum {
     MSG_REVERIFY_REQ = 25,  // host -> rejoined peer: fresh nonce; peer must re-upload its snapshot (15 s deadline)
     MSG_WORLD_POS   = 26,   // in-field world sync: plaintext is the sender's 'P2' packet (hle/pla_world.c)
     MSG_WORLD_OUTFIT = 27,  // in-field world sync: plaintext is the sender's 'O1' packet
-    MSG_WORLD_STATE = 28    // in-field world sync: plaintext is the sender's 'S1' packet
+    MSG_WORLD_STATE = 28,   // in-field world sync: plaintext is the sender's 'S1' packet
+    MSG_WORLD_THROW = 29    // in-field world sync: plaintext is the sender's T1 projectile, H1 held item or B1 field party
 };
 
 enum {
@@ -2562,7 +2563,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 net_voice_on_packet(src_uid, plain, (uint16_t)ct_len);
             return;
         }
-        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_THROW) && len > 48 && len <= 48 + NET_WORLD_MAX) {
             if (g.active.type == 2) return;  // (Trade lobbies have no field sync)
             uint64_t src_uid = get_u64(p);
             if (src_uid != hp->uid) return;
@@ -2742,7 +2743,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 uint64_t suid = get_u64(p);
                 if (get_u64(p + 8) != g.instance_id || !source_is_peer_endpoint(suid, from)) return;
                 // fall through: the MSG_DM branch below handles it (source already endpoint-validated)
-            } else if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+            } else if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_THROW) && len > 48 && len <= 48 + NET_WORLD_MAX) {
                 uint64_t suid = get_u64(p);
                 if (suid == g.instance_id || net_lobby_is_blocked(suid) || !source_is_peer_endpoint(suid, from)) return;
                 // fall through: the world branch below handles it (source already endpoint-validated)
@@ -2995,7 +2996,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             }
             return;
         }
-        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_STATE) && len > 48 && len <= 48 + NET_WORLD_MAX) {
+        if ((type >= MSG_WORLD_POS && type <= MSG_WORLD_THROW) && len > 48 && len <= 48 + NET_WORLD_MAX) {
             if (g.active.type == 2) return;  // (Trade lobbies have no field sync)
             uint64_t src_uid = get_u64(p);
             if (src_uid == g.instance_id || net_lobby_is_blocked(src_uid)) return;
@@ -3992,13 +3993,13 @@ void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {
     }
 }
 
-// In-field world sync (hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state.
+// In-field world sync (hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state, 3 = throw/held item/field party.
 // Guests send direct to STATE-published peer endpoints when known, and always to the host
 // (who is also a player, and relays verified packets to everyone else).
 bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
-    if ((unsigned)kind > 2 || !data || len <= 0 || len > NET_WORLD_MAX) return false;
+    if ((unsigned)kind > 3 || !data || len <= 0 || len > NET_WORLD_MAX) return false;
     if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || g.active.type == 2) return false;
-    uint8_t type = (uint8_t)(MSG_WORLD_POS + kind);  // (0 'P2', 1 'O1', 2 'S1')
+    uint8_t type = (uint8_t)(MSG_WORLD_POS + kind);  // (0 'P2', 1 'O1', 2 'S1', 3 'T1'/'H1'/'B1')
     uint8_t ad[15];
     memcpy(ad, g.active.id, 6);
     ad[6] = type;

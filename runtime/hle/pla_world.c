@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,7 +101,7 @@ typedef struct {
     int order, run, run_set, nav_stopped;
     // dressed (made with the player's body + their outfit: create/entity hooks below)
     uint64_t outfit[12], worn[12];
-    int has_outfit, dressed, modeled, redress, lod_set;
+    int has_outfit, dressed, modeled, redress, lod_set, voice_set;
     uint64_t comp, owner, alloc, model;
     bool remote, released, draw_valid, stopped;
     uint64_t fade_tick, fade_elapsed;
@@ -121,10 +122,12 @@ static LocalSample local_sample;
 // Render workers can run concurrently with camera and model jobs. Publish a
 // complete pose, and use atomics only as a fast filter for unrelated models.
 typedef struct {
-    _Atomic uint64_t owner, actl;
+    _Atomic uint64_t owner, actl, held_owner;
     float draw[4], move_front;
     BodyPose body;
     float (*matrices)[16];
+    float hand_mat[16];
+    bool hand_valid;
 } RenderBinding;
 static RenderBinding g_render[NOWN];
 static pthread_mutex_t render_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -133,10 +136,15 @@ static void publish_pose(Own *o, const Playback *play) {
     pthread_mutex_lock(&render_lock);
     if (play) {
         memcpy(r->draw, play->tgt, sizeof r->draw);
-        r->body = play->body;
+        // Physics-only samples must not toggle between the native NPC
+        // idle and an established peer rig. Releases clear the binding,
+        // so a new occupant can still use the legacy gait-only fallback.
+        if (play->body.valid || r->owner != o->owner)
+            r->body = play->body;
         if (r->body.valid && !r->matrices) r->matrices = hle_alloc(MAX_BONES * sizeof *r->matrices);
         r->move_front = play->tgt_gait;
     }
+    if (!play || r->owner != o->owner || !r->body.valid) r->hand_valid = false;
     r->owner = play ? o->owner : 0;
     r->actl = play ? o->actl : 0;
     pthread_mutex_unlock(&render_lock);
@@ -318,10 +326,15 @@ static void nav_match(Cpu *c);
 static void npc_cam(Cpu *c);
 static void world_test_tick(void);
 static void world_net_tick(Cpu *c);
+static void throw_reset(void);
+static void throw_incoming_pkt(uint64_t from, const uint8_t *b, int n, uint32_t area);
+static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms);
+static void throw_peer_release(Cpu *c, int peer_idx);
 static void world_disconnect(Cpu *c);
 static int pla_world_outfit(int i, const uint64_t *outfit);
 static uint64_t gcall(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t x8);
 static void set_opacity(Cpu *c, Own *o, float alpha);
+static void set_voice_gender(Cpu *c, Own *o);
 static void cc_warp(Cpu *c, uint64_t cc, const float at[3], float yaw);
 static void lod_show(Own *o);
 static void unfreeze(uint64_t owner);
@@ -526,10 +539,12 @@ static void make_one(Cpu *c, Own *o) {
 }
 
 // Hiding the mesh leaves a solid NPC. Move its controller out of the
-// field until it is rebound. A pending navigator may arrive after release.
+// field until it is rebound. At -20 m the field stopped evaluating
+// the controller and subsequent warps could not bring it back. Keep it
+// below contact height but within the native update range.
 static void park_controller(Cpu *c, Own *o) {
     if (o->cc && *(const uint64_t *)(uintptr_t)o->cc == CC_VTABLE) {
-        float pos[3] = {o->at[0], o->at[1] - 20, o->at[2]};
+        float pos[3] = {o->at[0], o->at[1] - 3.0f, o->at[2]};
         cc_warp(c, o->cc, pos, 0);
         o->anchored = false;
     }
@@ -618,12 +633,15 @@ static void npc_cam(Cpu *c) {
             continue;
         }
         if (o->state == 4) {
+            if (o->owner) unfreeze(o->owner);
             // Late-loaded clothing and LOD changes can restore native opacity.
             if (o->owner && g_frame % 30 == 0) set_opacity(c, o, 0);
             continue;
         }
-        if (o->comp && in_heap(o->owner) && *(const uint64_t *)(uintptr_t)o->owner == MODEL_OBJ_VTABLE && g_frame % 10 == 0) lod_show(o);
-        if (o->owner && (o->state == 3 || o->state == 4)) unfreeze(o->owner);
+        if (o->comp && in_heap(o->owner) && *(const uint64_t *)(uintptr_t)o->owner == MODEL_OBJ_VTABLE &&
+            (o->draw_valid || g_frame % 10 == 0)) lod_show(o);
+        if (o->owner && o->state == 3) unfreeze(o->owner);
+        if (o->owner && o->state == 3 && !o->voice_set) set_voice_gender(c, o);
         if ((o->state == 3 || o->state == 4) && o->redress && in_heap(o->comp)) {  // (their changed items put on)
             o->redress = 0;
             int n = 0;
@@ -706,12 +724,25 @@ static void world_test_tick(void) {
 // 'P2' carries the position clock. Clothing and animations can arrive before it.
 #define MAXPEER 8
 #define SHOW 4
+typedef struct {
+    uint64_t root, serial, level;
+    WorldPartner mon;
+    uint64_t fx[5];
+    unsigned phase;
+} PartnerModel;
+typedef struct {
+    int64_t at;
+    WorldPartner mons[WORLD_PARTNERS];
+    PartnerPose pose;
+} PartnerUpdate;
 #define OWN_RANGE 50.0f
 #define ASK_RANGE 30.0f
 typedef struct {
     uint64_t id, heard_ns, retry_ns;
     int gender, own;
     bool have, has_seq, has_outfit;
+    bool area_ok;
+    uint32_t area;
     uint16_t seq;
     Playback play;
     uint64_t outfit[12];
@@ -720,16 +751,43 @@ typedef struct {
     uint32_t heard_val[NMIRROR], heard_at[NMIRROR], due_val[NMIRROR];
     char heard_type[NMIRROR], due_type[NMIRROR];
     bool bound;
+    // One native object per peer, from aim through release. A quick throw
+    // can arrive before setup, or even without an H1.
+    uint16_t held_item, spawn_item;
+    bool held_vis, shown;
+    uint64_t spawn_wrapper, spawn_frame, spawn_serial, spawn_obj, spawn_owner, spawn_vt;
+    int64_t held_at;
+    struct {
+        int64_t at;
+        uint16_t item;
+        uint8_t traj[WORLD_THROW_TRAJ_BYTES];
+    } launches[4];
+    int n_launch;
+    PartnerModel models[WORLD_PARTNERS];
+    PartnerUpdate updates[10];
+    PartnerPose poses[WORLD_PARTNERS];
+    int64_t pose_at[WORLD_PARTNERS], prev_at[WORLD_PARTNERS];
+    PartnerPose prev_pose[WORLD_PARTNERS];
+    int64_t rig_time, last_rig_tick;
+    int n_party;
+    int64_t party_at, next_model;
+    WorldPartner party[WORLD_PARTNERS];
 } Peer;
 static Peer g_peers[MAXPEER];
 static float g_me[4];
+static bool sending_partners;
 static volatile uint64_t g_me_frame;
 
 static void peer_let_go(Cpu *c, Peer *p, const char *why) {
+    throw_peer_release(c, (int)(p - g_peers));
     if (p->own < 0) return;
     Own *o = &g_own[p->own];
     o->released = true;
     publish_pose(o, NULL);
+    pthread_mutex_lock(&render_lock);
+    g_render[p->own].held_owner = 0;
+    g_render[p->own].hand_valid = false;
+    pthread_mutex_unlock(&render_lock);
     if (o->state == 1) o->state = 0;
     // A request already in the game's queue still needs to be matched and hidden.
     if (o->state == 3) {
@@ -746,6 +804,7 @@ static void peer_let_go(Cpu *c, Peer *p, const char *why) {
 
 static void world_disconnect(Cpu *c) {
     if (!g_connected) return;
+    throw_reset();
     for (int i = 0; i < MAXPEER; i++)
         if (g_peers[i].have) peer_let_go(c, &g_peers[i], "left lobby");
     memset(g_peers, 0, sizeof g_peers);
@@ -787,6 +846,10 @@ static void person_draw_update(Cpu *c, Peer *p);
 static float mf_for(float speed);
 static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64_t now, uint32_t area) {
     uint64_t ms = now / 1000000ull;
+    if (n >= 2 && b[1] == '1' && (b[0] == 'T' || b[0] == 'H' || b[0] == 'B')) {
+        throw_incoming_pkt(from, b, n, area);
+        return;
+    }
     if (n >= 5 && b[0] == 'O' && b[1] == '1') {
         uint64_t fit[12];
         if (!world_outfit_decode(fit, b, n, EMPTY_HASH) || !outfit_any(fit)) return;
@@ -829,6 +892,8 @@ static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64
     p->seq = s;
     p->heard_ns = now;
     if (!area || tag != area) {
+        p->area_ok = false;
+        p->area = tag;
         peer_let_go(c, p, "different map");
         memset(&p->play, 0, sizeof p->play);
         p->nsq = 0;
@@ -836,6 +901,8 @@ static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64
         memset(p->due_type, 0, sizeof p->due_type);
         return;
     }
+    p->area_ok = true;
+    p->area = tag;
     // P2 can append move_front and a versioned body sample. A 33-byte
     // sender only knows speed. Keep that fallback out of interpolation.
     float gait = -1;
@@ -893,11 +960,12 @@ static void send_world(Cpu *c, int mode, int kind, const uint8_t *data, int n, u
     for (int i = 0; i < (mode == 3 ? SHOW : 1); i++) {
         uint8_t buf[NET_WORLD_MAX];
         memcpy(buf, data, n);
-        if (!kind) {
+        if (!kind && mode == 2) world_offset_replay(buf + 8);
+        else if (!kind) {
             float pos[3];
             memcpy(pos, buf + 8, 12);
             pos[0] -= 3;
-            pos[2] += mode == 2 ? 1.6f : (i - 1.5f) * 1.5f;
+            pos[2] += (i - 1.5f) * 1.5f;
             if (mode == 4) {
                 static float obstacle[4];
                 static uint64_t map;
@@ -963,7 +1031,14 @@ static void world_net_tick(Cpu *c) {
         memcpy(pos, sample.at, sizeof pos);
         yaw = sample.at[3];
         me_ok = true;
-    } else sample.valid = false;
+    } else {
+        // At rest a missing skin update must not alternate between the
+        // displayed facing and the collision controller's yaw.
+        if (me_ok && sample.frame && sample.valid && sample.owner == g_player_owner &&
+            fabsf(pos[0] - sample.at[0]) + fabsf(pos[2] - sample.at[2]) < 0.02f)
+            yaw = sample.at[3];
+        sample.valid = false;
+    }
     if (me_ok) {
         g_me[0] = pos[0], g_me[1] = pos[1], g_me[2] = pos[2], g_me[3] = yaw, g_me_frame = g_frame;
         float dt = last_me_ns ? (float)(now - last_me_ns) * 1e-9f : 0;
@@ -1010,7 +1085,7 @@ static void world_net_tick(Cpu *c) {
         char kt[NMIRROR];
         uint32_t kv[NMIRROR], sq;
         int ns = pla_world_my_state(ki, kt, kv, NMIRROR, &sq);
-        if (ns > 0 && (!st_ms || (sq != sent_seq && ms - st_ms >= 32) || ms - st_ms >= 500)) {
+        if (ns > 0 && (!st_ms || (sq != sent_seq && ms - st_ms >= (sending_partners ? 90u : 32u)) || ms - st_ms >= 500)) {
             uint8_t o[WORLD_STATE_BYTES] = {'S', '1'};
             uint32_t m32 = (uint32_t)ms;
             memcpy(o + 2, &m32, 4), o[6] = (uint8_t)ns;
@@ -1073,6 +1148,7 @@ static void world_net_tick(Cpu *c) {
             state_apply(c, p);
         }
     }
+    throw_tick(c, mode, area, ms);
 }
 
 // ---- dressed people: made with the player's body, wearing their outfit, walked like a player
@@ -1085,6 +1161,905 @@ static void world_net_tick(Cpu *c) {
 #define CC_WARP 0x7001983770ull
 #define MOVE_FRONT 0x8416e8de8ea9a1ecull
 #define ANIM_SET_FLOAT 0x7001950188ull
+
+static uint64_t gcall4(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint64_t sx[32], snzcv = c->nzcv, r;
+    __uint128_t sv[32];
+    memcpy(sx, c->x, sizeof sx), memcpy(sv, c->v, sizeof sv);
+    c->x[0] = a0, c->x[1] = a1, c->x[2] = a2, c->x[3] = a3, c->x[4] = a4;
+    guest_call(c, fn);
+    r = c->x[0];
+    memcpy(c->x, sx, sizeof sx), memcpy(c->v, sv, sizeof sv), c->nzcv = snzcv;
+    return r;
+}
+
+// ---- held item ('H1') and thrown projectile ('T1') sync across all 4 ThrowableObj classes ----
+// PLA 1.1.1 ThrowableObj vtables:
+//   0x7004137168  berries / food / bait (e.g. Oran Berry 0x9b; ctor via 0x7001a6ef10)
+//   0x7004137538  base throwables / Poké Balls (e.g. 0x6ae; ctor 0x700191385c LR 0x7001cd2e0c)
+//   0x700413c548  0x840-byte ball subclass (vt+0xf0 = 0x70019d1f80; LR 0x7001cd2290)
+//   0x70041418c8  fourth throwable subclass (ctor via 0x7001a6ef10)
+// Every class calls base ctor 0x7001a6ef10 inside spawn body 0x7001ccf1a4, runs setup-complete
+// hide via 0x7001a74640(obj, 0) with LR 0x7001cd70b4 (setting obj+0x5b0), and launches via vt+0xf0.
+#define THROW_COMP_UPDATE  0x7001a8c2acull
+#define THROW_PARAM_BUILD  0x7001a8d454ull
+#define THROW_FACTORY      0x7001cd88e4ull
+#define THROW_HANDLE_RES   0x7000a64344ull
+#define THROW_SPAWN        0x7001ccf1a4ull
+#define THROW_BASE_CTOR    0x7001a6ef10ull
+#define THROW_VIS          0x7001a74640ull
+#define THROW_SETUP_VIS_LR 0x7001cd70b4ull
+#define THROW_LAUNCH_BASE  0x7001a748b0ull
+#define THROW_LAUNCH_BALL  0x70019d1f80ull
+#define THROW_BALL_CALL_LR 0x70019d1fccull
+#define THROW_HAND_VIS     0x7001a76b84ull
+#define THROW_VT_COMP      0x7004142278ull
+#define THROW_VT_BERRY     0x7004137168ull
+#define THROW_VT_BASE      0x7004137538ull
+#define THROW_VT_BALL      0x700413c548ull
+#define THROW_VT_EXTRA     0x70041418c8ull
+#define THROW_SETTLE_FRAMES 4
+#define THROW_TIMEOUT_FRAMES 90
+
+static bool in_main_text(uint64_t a) { return a >= 0x7000000000ull && a < 0x7004100000ull; }
+static bool is_throw_vt(uint64_t vt) {
+    return vt == THROW_VT_BERRY || vt == THROW_VT_BASE || vt == THROW_VT_BALL || vt == THROW_VT_EXTRA;
+}
+// The native action can be recycled as soon as setup completes. Keep the
+// wrapper reference, and capture the model while THROW_SPAWN owns the action.
+typedef struct {
+    uint64_t serial, wrapper, obj, owner, ready, vt;
+    uint16_t item;
+} ThrowObject;
+static pthread_mutex_t throw_lock = PTHREAD_MUTEX_INITIALIZER;
+static ThrowObject g_throw_objmap[64];
+static uint64_t g_throw_serial;
+static _Atomic uint64_t g_throw_comp;
+static uint8_t *g_throw_scratch;
+static __thread uint64_t t_spawn_obj;
+static __thread bool t_inject_throw;
+static struct {
+    uint64_t held_obj;
+    uint16_t item;
+    uint8_t launch[WORLD_THROW_BYTES];
+    bool pending;
+} g_local_throw;
+static struct {
+    uint64_t ms;
+    uint32_t area;
+    uint16_t item;
+    bool visible;
+} g_sent_held;
+
+static ThrowObject *throw_find_locked(uint64_t obj) {
+    for (int i = 0; i < 64 && i < g_throw_serial; ++i) {
+        ThrowObject *o = &g_throw_objmap[(g_throw_serial - 1 - i) % 64];
+        if (o->obj == obj) return o;
+    }
+    return NULL;
+}
+
+// Balance the intrusive reference returned by THROW_FACTORY.
+static void release_rc_obj(Cpu *c, uint64_t obj) {
+    if (!in_heap(obj)) return;
+    uint64_t rc = *(const uint64_t *)(uintptr_t)(obj + 0x58);
+    if (!in_heap(rc)) return;
+    if (__sync_sub_and_fetch((uint32_t *)(uintptr_t)(rc + 0xc), 1) == 0) {
+        *(uint64_t *)(uintptr_t)(rc + 0x18) = 0;
+        uint64_t vt = *(const uint64_t *)(uintptr_t)obj;
+        uint64_t dtor = in_heap(vt) ? *(const uint64_t *)(uintptr_t)(vt + 0x20) : 0;
+        if (in_main_text(dtor)) gcall(c, dtor, obj, 0, 0, 0);
+    }
+}
+static void set_voice_gender(Cpu *c, Own *o) {
+    if (o->voice_set || !in_heap(o->owner) || *(const uint64_t *)(uintptr_t)o->owner != MODEL_OBJ_VTABLE) return;
+    const uint64_t *b = *(const uint64_t **)(uintptr_t)(o->owner + 0x1d8);
+    const uint64_t *e = *(const uint64_t **)(uintptr_t)(o->owner + 0x1e0);
+    if (!in_heap((uintptr_t)b) || e < b || e - b > 256) return;
+    for (const uint64_t *q = b; q < e; q++) {
+        uint64_t cp = *q - 0x48;
+        if (!in_heap(cp)) continue;
+        uint64_t cvt = *(const uint64_t *)(uintptr_t)cp;
+        if (cvt != 0x7004175588ull && cvt != 0x7004174fc8ull) continue;
+        uint64_t fn = *(const uint64_t *)(uintptr_t)(cvt + 0xf0);
+        if (!in_main_text(fn)) continue;
+        static uint64_t *s_sw;
+        if (!s_sw) s_sw = hle_alloc(128);
+        // Group: "PL_EFV_SEX" (exact descriptors matching game code at 0x70024b5940).
+        s_sw[0] = 0xca6caa8468bf0702ull;
+        s_sw[1] = 0x700383e70aull;
+        s_sw[2] = 10;
+        s_sw[3] = 0;
+        // State: "MALE" (0) or "FEMALE" (1).
+        if (o->gender) {
+            s_sw[4] = 0x8fc0cf3213e90db9ull;
+            s_sw[5] = 0x70037e2d53ull;
+            s_sw[6] = 6;
+        } else {
+            s_sw[4] = 0x51987091ba82b5d0ull;
+            s_sw[5] = 0x70038655f0ull;
+            s_sw[6] = 4;
+        }
+        s_sw[7] = 0;
+        gcall(c, fn, cp, (uint64_t)(uintptr_t)&s_sw[0], (uint64_t)(uintptr_t)&s_sw[4], 0);
+        o->voice_set = 1;
+        LOG("[world] mpplayer_%d: voice gender switch PL_EFV_SEX=%s (sc=%llx vt=%llx fn=%llx)\n",
+            o->k, o->gender ? "FEMALE" : "MALE", (unsigned long long)cp,
+            (unsigned long long)cvt, (unsigned long long)fn);
+        return;
+    }
+}
+
+static uint64_t throw_spawn_factory(Cpu *c, uint16_t item) {
+    uint64_t comp = g_throw_comp;
+    if (!in_heap(comp) || *(const uint64_t *)(uintptr_t)comp != THROW_VT_COMP) return 0;
+    if (!g_throw_scratch) g_throw_scratch = hle_alloc(0x260);
+    if (!g_throw_scratch) return 0;
+    uint32_t sv714, z = 0;
+    uint8_t sv718, sv724, one = 1;
+    uint64_t sv71c, enc = 0x0000000100000000ull | item;
+    memcpy(&sv714, (const void *)(uintptr_t)(comp + 0x714), 4);
+    memcpy(&sv718, (const void *)(uintptr_t)(comp + 0x718), 1);
+    memcpy(&sv71c, (const void *)(uintptr_t)(comp + 0x71c), 8);
+    memcpy(&sv724, (const void *)(uintptr_t)(comp + 0x724), 1);
+    memcpy((void *)(uintptr_t)(comp + 0x714), &z, 4);
+    memcpy((void *)(uintptr_t)(comp + 0x718), &one, 1);
+    memcpy((void *)(uintptr_t)(comp + 0x71c), &enc, 8);
+    memcpy((void *)(uintptr_t)(comp + 0x724), &one, 1);
+    // Guest-visible scratch is only used on the camera thread.
+    uint8_t *s_param = g_throw_scratch, *s_payload = s_param + 0x1c0;
+    uint8_t *s_h16 = s_param + 0x1d0, *s_ctx = s_param + 0x1e0;
+    uint64_t *s_out = (uint64_t *)(s_param + 0x200);
+    memset(s_param, 0, 0x1c0);
+    memset(s_payload, 0, 0x10);
+    uint64_t ok = gcall4(c, THROW_PARAM_BUILD, comp, (uint64_t)(uintptr_t)s_param,
+                         (uint64_t)(uintptr_t)s_payload, 1, 0);
+    memcpy((void *)(uintptr_t)(comp + 0x714), &sv714, 4);
+    memcpy((void *)(uintptr_t)(comp + 0x718), &sv718, 1);
+    memcpy((void *)(uintptr_t)(comp + 0x71c), &sv71c, 8);
+    memcpy((void *)(uintptr_t)(comp + 0x724), &sv724, 1);
+    if (!(ok & 1)) return 0;
+    memset(s_h16, 0, 0x10);
+    gcall(c, THROW_HANDLE_RES, (uint64_t)(uintptr_t)s_h16, comp + 0x230, 0, 0);
+    memcpy(s_ctx, (const void *)(uintptr_t)(comp + 8), 8);
+    memcpy(s_ctx + 8, s_h16, 16);
+    memset(s_ctx + 24, 0, 8);
+    *s_out = 0;
+    gcall(c, THROW_FACTORY, (uint64_t)(uintptr_t)s_ctx, (uint64_t)(uintptr_t)s_param, 0,
+          (uint64_t)(uintptr_t)s_out);
+    uint64_t wrapper = *s_out;
+    if (ENV("LARECOMP_WORLD_TEST"))
+        LOG("[throw] factory item=%x comp=%llx ok=%llx wr=%llx\n", item, (unsigned long long)comp,
+            (unsigned long long)ok, (unsigned long long)wrapper);
+    return in_heap(wrapper) ? wrapper : 0;
+}
+
+static bool throw_launch_obj(Cpu *c, uint64_t obj, const uint8_t traj[WORLD_THROW_TRAJ_BYTES]) {
+    if (!in_heap(obj)) return false;
+    uint64_t vt = *(const uint64_t *)(uintptr_t)obj;
+    if (!is_throw_vt(vt)) return false;
+    uint64_t fn = *(const uint64_t *)(uintptr_t)(vt + 0xf0);
+    if (fn != THROW_LAUNCH_BASE && fn != THROW_LAUNCH_BALL) return false;
+    if (!g_throw_scratch) return false;
+    uint8_t *s_tb = g_throw_scratch + 0x210;
+    memcpy(s_tb, traj, WORLD_THROW_TRAJ_BYTES);
+    t_inject_throw = true;
+    gcall(c, fn, obj, (uint64_t)(uintptr_t)s_tb, 0, 0);
+    t_inject_throw = false;
+    return true;
+}
+
+static void throw_clear_held_binding(Peer *p) {
+    if (p->own < 0 || p->own >= NOWN) return;
+    RenderBinding *r = &g_render[p->own];
+    pthread_mutex_lock(&render_lock);
+    if (r->held_owner == p->spawn_owner) r->held_owner = 0;
+    pthread_mutex_unlock(&render_lock);
+}
+
+// 0x1a76b84 controls the held mesh via the alpha handle at obj+0x350.
+// It toggles mask 0x2000 and updates ObjectAlpha AND the render passes.
+// THROW_VIS controls a different part of the projectile setup.
+static bool throw_ready(const Peer *p) {
+    return in_heap(p->spawn_obj) && is_throw_vt(p->spawn_vt) &&
+           *(const uint64_t *)(uintptr_t)p->spawn_obj == p->spawn_vt;
+}
+
+static void throw_show(Cpu *c, Peer *p, bool show) {
+    if (p->shown == show || !throw_ready(p)) return;
+    if (show && p->own >= 0) g_render[p->own].held_owner = p->spawn_owner;
+    gcall(c, THROW_HAND_VIS, p->spawn_obj, show, 0, 0);
+    if (!show) throw_clear_held_binding(p);
+    p->shown = show;
+    if (ENV("LARECOMP_WORLD_TEST"))
+        LOG("[throw] peer=%d item=%x hand=%d obj=%llx\n", p->own, p->spawn_item, show,
+            (unsigned long long)p->spawn_obj);
+}
+
+static void throw_drop_wrapper(Cpu *c, Peer *p) {
+    throw_clear_held_binding(p);
+    if (p->spawn_wrapper) release_rc_obj(c, p->spawn_wrapper);
+    p->spawn_wrapper = p->spawn_obj = p->spawn_owner = p->spawn_vt = 0;
+    p->spawn_item = 0;
+    p->shown = false;
+}
+
+// Field partners use the model job's display descriptor. Never create a
+// Buddy gameplay controller or bind a visitor to the receiver's party.
+#define PARTNER_MODEL 0x7001c39894ull
+#define PARTNER_MODEL_LR 0x7001c94470ull
+#define FIELD_OBJECT 0x7001745684ull
+#define FIELD_ITEM_LR 0x7001ccf468ull
+typedef struct {
+    uint64_t root, serial, level;
+    WorldPartner mon;
+    bool launched;
+} PartnerSource;
+static struct {
+    uint64_t manager, level, alloc, template_level;
+    uint64_t params[26];
+    PartnerSource sources[WORLD_PARTNERS];
+    int selected;
+} partners;
+static uint64_t last_partners_ms;
+static unsigned partner_turn;
+static _Atomic uint64_t source_parents[WORLD_PARTNERS];
+static PartnerPose source_poses[WORLD_PARTNERS];
+typedef struct {
+    _Atomic uint64_t parent;
+    PartnerPose pose;
+    float (*matrices)[16];
+} PartnerRender;
+static PartnerRender partner_render[MAXPEER][WORLD_PARTNERS];
+static __thread bool t_buddy_job;
+static uint64_t *partner_mem;
+
+// Match the generation as well as the address. PLA recycles the selected
+// model's storage on both party switches and recalls.
+
+static bool partner_alive(uint64_t root, uint64_t serial) {
+    return in_heap(root) && *(const uint64_t *)root == MODEL_OBJ_VTABLE &&
+           *(const uint64_t *)(root + 0x60) == serial;
+}
+
+static int partner_factory_hook(Cpu *c, uint64_t addr) {
+    if (g_game_is_la) return 0;
+    // Only the party preload path. Wild encounters also use this builder.
+    if (addr == 0x7001c92924ull) {
+        bool prior = t_buddy_job;
+        t_buddy_job = c->x[30] == 0x7001ba1920ull;
+        rt_call_original(c, addr);
+        t_buddy_job = prior;
+        return 1;
+    }
+    if (addr == FIELD_OBJECT) {
+        if (c->x[30] == FIELD_ITEM_LR) {
+            pthread_mutex_lock(&throw_lock);
+            partners.manager = c->x[0];
+            partners.level = g_level;
+            pthread_mutex_unlock(&throw_lock);
+        }
+        return 0;
+    }
+    if (!t_buddy_job || c->x[30] != PARTNER_MODEL_LR || !in_heap(c->x[0]) || !guest_ptr(c->x[2])) return 0;
+    const uint64_t *args = (const uint64_t *)c->x[2];
+    if (args[1] != c->x[0] || !guest_ptr(args[23])) return 0;
+    const uint8_t *desc = (const uint8_t *)args[23], *flags = (const uint8_t *)(args + 24);
+    PartnerSource src = {.root = c->x[0], .level = g_level};
+    src.serial = *(const uint64_t *)(src.root + 0x60);
+    src.mon = (WorldPartner){.species = *(const uint16_t *)desc, .form = desc[4],
+        .gender = desc[8], .shiny = desc[12], .variant = desc[13],
+        .alpha = flags[0], .special = flags[1]};
+    memcpy(&src.mon.height, flags + 8, 4);
+    pthread_mutex_lock(&throw_lock);
+    partners.alloc = c->x[1];
+    partners.template_level = g_level;
+    memcpy(partners.params, args, sizeof partners.params);
+    partners.selected = -1;
+    for (int i = 0; i < WORLD_PARTNERS; ++i) {
+        PartnerSource *old = &partners.sources[i];
+        if (old->level == g_level && old->root != src.root && partner_alive(old->root, old->serial)) continue;
+        *old = src;
+        partners.selected = i;
+        source_poses[i].count = 0;
+        source_parents[i] = *(const uint64_t *)(src.root + 0x58);
+        break;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    return 0;
+}
+
+// The field effect factory takes a pointer to a local resource key and
+// an owner reference. It attaches the emitter to the owner and returns
+// a second, temporary intrusive reference.
+static void partner_fx_init(Cpu *c, PartnerModel *model) {
+    static const uint64_t keys[] = {
+        0xa47f3bda9bdcd7e5ull, 0x803be0d130c4b342ull,
+        0x8670f8b4a0b9bf18ull, 0x402696da1a35cac1ull,
+        0x5475168e5589757aull // standard ball opening
+    };
+    uint64_t *io = partner_mem + 38;
+    // Joining a field with an already deployed partner skips the opening.
+    if (model->mon.scale >= 0.99f) model->phase = 2;
+    for (unsigned i = model->phase; i < 5; ++i) {
+        if (i == 4 && model->phase == 2) continue;
+        io[0] = keys[i];
+        io[1] = model->root;
+        io[2] = 0;
+        gcall(c, 0x70016d31f8ull, (uint64_t)io, (uint64_t)(io+1), 0, (uint64_t)(io+2));
+        uint64_t fx = io[2];
+        if (!in_heap(fx)) continue;
+        gcall(c, 0x7002b90b3cull, fx, 0, 0, 0);
+        model->fx[i] = fx; // borrowed until the owning field root is dropped
+        release_rc_obj(c, fx);
+    }
+}
+
+static bool partner_fx_ready(uint64_t fx) {
+    return in_heap(fx) && *(const uint64_t *)fx == 0x7004194fa8ull &&
+           in_heap(*(const uint64_t *)(fx + 0x2e8));
+}
+
+// Follow the actual scale envelope, including frames skipped by the network.
+// Phase order is opening, growth, shrink and return trail.
+static void partner_fx(Cpu *c, PartnerModel *model, float scale) {
+    unsigned i = model->phase;
+    float previous = model->mon.scale;
+    model->mon.scale = scale;
+    if (i >= 4 || (i == 1 && scale <= 0.101f) ||
+        (i == 2 && (scale >= 0.99f || scale >= previous - 0.001f)) ||
+        (i == 3 && scale > 0.18f)) return;
+    if (i == 0 && partner_fx_ready(model->fx[4]))
+        gcall(c, 0x7002b90b50ull, model->fx[4], 0, 0, 0);
+    if (i == 1 && partner_fx_ready(model->fx[0]))
+        gcall(c, 0x7002b91f14ull, model->fx[0], 0, 0, 0);
+    if (partner_fx_ready(model->fx[i]))
+        gcall(c, 0x7002b90b50ull, model->fx[i], i == 0 || i == 3, 0, 0);
+    if (ENV("LARECOMP_WORLD_TEST"))
+        LOG("[partner] effect %u scale %.3f\n", i, scale);
+    ++model->phase;
+}
+
+static void partner_drop(Cpu *c, PartnerModel *model) {
+    if (model->level == g_level && partner_alive(model->root, model->serial))
+        release_rc_obj(c, model->root);
+    memset(model, 0, sizeof *model);
+}
+
+static void partner_place(uint64_t root, const WorldPartner *mon) {
+    float scale = mon->scale;
+    float srt[11] = {scale, scale, scale, 0, 0, sinf(mon->at[3]*0.5f), 0, cosf(mon->at[3]*0.5f),
+                     mon->at[0], mon->at[1], mon->at[2]};
+    memcpy((void *)(root + 0xb0), srt, sizeof srt);
+    *(uint8_t *)(root + 0xe0) = 1;
+}
+
+static bool partner_make(Cpu *c, PartnerModel *model, const WorldPartner *mon) {
+    if (!partner_mem) partner_mem = hle_alloc(0x160);
+    uint64_t *mem = partner_mem;
+    if (!mem) return false;
+    memset(mem, 0, 0x160);
+    uint64_t *args = mem + 8;
+    pthread_mutex_lock(&throw_lock);
+    bool ready = partners.level == g_level && partners.template_level == g_level;
+    uint64_t manager = partners.manager, alloc = partners.alloc;
+    memcpy(args, partners.params, sizeof partners.params);
+    pthread_mutex_unlock(&throw_lock);
+    if (!ready || !in_heap(manager) || !in_heap(alloc)) return false;
+    // The field factory returns one owning reference in x8. Use a detached
+    // model object with no local player's alpha or animation handles.
+    mem[0] = 0x57351b38f351becfull;
+    mem[1] = 0x70038460d7ull;
+    mem[2] = 20;
+    gcall(c, FIELD_OBJECT, manager, alloc, (uint64_t)mem, (uint64_t)(mem+4));
+    uint64_t root = mem[4];
+    if (!in_heap(root)) return false;
+    partner_place(root, mon);
+    args[1] = root;
+    args[13] = args[14] = args[15] = args[16] = 0;
+    args[23] = (uint64_t)(args+26);
+    args[24] = 0x100000000ull | mon->alpha | ((uint64_t)mon->special << 8);
+    args[25] = 0;
+    memcpy(args+25, &mon->height, 4);
+    args[26] = mon->species | ((uint64_t)mon->form << 32);
+    args[27] = mon->gender | ((uint64_t)mon->shiny << 32) | ((uint64_t)mon->variant << 40);
+    args[28] = 0xffffffff00000000ull;
+    uint64_t job = gcall(c, PARTNER_MODEL, root, alloc, (uint64_t)args, 0);
+    if (!in_heap(job)) {
+        release_rc_obj(c, root);
+        return false;
+    }
+    model->root = root;
+    model->level = g_level;
+    model->serial = *(const uint64_t *)(root + 0x60);
+    model->mon = *mon;
+    partner_fx_init(c, model);
+    if (ENV("LARECOMP_WORLD_TEST"))
+        LOG("[partner] species=%u form=%u gender=%u shiny=%u alpha=%u root=%llx at %.2f %.2f %.2f scale=%.2f\n",
+            mon->species, mon->form, mon->gender, mon->shiny, mon->alpha, root, mon->at[0], mon->at[1], mon->at[2], mon->scale);
+    return true;
+}
+
+// The model owner stores the parent's weak reference at +0x270.
+// A detached model has no field actor to enable its render passes.
+static int partner_draw(uint64_t owner) {
+    if (!in_heap(owner) || *(const uint64_t *)owner != MODEL_OBJ_VTABLE) return 0;
+    uint64_t parent = *(const uint64_t *)(owner + 0x270);
+    if (!parent) return 0;
+    for (int k = 0; k < WORLD_PARTNERS; ++k)
+        if (source_parents[k] == parent) return -1-k;
+    for (int i = 0; i < MAXPEER; ++i) for (int k = 0; k < WORLD_PARTNERS; ++k) {
+        if (partner_render[i][k].parent != parent) continue;
+        const uint64_t *b = *(const uint64_t **)(owner + 0x1d8);
+        const uint64_t *e = *(const uint64_t **)(owner + 0x1e0);
+        if (!in_heap((uintptr_t)b) || e < b || e-b > 256) return 0;
+        for (; b != e; ++b) {
+            uint64_t cp = *b - 0x48;
+            if (!in_heap(cp) || *(const uint64_t *)cp != 0x70041801a0ull) continue;
+            uint64_t lod = *(const uint64_t *)(cp + 0x1f0);
+            if (!in_heap(lod)) continue;
+            *(uint8_t *)(lod + 0x180) = 1;
+        }
+        return 1 + i*WORLD_PARTNERS + k;
+    }
+    return 0;
+}
+
+static void partner_send(int mode, uint32_t area, uint64_t ms) {
+    const char *loop = mode == 2 ? ENV("LARECOMP_THROW_LOOP") : NULL;
+    if (!area || (mode && !(loop && atoi(loop))) || ms - last_partners_ms < 50) return;
+    WorldPartner list[WORLD_PARTNERS] = {0};
+    PartnerSource sources[WORLD_PARTNERS];
+    pthread_mutex_lock(&throw_lock);
+    memcpy(sources, partners.sources, sizeof sources);
+    // A new job can briefly inherit the previous occupant's transform
+    // before loading its mesh. Wait for this generation's first skin.
+    for (int k = 0; k < WORLD_PARTNERS; ++k)
+        if (!sources[k].launched || !source_poses[k].count) sources[k].root = 0;
+    pthread_mutex_unlock(&throw_lock);
+    bool any = false;
+    for (int k = 0; k < WORLD_PARTNERS; ++k) {
+        PartnerSource *s = &sources[k];
+        if (s->level != g_level || !partner_alive(s->root, s->serial)) continue;
+        const float *m = (const float *)(s->root + 0x70);
+        // The game preloads the selected partner at the origin.
+        if (m[12] == 0 && m[14] == 0) continue;
+        WorldPartner mon = s->mon;
+        memcpy(mon.at, m+12, 12);
+        mon.at[3] = atan2f(m[8], m[10]);
+        mon.scale = sqrtf(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+        if (!world_partner_valid(&mon)) continue;
+        if (mode) world_offset_replay((uint8_t *)mon.at);
+        list[k] = mon;
+        any = true;
+    }
+    // Send the first empty party on the next update after recall. While partners
+    // are out, leave headroom under the 100 packets/s lobby budget.
+    if (!any && !sending_partners && ms - last_partners_ms < 500) return;
+    sending_partners = any;
+    last_partners_ms = ms;
+    uint8_t b[WORLD_PARTNER_BYTES + sizeof(PartnerPose)] = {'B','1'};
+    _Static_assert(sizeof b <= NET_WORLD_MAX, "field party exceeds lobby limit");
+    uint32_t stamp = (uint32_t)ms;
+    memcpy(b+2, &stamp, 4);
+    memcpy(b+6, &area, 4);
+    memcpy(b+10, list, sizeof list);
+    int n = WORLD_PARTNER_BYTES;
+    pthread_mutex_lock(&throw_lock);
+    for (unsigned j = 0; j < WORLD_PARTNERS; ++j) {
+        unsigned k = partner_turn++ % WORLD_PARTNERS;
+        const PartnerPose *pose = &source_poses[k];
+        if (!list[k].species || !pose->count || sources[k].serial != partners.sources[k].serial) continue;
+        int bytes = 2 + pose->count * 4;
+        memcpy(b+n, pose, bytes);
+        n += bytes;
+        break;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    if (!mode) net_lobby_send_world(3, b, n);
+    else throw_incoming_pkt(1, b, n, area);
+}
+
+static void partner_update(Cpu *c, Peer *p, int i) {
+    int64_t t = p->play.draw_t;
+    while (p->n_party && p->updates[0].at <= t) {
+        p->party_at = p->updates[0].at;
+        for (int k = 0; k < WORLD_PARTNERS; ++k)
+            if (memcmp(&p->party[k], &p->updates[0].mons[k], offsetof(WorldPartner, at)))
+                p->poses[k].count = 0;
+        const PartnerPose *pose = &p->updates[0].pose;
+        if (pose->count) {
+            int k = pose->slot;
+            p->prev_pose[k] = p->poses[k];
+            p->prev_at[k] = p->pose_at[k];
+            p->poses[k] = *pose;
+            p->pose_at[k] = p->party_at;
+        }
+        memcpy(p->party, p->updates[0].mons, sizeof p->party);
+        --p->n_party;
+        memmove(p->updates, p->updates+1, p->n_party * sizeof p->updates[0]);
+    }
+    // With multiple partners their rotations arrive in round-robin
+    // order. Keep a previous sample per slot so we can interpolate
+    // between updates even when the next one isn't in the queue yet.
+    int active = 0;
+    for (int k = 0; k < WORLD_PARTNERS; ++k) active += p->party[k].species != 0;
+    int64_t rig_time = t - (active > 1 ? (active - 1) * 60 : 0);
+    if (p->last_rig_tick && t >= p->last_rig_tick && t - p->last_rig_tick < 650) {
+        int64_t dt = t - p->last_rig_tick;
+        int64_t step = dt + (dt + 3) / 4;
+        if (rig_time < p->rig_time) rig_time = p->rig_time;
+        if (rig_time > p->rig_time + step) rig_time = p->rig_time + step;
+    }
+    p->rig_time = rig_time;
+    p->last_rig_tick = t;
+    for (int k = 0; k < WORLD_PARTNERS; ++k) {
+        PartnerModel *model = &p->models[k];
+        WorldPartner mon = p->party[k];
+        if (t - p->party_at > 1200 || !p->party_at) mon.species = 0;
+        if (mon.species && p->n_party && p->updates[0].at > p->party_at) {
+            const WorldPartner *next = &p->updates[0].mons[k];
+            if (!memcmp(next, &mon, offsetof(WorldPartner, at))) {
+                float f = (float)(t - p->party_at) / (p->updates[0].at - p->party_at);
+                for (int j = 0; j < 3; ++j) mon.at[j] += f * (next->at[j] - mon.at[j]);
+                mon.at[3] += f * remainderf(next->at[3] - mon.at[3], 6.2831853f);
+                mon.scale += f * (next->scale - mon.scale);
+            }
+        }
+        float dx = mon.at[0] - p->play.tgt[0], dy = mon.at[1] - p->play.tgt[1];
+        float dz = mon.at[2] - p->play.tgt[2];
+        if (dx*dx + dy*dy + dz*dz > 80*80) mon.species = 0;
+        if (model->root && (memcmp(&model->mon, &mon, offsetof(WorldPartner, at)) ||
+            !partner_alive(model->root, model->serial))) {
+            partner_render[i][k].parent = 0;
+            partner_drop(c, model);
+        }
+        if (!mon.species) continue;
+        if (!model->root) {
+            if (t < p->party_at || t < p->next_model) continue;
+            p->next_model = t + 150;
+            if (!partner_make(c, model, &mon)) continue;
+        } else {
+            partner_place(model->root, &mon);
+            partner_fx(c, model, mon.scale);
+        }
+        if (model->root) {
+            PartnerRender *r = &partner_render[i][k];
+            PartnerPose drawn = p->poses[k];
+            int64_t delta = rig_time - p->pose_at[k];
+            int64_t interval = p->pose_at[k] - p->prev_at[k];
+            if (delta < 0 && drawn.count && p->prev_pose[k].count && interval > 0 && interval < 650)
+                partner_pose_blend(&drawn, &p->prev_pose[k], &p->poses[k], 1 + (float)delta / interval);
+            // A packet includes one of the active rigs. Search ahead for
+            // this partner, stopping at a recall or appearance change.
+            for (int j = 0; delta >= 0 && j < p->n_party && drawn.count; ++j) {
+                const PartnerUpdate *u = &p->updates[j];
+                if (memcmp(&mon, &u->mons[k], offsetof(WorldPartner, at))) break;
+                if (!u->pose.count || u->pose.slot != k) continue;
+                int64_t span = u->at - p->pose_at[k];
+                if (span > 0 && span < 650)
+                    partner_pose_blend(&drawn, &p->poses[k], &u->pose, (float)delta / span);
+                break;
+            }
+            pthread_mutex_lock(&render_lock);
+            r->pose = drawn;
+            r->parent = *(const uint64_t *)(model->root + 0x58);
+            if (r->pose.count && !r->matrices) r->matrices = hle_alloc(MAX_BONES * sizeof *r->matrices);
+            pthread_mutex_unlock(&render_lock);
+        }
+    }
+}
+
+static void throw_peer_release(Cpu *c, int peer_idx) {
+    Peer *p = &g_peers[peer_idx];
+    throw_show(c, p, false);
+    if (p->spawn_wrapper) throw_drop_wrapper(c, p);
+    p->held_item = p->spawn_item = 0;
+    p->n_launch = 0;
+    for (int k = 0; k < WORLD_PARTNERS; ++k) {
+        partner_render[peer_idx][k].parent = 0;
+        partner_drop(c, &p->models[k]);
+    }
+    p->n_party = 0;
+    p->party_at = p->next_model = p->last_rig_tick = 0;
+    memset(p->party, 0, sizeof p->party);
+    memset(p->poses, 0, sizeof p->poses);
+    p->held_vis = false;
+}
+
+static void throw_reset(void) {
+    sending_partners = false;
+    last_partners_ms = 0;
+    pthread_mutex_lock(&throw_lock);
+    memset(&g_local_throw, 0, sizeof g_local_throw);
+    pthread_mutex_unlock(&throw_lock);
+    memset(&g_sent_held, 0, sizeof g_sent_held);
+}
+
+static int throw_comp_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (!g_game_is_la && in_heap(c->x[0]) && *(const uint64_t *)(uintptr_t)c->x[0] == THROW_VT_COMP)
+        g_throw_comp = c->x[0];
+    return 0;
+}
+
+static int throw_spawn_hook(Cpu *c, uint64_t addr) {
+    uint64_t a = c->x[0];
+    if (g_game_is_la || !in_heap(a)) return 0;
+    uint64_t param = *(const uint64_t *)(uintptr_t)(a + 0x148);
+    uint64_t wr = *(const uint64_t *)(uintptr_t)(a + 0x70);
+    if (!in_heap(param) || !in_heap(wr)) return 0;
+    uint16_t item = *(const uint16_t *)(uintptr_t)(param + 0xc0);
+    if (!item || item > WORLD_THROW_MAX_ITEM) return 0;
+    uint64_t previous = t_spawn_obj;
+    t_spawn_obj = 0;
+    rt_call_original(c, addr);
+    uint64_t obj = t_spawn_obj;
+    t_spawn_obj = previous;
+    if (in_heap(obj)) {
+        uint64_t owner = *(const uint64_t *)(uintptr_t)(a + 0x1c8);
+        pthread_mutex_lock(&throw_lock);
+        ThrowObject *o = &g_throw_objmap[g_throw_serial % 64];
+        *o = (ThrowObject){.serial = ++g_throw_serial, .wrapper = wr, .obj = obj, .owner = owner, .item = item};
+        pthread_mutex_unlock(&throw_lock);
+    }
+    return 1;
+}
+
+static int throw_base_ctor_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    t_spawn_obj = c->x[0];
+    return 0;
+}
+
+static int throw_vis_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (c->x[30] != THROW_SETUP_VIS_LR || !in_heap(c->x[0])) return 0;
+    pthread_mutex_lock(&throw_lock);
+    ThrowObject *o = throw_find_locked(c->x[0]);
+    if (o) {
+        o->vt = *(const uint64_t *)(uintptr_t)o->obj;
+        o->ready = g_frame;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    return 0;
+}
+
+// Listen only to the player's aim and cancel branches. Ignore factory
+// setup and our own calls that change remote visibility.
+static int throw_hand_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (g_game_is_la || (c->x[30] != 0x7001a915e8ull && c->x[30] != 0x7001a91438ull &&
+                         c->x[30] != 0x7001a914ecull)) return 0;
+    pthread_mutex_lock(&throw_lock);
+    ThrowObject *o = throw_find_locked(c->x[0]);
+    if (o && (c->x[1] & 1)) {
+        g_local_throw.held_obj = o->obj;
+        g_local_throw.item = o->item;
+    } else if (g_local_throw.held_obj == c->x[0]) {
+        g_local_throw.held_obj = 0;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    return 0;
+}
+
+static int throw_launch_hook(Cpu *c, uint64_t addr) {
+    if (g_game_is_la || t_inject_throw) return 0;
+    // Selection and recall both preload a fresh model. Only the actual
+    // partner-ball launch promotes the selected generation to a field
+    // partner. Remember it even if we join a lobby after the throw.
+    if (addr == THROW_LAUNCH_BALL && c->x[30] == 0x7001a8ed50ull) {
+        pthread_mutex_lock(&throw_lock);
+        if (partners.selected >= 0) {
+            PartnerSource *src = &partners.sources[partners.selected];
+            if (src->level == g_level) src->launched = true;
+            partners.selected = -1;
+        }
+        pthread_mutex_unlock(&throw_lock);
+    }
+    if (!g_connected) return 0;
+    if (addr == THROW_LAUNCH_BASE && c->x[30] == THROW_BALL_CALL_LR) return 0;
+    uint64_t obj = c->x[0], traj = c->x[1];
+    if (!in_heap(obj) || !in_heap(traj)) return 0;
+    uint64_t vt = *(const uint64_t *)(uintptr_t)obj;
+    if (!is_throw_vt(vt)) return 0;
+    pthread_mutex_lock(&throw_lock);
+    ThrowObject *o = throw_find_locked(obj);
+    if (o || g_local_throw.held_obj == obj) {
+        uint8_t *b = g_local_throw.launch;
+        b[0] = 'T'; b[1] = '1';
+        uint16_t item = g_local_throw.held_obj == obj ? g_local_throw.item : o->item;
+        memcpy(b + 2, &item, 2);
+        b[4] = vt == THROW_VT_BALL;
+        b[5] = 0;
+        // The native launcher consumes bytes 0..0x4b. Do not transmit
+        // uninitialized padding in the last word of the T1 record.
+        memcpy(b + 10, (const void *)(uintptr_t)traj, 0x4c);
+        memset(b + 10 + 0x4c, 0, 4);
+        g_local_throw.pending = true;
+        if (g_local_throw.held_obj == obj) g_local_throw.held_obj = 0;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    return 0;
+}
+
+static void throw_incoming_pkt(uint64_t from, const uint8_t *b, int n, uint32_t area) {
+    Peer *p = NULL;
+    for (int i = 0; i < MAXPEER; ++i)
+        if (g_peers[i].have && g_peers[i].id == from) { p = &g_peers[i]; break; }
+    if (!p || !area || !p->area_ok || p->area != area || !p->play.n_snap) return;
+
+    // H1 and T1 have no timestamp. Use the most recent P2 from this sender
+    // so a release doesn't run ahead of the interpolated throwing arm.
+    int64_t at = p->play.snap[p->play.n_snap - 1].ms;
+    if (b[0] == 'B') {
+        PartnerUpdate update = {0};
+        uint32_t stamp;
+        int base = WORLD_PARTNER_BYTES;
+        if (n < base || !world_partners_decode(update.mons, &stamp, b, base, area)) return;
+        if (n > base && !partner_pose_decode(&update.pose, b+base, n-base)) return;
+        update.at = world_time_near(at, stamp);
+        int64_t last = p->n_party ? p->updates[p->n_party-1].at : p->party_at;
+        if ((last && update.at <= last) || update.at < at - 1200 || update.at > at + 500) return;
+        if (p->n_party == 10) {
+            memmove(p->updates, p->updates+1, 9 * sizeof update);
+            p->n_party--;
+        }
+        p->updates[p->n_party++] = update;
+        return;
+    }
+    uint16_t item;
+    uint32_t tag;
+    bool visible;
+    if (world_held_decode(&item, &visible, &tag, b, n)) {
+        if (tag != area) return;
+        if (p->held_item != item || p->held_vis != visible) p->held_at = at;
+        p->held_item = item;
+        p->held_vis = visible;
+        return;
+    }
+    if (p->n_launch >= 4) return;
+    int k = p->n_launch;
+    if (!world_throw_decode(p->launches[k].traj, &item, &tag, b, n) || tag != area) return;
+    p->launches[k].item = item;
+    p->launches[k].at = at;
+    p->n_launch++;
+    if (p->held_item == item) p->held_vis = false;
+}
+
+static void throw_send(int mode, uint32_t area, uint64_t ms) {
+    uint8_t launch[WORLD_THROW_BYTES];
+    pthread_mutex_lock(&throw_lock);
+    bool pending = g_local_throw.pending;
+    if (pending) memcpy(launch, g_local_throw.launch, sizeof launch);
+    g_local_throw.pending = false;
+    uint16_t item = g_local_throw.item;
+    bool visible = g_local_throw.held_obj != 0;
+    pthread_mutex_unlock(&throw_lock);
+
+    if (!area || (mode && mode != 2)) return;
+    const char *test = mode == 2 ? ENV("LARECOMP_HELD_TEST") : NULL;
+    uint64_t comp = g_throw_comp;
+    if (!visible && in_heap(comp) && *(const uint64_t *)(uintptr_t)comp == THROW_VT_COMP) {
+        uint16_t sel = *(const uint16_t *)(uintptr_t)(comp + 0x71c);
+        item = *(const uint8_t *)(uintptr_t)(comp + 0x718) && *(const uint8_t *)(uintptr_t)(comp + 0x724)
+               && sel <= WORLD_THROW_MAX_ITEM ? sel : 0;
+        visible = item && test && atoi(test);
+    }
+    const char *loop = mode ? ENV("LARECOMP_THROW_LOOP") : NULL;
+    if (mode && !(loop && atoi(loop)) && !(test && atoi(test))) return;
+    if (pending && (!mode || (loop && atoi(loop)))) {
+        memcpy(launch + 6, &area, 4);
+        if (!mode) net_lobby_send_world(3, launch, sizeof launch);
+        else {
+            // Apply exactly the simulated avatar's translation, once.
+            world_offset_replay(launch + 10);
+            throw_incoming_pkt(1, launch, sizeof launch, area);
+        }
+    }
+    if (!pending && g_sent_held.ms && g_sent_held.item == item && g_sent_held.visible == visible &&
+        g_sent_held.area == area && ms - g_sent_held.ms < 500) return;
+    g_sent_held.ms = ms;
+    g_sent_held.area = area;
+    g_sent_held.item = item;
+    g_sent_held.visible = visible;
+    uint8_t b[WORLD_HELD_BYTES] = {'H', '1'};
+    memcpy(b + 2, &item, 2);
+    b[4] = visible;
+    memcpy(b + 6, &area, 4);
+    if (!mode) net_lobby_send_world(3, b, sizeof b);
+    else throw_incoming_pkt(1, b, sizeof b, area);
+}
+
+// One factory request serves both a held item and a throw arriving during
+// its setup. Wait for native readiness instead of creating a second object.
+static bool throw_prepare(Cpu *c, Peer *p, uint16_t item) {
+    if (!p->spawn_wrapper && p->spawn_item == item && g_frame - p->spawn_frame < THROW_TIMEOUT_FRAMES)
+        return false; // Back off if this map cannot build the selected item.
+    if (p->spawn_wrapper && p->spawn_item != item) {
+        throw_show(c, p, false);
+        throw_drop_wrapper(c, p);
+    }
+    if (!p->spawn_wrapper) {
+        pthread_mutex_lock(&throw_lock);
+        p->spawn_serial = g_throw_serial;
+        pthread_mutex_unlock(&throw_lock);
+        p->spawn_wrapper = throw_spawn_factory(c, item);
+        p->spawn_item = item;
+        p->spawn_frame = g_frame;
+        return false;
+    }
+    if (p->spawn_obj) {
+        if (throw_ready(p)) return true;
+        throw_drop_wrapper(c, p);
+        return false;
+    }
+    ThrowObject found = {0};
+    pthread_mutex_lock(&throw_lock);
+    for (int i = 0; i < 64; ++i) {
+        const ThrowObject *o = &g_throw_objmap[i];
+        if (o->serial > p->spawn_serial && o->wrapper == p->spawn_wrapper && o->item == item) {
+            found = *o;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&throw_lock);
+    if (found.ready && g_frame - found.ready >= THROW_SETTLE_FRAMES && in_heap(found.obj) &&
+        is_throw_vt(found.vt) && *(const uint64_t *)(uintptr_t)found.obj == found.vt) {
+        p->spawn_obj = found.obj;
+        p->spawn_vt = found.vt;
+        p->spawn_owner = found.owner;
+        return true;
+    }
+    if (g_frame - p->spawn_frame > THROW_TIMEOUT_FRAMES) throw_drop_wrapper(c, p);
+    return false;
+}
+
+static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
+    throw_send(mode, area, ms);
+    partner_send(mode, area, ms);
+    for (int i = 0; i < MAXPEER; ++i) {
+        Peer *p = &g_peers[i];
+        if (!p->have || !p->area_ok || p->area != area || p->own < 0) {
+            if (p->spawn_wrapper || p->n_launch || p->party_at || p->n_party) throw_peer_release(c, i);
+            continue;
+        }
+        if (g_own[p->own].state != 3) continue;
+        partner_update(c, p, i);
+        if (p->n_launch) {
+            int64_t age = p->play.draw_t - p->launches[0].at;
+            if (age <= 1000) {
+                if (!throw_prepare(c, p, p->launches[0].item) || age < 0) continue;
+                // Unbind before native flight. The same model now follows
+                // the projectile and changes to its natural in-flight scale.
+                throw_show(c, p, true);
+                throw_clear_held_binding(p);
+                bool launched = throw_launch_obj(c, p->spawn_obj, p->launches[0].traj);
+                if (!launched) throw_show(c, p, false);
+                else if (ENV("LARECOMP_WORLD_TEST")) {
+                    float pos[3];
+                    memcpy(pos, p->launches[0].traj, sizeof pos);
+                    LOG("[throw] peer=%d launched item=%x obj=%llx from %.2f %.2f %.2f\n", p->own,
+                        p->spawn_item, (unsigned long long)p->spawn_obj, pos[0], pos[1], pos[2]);
+                }
+                throw_drop_wrapper(c, p);
+            }
+            --p->n_launch;
+            memmove(p->launches, p->launches + 1, p->n_launch * sizeof p->launches[0]);
+            continue;
+        }
+        if (!p->held_vis) {
+            if (p->play.draw_t >= p->held_at) throw_show(c, p, false);
+            continue;
+        }
+        if (!throw_prepare(c, p, p->held_item) || p->play.draw_t < p->held_at) continue;
+        if (!in_heap(p->spawn_owner) || *(const uint64_t *)(uintptr_t)p->spawn_owner != MODEL_OBJ_VTABLE) continue;
+        pthread_mutex_lock(&render_lock);
+        bool valid = g_render[p->own].hand_valid;
+        pthread_mutex_unlock(&render_lock);
+        throw_show(c, p, valid);
+    }
+}
 
 static uint64_t gcall(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t x8) {
     uint64_t sx[32], snzcv = c->nzcv, r;
@@ -1256,6 +2231,9 @@ static void lod_show(Own *o) {
         uint64_t l = *(const uint64_t *)(uintptr_t)(cp + 0x1f0);
         if (!in_heap(l)) continue;
         uint64_t *mask = (uint64_t *)(uintptr_t)(l + 0x178);
+        // An active controller can retain a valid mask while the render
+        // pass is disabled. Leave parked and pending owners alone.
+        if (o->remote && o->draw_valid) *(uint8_t *)(l + 0x180) = 1;
         if (!*mask) {
             *mask = 1;
             if (!o->lod_set) o->lod_set = 1, LOG("[world] mpplayer_%d: its LOD controller %llx had no LOD - LOD 0 shown\n", o->k, (unsigned long long)l);
@@ -1463,20 +2441,52 @@ static void put_axes(float *m, const float *at, float yaw) {  // (axes turned to
 static int matrix_hook(Cpu *c, uint64_t addr) {
     uint64_t owner = c->x[0];
     if (!owner || owner == g_player_owner) return 0;
-    float draw[4];
-    bool matched = false;
+    float draw[4], hand[16];
+    bool matched_body = false, matched_hand = false;
     for (int i = 0; i < NOWN; i++) {
         RenderBinding *r = &g_render[i];
-        if (r->owner != owner) continue;
-        pthread_mutex_lock(&render_lock);
         if (r->owner == owner) {
-            memcpy(draw, r->draw, sizeof draw);
-            matched = true;
+            pthread_mutex_lock(&render_lock);
+            if (r->owner == owner) {
+                memcpy(draw, r->draw, sizeof draw);
+                matched_body = true;
+            }
+            pthread_mutex_unlock(&render_lock);
+            break;
         }
-        pthread_mutex_unlock(&render_lock);
-        break;
+        if (r->held_owner == owner) {
+            pthread_mutex_lock(&render_lock);
+            if (r->held_owner == owner && r->hand_valid) {
+                memcpy(hand, r->hand_mat, sizeof hand);
+                matched_hand = true;
+            }
+            pthread_mutex_unlock(&render_lock);
+            break;
+        }
     }
-    if (!matched) return 0;
+    if (!matched_body && !matched_hand) return 0;
+    if (matched_hand) {
+        // Only override the returned world matrix. Writing world coordinates
+        // into the attachment's local SRT corrupts its transform after release.
+        // Keep the actual item's world scale. The attachment is 1 for
+        // a Poke Ball and 5/8 for an Oran Berry. The peer's hand supplies
+        // orientation and translation only.
+        rt_call_original(c, addr);
+        float native[16];
+        memcpy(native, c->v, sizeof native);
+        for (int j = 0; j < 3; ++j) {
+            float *axis = hand + 4*j;
+            const float *src = native + 4*j;
+            float len = axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2];
+            float size = src[0]*src[0] + src[1]*src[1] + src[2]*src[2];
+            if (len > 1e-8f && size > 0 && isfinite(size)) {
+                float scale = sqrtf(size / len);
+                for (int k = 0; k < 3; ++k) axis[k] *= scale;
+            }
+        }
+        memcpy(c->v, hand, sizeof hand);
+        return 1;
+    }
     rt_call_original(c, addr);
     float m[16];
     memcpy(m, c->v, sizeof m);
@@ -1571,23 +2581,38 @@ static void person_draw_update(Cpu *c, Peer *p) {
     }
     uint64_t dt = ms - o->fade_tick;
     o->fade_tick = ms;
-    // Coincident saves can put several avatars inside the local model. Fade
-    // them in as they separate, without an artificial offset or pop on exit.
-    float x = target[0] - g_me[0], y = target[1] - g_me[1], z = target[2] - g_me[2];
-    float distance = sqrtf(x*x + y*y + z*z);
-    if (distance < 0.14f) o->fade_elapsed = 0;
-    else if (o->fade_elapsed < WORLD_FADE_MS) o->fade_elapsed += dt > 50 ? 50 : dt;
-    float alpha = world_fade(o->fade_elapsed) * fminf(1, fmaxf(0, (distance - 0.14f) / 0.5f));
-    if (alpha != o->opacity || (!alpha && g_frame % 15 == 0)) set_opacity(c, o, alpha);
+    // Initial overlap is handled before spawning. Once solid, walking
+    // up to another player must not restart their arrival fade.
+    if (o->fade_elapsed < WORLD_FADE_MS) o->fade_elapsed += dt > 50 ? 50 : dt;
+    float alpha = world_fade(o->fade_elapsed);
+    // Native culling can restore the material independently of this cache.
+    if (alpha != o->opacity || g_frame % 30 == 0) set_opacity(c, o, alpha);
 }
 
 RT_ON_RESET(pla_world_reset) {
     reset_level_bindings();
-    for (int i = 0; i < NOWN; ++i) g_render[i].matrices = NULL;
+    for (int i = 0; i < NOWN; ++i) {
+        g_render[i].matrices = NULL;
+        g_render[i].held_owner = 0;
+        g_render[i].hand_valid = false;
+    }
     memset(g_own, 0, sizeof g_own);
     memset(g_peers, 0, sizeof g_peers);
     memset(g_my_type, 0, sizeof g_my_type);
     memset(g_my_state, 0, sizeof g_my_state);
+    memset(g_throw_objmap, 0, sizeof g_throw_objmap);
+    memset(&g_local_throw, 0, sizeof g_local_throw);
+    memset(&g_sent_held, 0, sizeof g_sent_held);
+    g_throw_serial = g_throw_comp = 0;
+    g_throw_scratch = NULL;
+    partner_mem = NULL;
+    sending_partners = false;
+    partner_turn = 0;
+    last_partners_ms = 0;
+    memset(&partners, 0, sizeof partners);
+    memset(partner_render, 0, sizeof partner_render);
+    memset(source_parents, 0, sizeof source_parents);
+    memset(source_poses, 0, sizeof source_poses);
     memset(windows, 0, sizeof windows);
     memset(vec, 0, sizeof vec);
     redress_item = g_hash_slot = NULL;
@@ -1624,22 +2649,74 @@ static void compose_joint(float *m, const float *parent, const float *scale,
 }
 
 static __thread uint64_t t_skeleton, t_pose_owner;
+static __thread int t_partner;
+static int partner_palette(Cpu *c, uint64_t addr, int count, const float (*locals)[12],
+                           const int16_t *parents) {
+    int n = count < PARTNER_JOINTS ? count : PARTNER_JOINTS;
+    uint64_t parent = *(const uint64_t *)(t_pose_owner + 0x270);
+    if (t_partner < 0) {
+        int k = -1 - t_partner;
+        PartnerPose pose = {.slot = k, .count = n};
+        for (int i = 0; i < n; ++i) {
+            const float *q = locals[i] + 4;
+            float norm = 0;
+            for (int j = 0; j < 4; ++j) norm += q[j]*q[j];
+            if (!(norm > 0.9f && norm < 1.1f)) return 0;
+            float scale = 127.f/sqrtf(norm);
+            for (int j = 0; j < 4; ++j) pose.q[i][j] = (int8_t)lroundf(scale*q[j]);
+        }
+        pthread_mutex_lock(&throw_lock);
+        if (source_parents[k] == parent) source_poses[k] = pose;
+        pthread_mutex_unlock(&throw_lock);
+        return 0;
+    }
+    int index = t_partner - 1;
+    PartnerRender *r = &partner_render[index/WORLD_PARTNERS][index%WORLD_PARTNERS];
+    pthread_mutex_lock(&render_lock);
+    PartnerPose pose = r->pose;
+    float (*out)[16] = r->parent == parent ? r->matrices : NULL;
+    pthread_mutex_unlock(&render_lock);
+    if (!out || pose.count != n) return 0;
+    static const float identity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    for (int i = 0; i < count; ++i) {
+        int p = parents[i];
+        if (p < -1 || p >= i) return 0;
+        float q[4];
+        if (i < n) {
+            float norm = 0;
+            for (int j = 0; j < 4; ++j) norm += pose.q[i][j]*pose.q[i][j];
+            float inv = 1.f/sqrtf(norm);
+            for (int j = 0; j < 4; ++j) q[j] = pose.q[i][j]*inv;
+        }
+        compose_joint(out[i], p < 0 ? identity : out[p], locals[i], i < n ? q : locals[i]+4, locals[i]+8);
+    }
+    c->x[2] = (uintptr_t)out;
+    rt_call_original(c, addr);
+    return 1;
+}
 static int pose_hook(Cpu *c, uint64_t addr) {
     if (g_game_is_la || !g_connected || !in_heap(c->sp) ||
         (c->x[30] != 0x70029abff0ull && c->x[30] != 0x70029ac0a8ull)) return 0;
     uint64_t owner = *(const uint64_t *)(uintptr_t)(c->sp + 8);
     if (!owner) return 0;
+    int partner = 0;
     if (owner != g_player_owner) {
         int i = 0;
         while (i < NOWN && g_render[i].owner != owner) ++i;
-        if (i == NOWN) return 0;
+        if (i == NOWN) {
+            partner = partner_draw(owner);
+            if (!partner) return 0;
+        }
     }
     uint64_t prev = t_skeleton, prev_owner = t_pose_owner;
+    int prev_partner = t_partner;
+    t_partner = partner;
     t_pose_owner = owner;
     t_skeleton = c->x[0];
     rt_call_original(c, addr);
     t_skeleton = prev;
     t_pose_owner = prev_owner;
+    t_partner = prev_partner;
     return 1;
 }
 
@@ -1647,7 +2724,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
     if (!t_skeleton || c->x[30] != PALETTE_LR) return 0;
     uint64_t owner = t_pose_owner;
     uint64_t sk = t_skeleton;
-    if (!owner || !in_heap(sk) || c->x[4] < BODY_JOINTS || c->x[4] > MAX_BONES) return 0;
+    if (!owner || !in_heap(sk) || c->x[4] < (t_partner ? 1 : BODY_JOINTS) || c->x[4] > MAX_BONES) return 0;
     int count = (int)c->x[4];
     const int16_t *slots = (const int16_t *)(uintptr_t)c->x[3];
     const float (*locals)[12] = *(const float (**)[12])(uintptr_t)(sk + 0x270);
@@ -1656,6 +2733,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
         *(uint64_t *)(uintptr_t)(sk + 0x278) != (uintptr_t)(locals + count) ||
         *(uint64_t *)(uintptr_t)(sk + 0x358) != (uintptr_t)(slots + count) ||
         *(uint64_t *)(uintptr_t)(sk + 0x108) != (uintptr_t)(parents + count)) return 0;
+    if (t_partner) return partner_palette(c, addr, count, locals, parents);
     if (owner == g_player_owner) {
         if (!g_connected) return 0;
         const float *m = (const float *)(uintptr_t)(sk + 0x410);
@@ -1663,7 +2741,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
         for (int i = 0; i < 4; ++i) if (!isfinite(sample.at[i])) return 0;
         sample.valid = pose_pack(&sample.pose, locals, slots, count);
         pthread_mutex_lock(&render_lock);
-        local_sample = sample;
+        if (sample.valid) local_sample = sample;
         pthread_mutex_unlock(&render_lock);
         return 0;
     }
@@ -1678,12 +2756,33 @@ static int palette_hook(Cpu *c, uint64_t addr) {
         // Build a private palette. Don't write to the animation graph, bone
         // lengths, or dirty flags. Unmapped hair and clothes keep native SRT.
         static const float identity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        int hand_j = -1;
         for (int j = 0; j < count; ++j) {
             int s = slots[j], p = parents[j];
             if (p >= j || p < -1) return 0;
             const float *q = s >= 0 && s < BODY_JOINTS ? pose.q[s] : locals[j]+4;
             const float *t = s == HIP_SLOT ? pose.hip : locals[j]+8;
             compose_joint(out[j], p < 0 ? identity : out[p], locals[j], q, t);
+            if (s == HAND_SLOT) hand_j = j;
+        }
+        if (hand_j >= 0) {
+            const float *world = (const float *)(uintptr_t)(sk + 0x410);
+            const float *hj = out[hand_j];
+            float hm[16];
+            for (int rr = 0; rr < 3; rr++) {
+                for (int kk = 0; kk < 3; kk++)
+                    hm[4*rr+kk] = hj[4*rr]*world[kk] + hj[4*rr+1]*world[4+kk] + hj[4*rr+2]*world[8+kk];
+                hm[4*rr+3] = 0;
+            }
+            for (int kk = 0; kk < 3; kk++)
+                hm[12+kk] = world[12+kk] + hj[12]*world[kk] + hj[13]*world[4+kk] + hj[14]*world[8+kk];
+            hm[15] = 1;
+            pthread_mutex_lock(&render_lock);
+            if (r->owner == owner) {
+                memcpy(r->hand_mat, hm, sizeof hm);
+                r->hand_valid = true;
+            }
+            pthread_mutex_unlock(&render_lock);
         }
         c->x[2] = (uintptr_t)out;
         rt_call_original(c, addr);
@@ -1718,4 +2817,14 @@ __attribute__((constructor)) static void pla_world_init(void) {
     rt_register_fnhook_at(ANIM_SET_TRIGGER, myset_t);
     rt_register_fnhook_at(PLAYER_CC_CROUCH, crouch_hook);
     rt_register_fnhook_at(PLAYER_CC_SWIM, swim_hook);
+    rt_register_fnhook_at(THROW_COMP_UPDATE, throw_comp_hook);
+    rt_register_fnhook_at(THROW_SPAWN, throw_spawn_hook);
+    rt_register_fnhook_at(THROW_BASE_CTOR, throw_base_ctor_hook);
+    rt_register_fnhook_at(THROW_VIS, throw_vis_hook);
+    rt_register_fnhook_at(THROW_LAUNCH_BASE, throw_launch_hook);
+    rt_register_fnhook_at(THROW_LAUNCH_BALL, throw_launch_hook);
+    rt_register_fnhook_at(0x7001c92924ull, partner_factory_hook);
+    rt_register_fnhook_at(PARTNER_MODEL, partner_factory_hook);
+    rt_register_fnhook_at(FIELD_OBJECT, partner_factory_hook);
+    rt_register_fnhook_at(THROW_HAND_VIS, throw_hand_hook);
 }

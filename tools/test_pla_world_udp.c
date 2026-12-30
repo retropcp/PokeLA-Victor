@@ -30,18 +30,20 @@ static void select_side(bool host, net_sock_t sock) {
 }
 
 static void burst(bool host, net_sock_t src, net_sock_t dst) {
-    static const int sizes[] = {636, 101, 121};
-    uint8_t data[3][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}};
+    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3};
+    static const int sizes[] = {636, 101, 121, 90, 10, 202, 636};
+    uint8_t data[7][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}, {'T','1'}, {'H','1'}, {'B','1'}, {'B','1'}};
     select_side(host, src);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 7; i++) {
         data[i][sizes[i]-1] = 42 + i;
-        assert(net_lobby_send_world(i, data[i], sizes[i]));
+        assert(net_lobby_send_world(kinds[i], data[i], sizes[i]));
     }
+    assert(!net_lobby_send_world(4, data[0], 2));
     select_side(!host, dst);
     uint8_t buf[NET_WORLD_MAX];
     uint64_t sender;
     int count = 0;
-    for (uint64_t start = now_ms(); now_ms() - start < 1000 && count < 3;) {
+    for (uint64_t start = now_ms(); now_ms() - start < 1000 && count < 7;) {
         recv_loop(dst, false);
         int n = net_lobby_recv_world(&sender, buf, sizeof buf);
         if (!n) continue;
@@ -49,8 +51,41 @@ static void burst(bool host, net_sock_t src, net_sock_t dst) {
         assert(n == sizes[count] && memcmp(buf, data[count], n) == 0);
         count++;
     }
-    assert(count == 3);
+    assert(count == 7);
     assert(net_lobby_recv_world(&sender, buf, sizeof buf) == 0);
+}
+
+// Exercise the full item IDs in a randomized test pouch, including the
+// Feather, Wing and Jet Balls. Keep this below the per-peer packet limit.
+static void item_pairs(bool host, net_sock_t src, net_sock_t dst) {
+    static const uint16_t ids[] = {
+        1710, 1711, 1712, 1713, 1746, 1747, 1748, 1749, 1750,
+        155, 158, 1632, 1633, 1634, 1635, 1636, 1684, 1688, 1689,
+        1690, 1716, 1717, 1724, 1725, 1726, 1727, 1728
+    };
+    for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
+        uint8_t held[10] = {'H', '1', 0, 0, 1, 0, 42};
+        uint8_t thrown[90] = {'T', '1', 0, 0, 0, 0, 42};
+        memcpy(held + 2, ids + i, 2);
+        memcpy(thrown + 2, ids + i, 2);
+        select_side(host, src);
+        assert(net_lobby_send_world(3, held, sizeof held));
+        assert(net_lobby_send_world(3, thrown, sizeof thrown));
+        select_side(!host, dst);
+        int count = 0;
+        for (uint64_t start = now_ms(); count < 2 && now_ms() - start < 1000;) {
+            uint8_t buf[NET_WORLD_MAX];
+            uint64_t sender;
+            recv_loop(dst, false);
+            int n = net_lobby_recv_world(&sender, buf, sizeof buf);
+            if (!n) continue;
+            assert(sender == (host ? 1 : 2));
+            if (!count) assert(n == sizeof held && !memcmp(buf, held, sizeof held));
+            else assert(n == sizeof thrown && !memcmp(buf, thrown, sizeof thrown));
+            ++count;
+        }
+        assert(count == 2);
+    }
 }
 
 int main(void) {
@@ -69,6 +104,8 @@ int main(void) {
     random_bytes(g.room_key, sizeof g.room_key);
     burst(true, host, guest);
     burst(false, guest, host);
+    item_pairs(true, host, guest);
+    item_pairs(false, guest, host);
     uint8_t data[] = {'P','2'};
     g.active.type = 2;
     assert(!net_lobby_send_world(0, data, sizeof data));

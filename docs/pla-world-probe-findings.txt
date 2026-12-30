@@ -35,11 +35,21 @@ Spawning and placement
   stay at spawn. Compare owner+0xa0 instead. Clear owner+0xd0 local root
   translation and dirty the matrix at +0xe0 before the next pose. Without
   this, the NPC adds its own displacement to the network trajectory.
-  Park released controllers 20 m below spawn and re-anchor on reuse.
+  Reproduced a missing avatar in simulated playback after moving the
+  peer 68 m away, turning the camera and returning 0.72 m from the
+  player. A controller parked 20 m below spawn stayed at Y=40.43
+  instead of Y=60.43 after rebind. Alpha reached 1 but skin updates
+  never restarted. Changing the cached matrix alone did not help.
+  Park 3 m below spawn, clear the owner freeze byte even while parked,
+  and reactivate the live LOD pass (+0x180) and refresh native alpha.
+  The repeat showed both players back at Y=60.43 and holding aim through
+  a simulated gap of over 100 frames with position but no pose packets.
+  A camera pan by itself did not reproduce this failure.
 * At owner+0x1d8..0x1e0 find component vtable 0x7004145c70 (entry - 0x48).
   0x7001adb280 takes component in x0 and alpha in s0, updates ObjectAlpha
-  and dithering. Fade for 450 ms, advancing at most 50 ms per update. Hide
-  inside 0.14 m of the local player and ramp to full visibility by 0.64 m.
+  and dithering. Fade for 450 ms, advancing at most 50 ms per update.
+  Once spawned, the avatar keeps its opacity when approached. The old
+  distance multiplier restarted the arrival fade during close contact.
   The shadow can show before the model finishes fading.
 * Keep at most four nearest players. Fresh requests within 30 m, existing
   models retained to 55 m. A released slot stays hidden and may be reused
@@ -47,7 +57,7 @@ Spawning and placement
 
 Packets and animation
 ---------------------
-* World messages 26/27/28 use the existing room transport. Both receivers
+* World messages 26/27/28/29 use the existing room transport. Both receivers
   allow 100 packets/s per peer including bursts. The guest checks duplicates
   before charging that budget. The maximum plaintext is 640 bytes.
 * P2 uses the original 33 bytes (seq, sender ms, XYZ, yaw, speed, body, area)
@@ -60,7 +70,8 @@ Packets and animation
   Older receivers with a 128-byte cap will drop the entire extended P2.
   O1 holds all 12 item hashes (up to 101 bytes) and repeats every second.
   S1 holds all 19 mirrored fields (up to 121 bytes). State changes are
-  coalesced to 32 ms at most once per interval and repeated every 500 ms.
+  coalesced to 32 ms (90 ms with field partners active) and repeated
+  every 500 ms. This leaves room for partner updates in the same budget.
 * 0x7002a6ba60 wraps the field pose. At the skin upload 0x70029c983c
   (LR 0x7002a6bb88) the skeleton is locked. sk+0x270 points to local SRTs
   (48 bytes per bone), +0x100 to parent indices and +0x350 to palette
@@ -75,11 +86,136 @@ Packets and animation
   the gait idle. Break the path at teleports. For a gap over 650 ms
   within 3 m, restart the clock with a 160 ms segment from the held
   transform, keeping the same avatar and opacity.
+* Reproduced a mid-throw snap in a frame-by-frame mode 2 recording.
+  At frames 820-827, XYZ and yaw held steady but the copy switched to
+  idle, losing the hand attachment, then jumped to release at 828. Saving
+  consecutive frames stressed the clock with roughly 500 ms presents.
+  Blend adjacent valid poses even across a slow present. Bridge missing
+  samples for 350 ms beyond the playback delay. The render binding now
+  keeps its last good body during longer gaps even with no item in hand.
+  This avoids toggling to NPC idle. Release clears the binding. A new
+  peer without a rig can still use the native gait. When the local skin
+  is skipped at rest, keep its last facing within 2 cm of the sample.
+  The repeated 817-840 sequence kept the throw pose through release.
 * Queue actions by sender time. Wait for the dressed model, restore sticky
   state including false/zero on reuse, and suppress historical triggers.
   S1 drives the native animation graph for secondary motion and fallback.
   The sampled body drives visible movement, including the dodge roll.
   Mount models and mounted actions remain unsupported.
+
+Held and thrown items (current implementation, PLA 1.1.1)
+---------------------------------------------------------
+* The shadow-only observations in the later diagnostic diary describe the
+  old build. Factory setup sets ObjectAlpha to 0 before hiding the model.
+  Forcing l+0x180 back to 1 restored the shadow while leaving alpha at 0.
+  Native 0x7001a76b84(obj, visible) resolves the alpha component via
+  obj+0x350. It changes hide mask 0x2000 and calls 0x7001adbf3c to update
+  material opacity and visibility together. The alpha component's owner
+  is different from the owner of the held mesh.
+* The item branch calls this routine with LR 0x7001a915e8 on aim and
+  0x7001a91438 on cancel. Also handle partner cancel at 0x7001a914ec.
+  Use those calls for H1. ZR alone goes low
+  before launch and can stay down after B cancels. Keep the item until
+  the launch hook or native cancellation. Ignore object setup callbacks.
+* Capture action+0x1c8 during THROW_SPAWN. Action addresses are reused
+  even while the projectile is alive. Match by wrapper, item and creation
+  serial. A release during setup waits for that same factory request.
+  Hand slot 54 supplies the orientation and translation. Use the original
+  matrix getter to recover each axis length from the native held model.
+  Measured 1.0 on the empty and partner Poké Balls, 0.625 on Oran Berry.
+  Applying a constant 0.625 made the balls much too small.
+  Never store the hand's world position in the item's local translation.
+  That produced large offsets when the item became a moving projectile.
+  On release unbind the hand and call the object's native launch method.
+  On cancellation hide it via 0x7001a76b84. A hidden object can be reused.
+* H1 and T1 keep their 10- and 90-byte layouts. They have no dedicated
+  timestamp, so use the most recent P2 time for each peer. A missing H1
+  can be recovered by T1. A lost T1 cannot be recovered by H1 alone.
+  Live launches use sender coordinates. Only offline mode 2 translates
+  P2, T1 and B1 by (-3, 0, +1.6). Preserve rotation, velocity and flags.
+* Test with LARECOMP_WORLD=1, LARECOMP_WORLD_TEST=2 and
+  LARECOMP_THROW_LOOP=1, with LARECOMP_HELD_TEST unset for actual input.
+  Tested aiming, B cancel, re-aim, launch, and switching from Poké Ball
+  (0x6ae) to Oran Berry (0x9b). With a temporary 2.4 s receive delay,
+  the local player stood idle during the remote throw. Dropping the
+  berry's visible H1 still gave one native projectile from T1. The delay
+  and packet-drop probes have been removed. Two live games remain untested.
+* Without LARECOMP_THROW_LOOP, the mode 2 replay shows the throwing
+  stance with an empty hand. This happened during the camera stress test.
+  With it enabled, the Wing Ball (1746) was visible on both characters.
+  Three release runs with real ZR presses covered all 27 items used by
+  the test save generator. The receiving hand and launch logs matched by
+  item and object for each. Verified Feather, Wing and Jet Ball frames,
+  Heavy and Gigaton Balls, Smoke Bomb, Scatter Bang, Sticky Glob, Ball
+  of Mud, Crunchy Salt and Honey Cake visually. This covers the test
+  pool, not every possible item or a live peer with a different pouch.
+  The UDP loopback fixture also sends H1 and T1 pairs for all 27 IDs
+  in each direction.
+
+Field Pokémon (PLA 1.1.1)
+-------------------------
+* The empty ball and the partner ball can both be 0x6ae. T1 still
+  launches the visible projectile. The sender's field party determines
+  which Pokémon emerge and which return. The receiving client never
+  selects a local party member, imports a PA8 or creates a gameplay actor.
+* Watch 0x7001c92924 from LR 0x7001ba1920 for the buddy path. Inside it
+  0x7001c39894 from LR 0x7001c94470 takes the owner, allocator and local
+  model parameters. The descriptor at params+0xb8 points to species,
+  form, gender and shiny/variant bytes. Capture the flags at +0xc0 and
+  normalized height at +0xc8. The field root's matrix is at +0x70.
+  Check its generation at +0x60. The preloaded selection near (0,0,0)
+  can briefly reuse an old transform, including the hand position on
+  recall. Only mark the selected generation as deployed at the native
+  partner launch (LR 0x7001a8ed50). Wait for a skin from the same job
+  and ignore the preload at X=Z=0 even when its Y changes.
+* B1 uses world kind 3. Header bytes 2..5 are sender ms, 6..9 are area.
+  Six 32-byte records start at 10. Species zero clears a slot. Each
+  record carries appearance, XYZ, yaw and the current emergence scale.
+  Validate forms against the PLA dex ranges before invoking the factory.
+  B1 is 202 bytes plus an optional slot, count and up to 108 signed-byte
+  xyzw rotations. Maximum 636 bytes. Sample one active rig per update
+  in rotation at most every 50 ms. Later joints keep their native transforms.
+  Blend signed quaternions between samples for the same rig on the P2
+  clock. With multiple active slots, buffer an extra 60 ms per additional
+  rig for rotation playback. Reset the sample history on identity changes.
+  Reject stale updates and use P2 playback time for placement and recall.
+* Create a detached owner with 0x7001745684 and load its model via
+  0x7001c39894. All handles come from this client's field. The skin
+  owner's parent weak reference at +0x270 identifies the matching rig.
+  For that detached rig only, enable the LOD render byte at
+  [component+0x1f0]+0x180 (component vtable 0x70041801a0). This was the
+  missing step when the skeleton loaded but the Pokémon was invisible.
+  Release the owning reference on recall, replacement or peer departure.
+* Tested Oshawott and Bidoof in a scratch save, with the second player
+  simulated by mode 2. Also tested two avatars about 0.88 m apart with
+  a temporary shiny/Alpha/max-height override on the receiver's copy.
+  The Oshawott model scale changed from 1.21 to 2.00. Removed overrides.
+  No separate wearable was identified in the native partner descriptor.
+  No add-on cosmetics, material animation, cries, interaction or battle
+  logic are replicated here. No live two-client verification yet.
+* Native send-out and recall effects (1.1.1). At partner construction,
+  call 0x70016d31f8 with local resource key and owner references, x8 out.
+  Disable automatic start via 0x7002b90b3c, release the temporary reference
+  and use the field owner's components. 0x7002b90b50 plays, 0x7002b91f14
+  stops. Resource keys from the native field sequence at 0x700250f6d0,
+  0x700250f998, 0x700250fc44 and 0x700250f8fc. Use the standard ball
+  opening for all types. Trigger from the received scale envelope, so a
+  late join at full size skips the opening. The final trail needs a small
+  scale sample before the empty slot arrives. Packet loss can skip it.
+  Verified both Oshawott flashes and return trail in mode 2 frames
+  840, 868, 1018 and 1044. These are particle effects on a visual replica.
+
+Randomized Windows test sessions
+--------------------------------
+* build/PLA-test/play-world.cmd uses worldsave/WorldSave.exe to make a
+  private world-sessions/run-*/save_0 from camp-save for every launch.
+  Session folders are retained. The generator checks the template, writes
+  a fresh test party, gender, outfit, hair, eyes, eyebrows and item pouch,
+  then checks the save and party again. It never writes the template.
+  Rebuild from the repository root with .NET 8 and PKHeX.Core 24.7.27
+    dotnet publish tools/pla/worldsave/WorldSave.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=None -o build/PLA-test/worldsave
+    Copy-Item tools/pla/worldsave/play-world.cmd build/PLA-test/play-world.cmd
+  Tested both genders in game and an additional 20 generated saves.
 
 Verification and remaining work
 -------------------------------
@@ -94,7 +230,10 @@ Verification and remaining work
     build/test_pla_world_udp.exe
   Passed playback, wrapping, jitter, gap, outfit and fade checks. The UDP
   fixture sent encrypted position, maximum-size outfit and animation bursts
-  in both directions over localhost. It does not exercise lobby admission.
+  plus H1, T1 and both B1 sizes in both directions over localhost.
+  It does not exercise lobby admission. A separate synthetic test with
+  40-100 ms one-way delay, reordering and 5% loss exercised constant-speed
+  movement for eight seconds. This cannot predict a particular WAN route.
 * Offline in-game checks with LARECOMP_WORLD=1 and a scratch save
     LARECOMP_WORLD_TEST=1  original navigator test
     LARECOMP_WORLD_TEST=2  one replay peer offset beside the player
@@ -380,3 +519,229 @@ the root-motion sample at owner+0xd0 alternated between zero and nonzero.
 Velocity driving barely moved the character. Without NAV_STOP the navigator
 consumed root motion before the camera hook. The unused walker was removed.
 The current model getter and animation approach is described at the top.
+
+==========================================================================
+HISTORICAL UPDATE (2026-12-29): Held-item/projectile sync + PL_EFV_SEX voice fix
+==========================================================================
+Status on dev-main-exp (HEAD 94c7c55, local commit 1e184dc reverted; work
+in working tree, uncommitted):
+  - Thrown projectile launch sync (T1): WORKING (flies with native VFX,
+    audio FLYBY_NUTS / ITEM_HIT_AT / DROP_NUTS, ground landing, matches
+    local trajectory within 0.01-0.13 m).
+  - Male/female dodge-roll & effort voice (PL_EFV_SEX): FIXED and verified
+    in diag6.err / diag8.err.
+  - Held item in remote player's hand (H1 + ThrowableModelObject):
+    PARTIAL / SHADOW-ONLY — after enabling l+0x180 = 1, the remote Oran
+    Berry renders a crisp full-size shadow at the exact target position
+    and scale (diag23b, diag24, diag25), proving it IS live in the scene
+    graph and shadow pass, while drawing 0 pixels in the color pass.
+
+WHY THE BERRY APPEARED TO SPAWN FROM THE THROWN BERRY
+-----------------------------------------------------
+In offline loopback testing (LARECOMP_WORLD_TEST=2 LARECOMP_THROW_LOOP=1),
+throw_launch_hook replayed the LOCAL player's own 0x50-byte trajectory
+struct straight back onto mpplayer_1. That made both berries launch from
+the exact same world coordinates (and even collide mid-air). In real
+2-player play, traj[0..2] is the remote player's own release point.
+
+VERIFIED PL_EFV_SEX VOICE-GENDER FIX (SOLVED)
+---------------------------------------------
+* AudioEmitter base vtable: 0x7004174fc8 (+0xf0 = 0x700280b8d0 SetSwitch).
+* AudioEmitter character subclass vtable (what mpplayer_1 actually has!):
+  0x7004175588 (+0xf0 = 0x700282282c, calls 0x700280b8d0 lr=0x7002822c30).
+* AudioEmitter::PostEvent: 0x700280b66c; PostTrigger: 0x700280b824.
+* Game setup at 0x70024b5924..0x70024b5a38 passes two 32-byte descriptors
+  {u64 fnv64, const char *rodata, u64 len, u64 0}:
+    Group  "PL_EFV_SEX": {0xca6caa8468bf0702, 0x700383e70a, 10, 0}
+    State  "MALE":       {0x51987091ba82b5d0, 0x70038655f0,  4, 0}
+    State  "FEMALE":     {0x8fc0cf3213e90db9, 0x70037e2d53,  6, 0}
+* mpplayer_1 (NPC copy) never received PL_EFV_SEX so Wwise defaulted to
+  female effort voices (PLAY_PL_EFV_FARTHROW, dodge roll, etc.).
+* Fix in runtime/hle/pla_world.c: set_voice_gender() runs in npc_cam when
+  o->owner && o->state == 3 && !o->voice_set, matching both 0x7004175588
+  and 0x7004174fc8 and invoking vt+0xf0. Verified in diag6.err:614-615 and
+  diag8.err:622:
+    [adiag] f=1002 SetSwitch sc=7464b58000 oid=200008a40 g='PL_EFV_SEX' st='MALE' lr=7002822c30
+    [world] mpplayer_1: voice gender switch PL_EFV_SEX=MALE (sc=7464b58000 vt=7004175588 fn=700282282c)
+
+H1 / T1 PROTOCOL (runtime/hle/pla_world_sync.h, net_lobby.c, pla_world.c)
+-------------------------------------------------------------------------
+* MSG_WORLD_THROW = 29 (kind 3), wired across relay, guest pre-filter,
+  guest recv, and net_lobby_send_world.
+* H1 (10 bytes): 'H','1', u16 item (1..0x723), u8 vis, u8 0, u32 area.
+  Sent via input_zr_down() (runtime/hle/input.c) or comp+0x714 != 0.
+* T1 (90 bytes): 'T','1', u16 item, u8 is_ball, u8 0, u32 area,
+  u8 traj[0x50] (verbatim throw trajectory struct).
+* HAND_SLOT = 54 (right hand bone in palette_hook; composed with sk+0x410
+  to publish g_render[own].hand_mat / hand_valid).
+* Unit & UDP loopback tests: tools/test_pla_world.c, tools/test_pla_world_udp.c.
+
+ASSEMBLY MAP: HOW ITEMS SPAWN IN HAND & ARE THROWN (PLA 1.1.1 main)
+-------------------------------------------------------------------
+Note: main NSO image base in Python (tools/nso.py) is 0x7000000000
+(verified against "PL_EFV_SEX" at 0x700383e70a). NSO raw image is NOT
+relocated: resolve R_AARCH64_RELATIVE (1027) relocs from nso.relocs when
+reading vtable pointers.
+
+ThrowableObj (action+0x170) — all 4 vtables:
+  0x7004137168  berries / food / bait (e.g. Oran Berry 0x9b; base ctor)
+  0x7004137538  base throwables / Poke Balls (e.g. 0x6ae)
+  0x700413c548  0x840-byte ball subclass (vt+0xf0 = 0x70019d1f80, LR 0x70019d1fcc)
+  0x70041418c8  4th throwable subclass (base ctor)
+  * THROW_COMP_UPDATE  = 0x7001a8c2ac (vt 0x7004142278)
+  * THROW_PARAM_BUILD  = 0x7001a8d454
+  * THROW_FACTORY      = 0x7001cd88e4 (SINGLE caller: 0x7001a8df4c)
+  * THROW_SPAWN        = 0x7001ccf1a4 (SINGLE caller: 0x7001cceda4)
+  * THROW_BASE_CTOR    = 0x7001a6ef10
+  * THROW_VIS          = 0x7001a74640 (callers: 0x7001a71f48, 0x7001a74398, 0x7001cd70b0)
+    Ready gate fires at LR 0x7001cd70b4 (setup calls THROW_VIS(obj, 0)).
+    Note: ThrowableObj's own mdl (0x70041284b8) stays fl=4 (hidden) while
+    aiming; it is NOT the visible held-in-hand model!
+  * THROW_LAUNCH_BASE  = 0x7001a748b0; THROW_LAUNCH_BALL = 0x70019d1f80
+    Sets obj+0x600=0, +0x601=1 -> next frame 0x7001a71f28 calls
+    0x7001a70fc8 (detach) + 0x7001a74640(obj, 1) (show) + sets go+0x80=1.
+  * 0x7001a74640 (THROW_VIS) also resolves obj+0x3d0 GameObject and calls
+    0x7002adb2c4(go, w1 = vis ? 2 : 1) (go+0x414).
+  * Post-THROW_FACTORY code at 0x7001a8df4c..0x7001a8e040 stores the
+    wrapper at [x19+0x1f0] and copies 0x1a8 bytes of params.
+
+ThrowableModelObject (action+0x1c8) — THE REAL HELD-IN-HAND MODEL:
+  * String "ThrowableModelObject" at 0x70038460d7, SINGLE ref at 0x7001ccf438.
+  * Created inside THROW_SPAWN via 0x7001745684 (bl at 0x7001ccf464), stored
+    at [action+0x1c8] (0x7001ccf498). Other act+0x1c8 sites in throw code:
+    0x7001ccf4d4..0x7001ccf60c, 0x7001ccf8f4 (attaches via 0x700279ea54 with
+    string "default" at 0x70038840c2), 0x7001cd6254, 0x7001cd9448 (dtor),
+    0x7001ce0254, 0x7001ce08d8, 0x7001ce4130, 0x7001ce44e0, 0x7001ce68f0..
+    0x7001ce6970 (note: 0x7001ce6918 calls vt+0xf0(obj,1) and sets bytes
+    +0x8d8=1, +0x95d=1, +0x9d8=1 on a different action type — verify whether
+    relevant).
+  * Exact 7 components (identical on R_HMO and L_HMO, diag14-diag22):
+      comp[0] 0x70040ec370 (sz 0x280)
+      comp[1] 0x700417d708 (sz 0x300) AttachComponent
+      comp[2] 0x70041805e8 (sz 0x220) ModelComponent (+0x1f0 -> shared struct `l`)
+        * vt+0x88 = 0x700299d5cc (update; checks +0x1fc, +0x1f8==3, owner+0x33c)
+        * vt+0x90 = 0x700299d91c
+        * 0x700299d180(cp, w1) = SetVisible -> writes l+0x180 = (w1 & 1)
+          Callers: 0x700093e374, 0x7000c0ec90, 0x7001265588, 0x700181645c,
+          0x70018dd320, 0x7001adb5a8 (APPLY_ALPHA!), 0x7001b0d1b8,
+          0x7001cbae50, 0x7001ea03a4.
+        * Note: ThrowableModelObject has NO ALPHA_VTABLE (0x7004145c70), so
+          set_opacity() is currently a no-op on HMO!
+      comp[3] 0x7004180d80 (sz 0x210)
+      comp[4] 0x7004180b68 (sz 0x210; NOTE: earlier diag14 +0x258 diff was
+        PAST the end of the 0x210-byte allocation — false lead!)
+        * vt+0x88 = 0x70029ab004 (waits for mesh[0]+0x2e0 != 0 -> sets +0x1f8=2)
+      comp[5] 0x70041801a0 (sz 0x210) LOD controller (+0x1f0 -> `l`)
+        * vt+0x90 = 0x7002997c94: checks l+0x180, l+0x174, l+0x178, calls
+          0x7002a3781c(MESH0, mat), 0x7002a3815c(MESH0), 0x7002a37a1c(MESH0).
+      comp[6] 0x7004180800 (sz 0x230) Bounds/culling component (+0x1f0 -> `l`)
+        * vt+0x90 = 0x70029a4bbc: exits early if l+0x180==0 or l+0x174<0;
+          otherwise combines MESH0+0x1d0 spheres into +0x200 sphere,
+          +0x210 min AABB, +0x220 max AABB.
+  * Render chain below `l`:
+      l+0x58 -> lod[0] (stride 0x38): *(x20) = x22 (SubModel** vec begin),
+      *(x22) = SubModel (vt 0x7004184cc8),
+      SubModel+0x90 -> MeshInstance** vec -> MESH0 (vt 0x7004184728),
+      MESH0+0x78 -> X10** vec (SubMesh; +0x12d visible, +0x12e flag),
+      X10+0xe0 -> X11** vec (3 pass entries: [0] 74448d1a80, [1] 7444f7e540,
+        [2] 7444f7e7e0 shadow; +0x60 = GPU node vt 0x7004186208,
+        +0x68 = culling scene, +0x80 = world sphere, +0x90 = sort/layer,
+        +0xc4 = u32, +0xc8 = state bits must satisfy (c8 & 3) == 3).
+      0x7002a3815c(MESH0) checks MESH0+0x228, +0x22a, X10+0x12d, X11+0xc8&3,
+        and queues via 0x7002abd098(X11+0x68, X11+0x60, X11+0x80, X11+0x90)
+        (0x7002abe8e4 copies into scene+0x88/+0x90 if scene+0x240 != 0).
+      0x7002a37fb4 calls 0x7002a73b88(X10, ...) -> 0x7002aa9aa4(N60, ...)
+        and 0x7002ab11cc(N60, 3, ...).
+      MESH0+0xe8 = skeleton (SKEL+0x410 holds world matrix); MESH0+0x120 =
+        property holder (vt 0x7004181bd8).
+  * Shader property strings found:
+      "ObjectAlpha" at 0x7003983568 — setter 0x70029c9548 (writes [x20+0x114]
+        where x20 = [x0+0x60]!). Adjacent offsets: 0x7003983508 -> +0x118,
+        0x7003983528 -> +0x11c, 0x70039835c8 -> +0x120 (check!).
+      "CastShadow"  at 0x7003982388 — read at 0x70029ce808 from [x8+0x120].
+
+DIAGNOSTIC TIMELINE (diag14 -> diag25, ALL ELIMINATED)
+------------------------------------------------------
+1. Ruled out earlier (diag1-diag13): ThrowableObj's own mdl (0x70041284b8)
+   fl=4->0; ALPHA on ThrowableObj's owner; detaching obj+0x390 via
+   0x7001a70fc8; syncing obj+0x3d0 go (+0x80/0x90/0xa0/0x3d0); moving
+   ThrowableObj's owner to y+1m scale=2.0.
+2. diag14: switched held binding to R_HMO (action+0x1c8); matrix_hook HAND
+   runs every frame on R_HMO. Saw false lead 0x7004180b68+0x258 (R=5 L=7;
+   actually past the 0x210 struct size).
+3. diag15: widened diff found REAL diff: l+0x180 (R=0 vs L=1) and
+   comp[6] 0x7004180800+0x200..0x22c (R=all zeros vs L=real sphere/AABB).
+4. diag16: setting *(uint8_t*)(l+0x180) = 1 immediately caused 0x70029a4bbc
+   to compute R_HMO's real world sphere: (505.94, 62.69, 457.00, r=0.25 at
+   2x scale vs L r=0.078 at 0.62x scale). Still 0 color pixels in frame 825.
+5. diag17-diag22: followed render chain to leaves. Verified:
+     * comp[0..6] identical (except handle IDs +0x64/+0x1b0).
+     * 180b68 1f8=2, meshes=1, mesh[0].2e0=1 on both.
+     * LOD 174=0, 178=1, 180=1 on both.
+     * MESH0 228..22a = 01 00 01, X10 12d=1, 12e=0 on both.
+     * X11[0..2] all have 240=1, 90=0, c8=3, same scene ptrs (+0x68), same
+       mat ptr (+0x58 = 744483a2c0). Only non-ptr diff: X11[0]/[1]+0xc4 (R=0,
+       L=5; X11[2] shadow had 0 on both).
+     * N60 (X11[0]+0x60, vt 0x7004186208) had 0 non-pointer diffs in +0..0x2b0.
+     * Hook counters at f=1310:
+         r_815c=10 l_815c=10 | r_d098=10 l_d098=10
+         r_7a1c=10 l_7a1c=10 | r_7fb4=0  l_7fb4=0
+6. diag23b (5x scale at g_me+(0, +2.2, 0)):
+     GIANT 5x Oran Berry SHADOW appeared on the ground in front of player!
+     (Berry itself was above top edge of camera.)
+7. diag24 (3x scale at g_me+(-0.8, +1.2, 0), SKEL410=(507.85,61.65,455.59)):
+     3x Oran Berry SHADOW appeared clearly on the ground, ZERO blue berry
+     pixels in color pass!
+8. diag25 (3x scale at g_me+(-1.5, +1.0, +1.5), SKEL410=(507.17,61.45,457.09),
+   LARECOMP_TEST_C4=1 setting X11[0]/[1]+0xc4 = 5):
+     Confirmed X11[0]/[1]+0xc4 = 5 took effect in log. Still crisp 3x
+     shadow on the ground between local player and mpplayer_1, ZERO blue
+     berry pixels in color pass!
+
+HISTORICAL DEBUGGING STEPS (resolved above)
+--------------------------------------------
+The remote held item is 100% live in the scene graph, transformed by
+matrix_hook, culled cleanly, queued by 0x7002abd098, and rasterized in
+the SHADOW pass (X11[2]) — yet produces 0 pixels in the COLOR pass
+(X11[0] / X11[1]). That leaves only a small set of suspects:
+
+1. ObjectAlpha / material constant buffer on R_HMO vs L_HMO:
+   * Hook 0x70029c9548 (property setter for "ObjectAlpha" at [x20+0x114],
+     plus +0x118/+0x11c/+0x120) and dump every call on R_HMO's materials
+     vs L_HMO's. Check what X11[0]->+0x58 (744483a2c0) / N60+0x1d0
+     ([x0+0x60]+0x114) actually uploads as alpha to the GPU (depth-only
+     shadow shaders ignore ObjectAlpha, producing shadow-only objects!).
+   * Also check 0x70029c9560 callers and 0x7002aa9aa4 / 0x7002a73b88 for
+     why r_7fb4=0 l_7fb4=0 (and whether 0x7002a380e0 / 0x7002ab11cc skips
+     a color-pass flag or writes alpha=0).
+2. MESH0+0x120 (0x7004181bd8) "CastShadow" / visibility properties:
+   * Check 0x70029ce808 (CastShadow) and diff M120's referenced property map
+     between R_HMO and L_HMO (diag20 saw M120 differed at +0x074/+0x0b8 —
+     re-check with the real layout of 0x7004181bd8!).
+3. Capture a frame pass dump (F9) or RenderDoc trace with LARECOMP_HAND_OFFSET=1:
+   * Compare the exact draw call for R_HMO's Oran Berry shadow vs L_HMO's
+     visible Oran Berry in the color pass (pipeline/blend/stencil/UBO/MVP/
+     skin palette — also check whether R_HMO's X11[0].60 vertex/bone UBO
+     has scale=0 or alpha=0 or NaN only in the color shader).
+4. Inspect THROW_SPAWN (0x7001ccf430..0x7001ccfd00) and the post-spawn
+   branches (0x7001cd3780, 0x7001ce4130, 0x7001ce68f0..0x7001ce6970) plus
+   THROW_PARAM_BUILD (0x7001a8d454) for any field distinguishing a held
+   player item from our factory-spawned item. Also verify what sets
+   l+0x180 = 0 on R_HMO in the first place (hook 0x700299d180 and log LR).
+5. Cleanup once solved:
+   * Also hide l+0x180 = 0 when !want (currently throw_tick only clears
+     held_binding and calls throw_set_vis(obj, 0)).
+   * Test normal hand scale (0.62 vs 1.0), Poke Ball (0x6ae, frame 710) and
+     Oran Berry (0x9b, frames 760/825), and offset-trajectory throw launch.
+   * Remove all temporary diag code from runtime/hle/pla_world.c.
+
+HISTORICAL ENV VARS (diagnostic hooks and overrides removed)
+----------------------------------------------------------------
+  LARECOMP_WORLD=1          enable world hooks without a lobby
+  LARECOMP_WORLD_TEST=2     offline 1-peer replay beside local player
+  LARECOMP_HELD_TEST=1      force held_vis=1 for currently equipped item
+  LARECOMP_THROW_LOOP=1     loop local T1/H1 back onto mpplayer_1
+  LARECOMP_THROW_DIAG=1     register audio/815c/d098/7a1c/7fb4 diag hooks
+                            and dump [tdiag]/[hdiag]/[adiag]/[diff] logs
+  LARECOMP_HAND_OFFSET=1    move R_HMO to g_me+(-1.5,+1.0,+1.5) at 3x scale
+  LARECOMP_TEST_C4=1        force X11[0]/[1]+0xc4 = 5 on R_HMO

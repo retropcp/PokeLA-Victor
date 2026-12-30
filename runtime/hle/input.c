@@ -27,7 +27,8 @@ enum {
 
 _Static_assert(BTN_DOWN == BIND_DOWN && BTN_ZL == BIND_ZL, "bindings follow the button bits");
 
-static _Atomic uint64_t key_buttons, pad_buttons;
+static _Atomic uint64_t key_buttons, pad_buttons, last_sent_buttons;
+bool input_zr_down(void) { return !menu_is_open() && (atomic_load(&last_sent_buttons) & (1ull << BTN_ZR)) != 0; }
 static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, pad_ry;
 static uint8_t keys_down[SDL_SCANCODE_COUNT];
 static SDL_Gamepad *pad;
@@ -977,6 +978,7 @@ static void fill_state(Cpu *c) {
         lx = st[0], ly = st[1], rx = st[2], ry = st[3];
     }
     *(uint64_t *)(s + 8) = b;
+    atomic_store(&last_sent_buttons, b);
     static uint64_t last_b;
     if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
     last_b = b;
