@@ -2475,6 +2475,31 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     return hash_fragment_key(h, fkey);
 }
 
+// Draws inherit texture bindings from earlier passes. A prepared float sampler is safe
+// only if the shader never reads any of the slots currently bound to integer views.
+static bool prepared_slots_match(const ShaderInfo *info, const ShaderKey *key) {
+    uint32_t typed = key->stencil_slots | key->sint_slots;
+    if (!typed) return true;
+    if (!info) return false;
+    for (int i = 0; i < info->ntex; i++) {
+        const ShaderTexture *t = &info->tex[i];
+        if (t->bindless || t->handle_offset < 0x20) return false;
+        uint32_t slot = (t->handle_offset - 0x20) / 8;  // tex_slot in translate.c
+        if (slot >= 32 || (typed & (1u << slot))) return false;
+    }
+    return true;
+}
+
+static Prog *prepared_float_variant(uint64_t vh, uint64_t fh, const ShaderKey *vkey, const ShaderKey *fkey) {
+    if (!(vkey->stencil_slots | vkey->sint_slots | fkey->stencil_slots | fkey->sint_slots)) return NULL;
+    ShaderKey vk = *vkey, fk = *fkey;
+    vk.stencil_slots = vk.sint_slots = fk.stencil_slots = fk.sint_slots = 0;
+    uint64_t ck = prog_content_key(vh, fh, &vk, &fk);
+    Prog *p = PREP_GET(prep_progs, ck);
+    if (!p || atomic_load(&p->state) != 1) return NULL;
+    return prepared_slots_match(p->vi, vkey) && prepared_slots_match(p->fi, fkey) ? p : NULL;
+}
+
 // The caches of programs and pipelines by key (get_program_, draw_): open addressing, doubled at half full. They were
 // fixed at 4096 / 8192 entries and never emptied: a long session filled them (Pokémon Z-A, ~29 minutes in, a new
 // area's shaders) and the next new key probed forever - the render thread spun, the game froze. (Render thread only.)
@@ -2567,6 +2592,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         uint64_t vh = shader_stage_hash(&np->stages[0]), fh = shader_stage_hash(&np->stages[1]);
         uint64_t ck = prog_content_key(vh, fh, vkey, fkey);
         Prog *pp = vh && fh && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
+        if (!pp && vh && fh && prep_progs_n) pp = prepared_float_variant(vh, fh, vkey, fkey);
 #ifdef _WIN32
         if (!pp && vh && fh && !fkey->stencil_slots && !fkey->sint_slots) {
             Prog *warm = PREP_GET(effect_progs, ck);
@@ -10320,6 +10346,8 @@ static void hdr_snapshot(NvnTexture *t) {
     if (!t || !t->backend) return;
     TexBackend *b = t->backend;
     if (!b->image || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || b->levels != 1 || b->layers != 1 || b->samples > 1) return;
+    // Initializing or resizing the pre-HUD snapshot also emits an image barrier.
+    vk_end_pass();
     static int next;
     int k = hdr_snaps[0].shown == t ? 0 : hdr_snaps[1].shown == t ? 1 : !hdr_snaps[0].shown ? 0 : !hdr_snaps[1].shown ? 1 : (next ^= 1);
     hdr_snaps[k].shown = t;
@@ -10343,7 +10371,6 @@ static void hdr_snapshot(NvnTexture *t) {
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
     }
-    vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     if (xm_back_n) xm_copy_back(cb);
     {   // Wait for scene attachment / compute / transfer writes before copying into the snapshot image

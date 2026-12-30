@@ -16,26 +16,59 @@ def function(name):
 
 harness = r'''
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include "maxwell/shader.h"
 
 typedef struct { uint64_t code_addr; } Stage;
 typedef struct { unsigned stage_mask; Stage stages[2]; } NvnProgram;
-typedef struct { int id; } Prog;
+typedef struct { _Atomic int state; ShaderInfo *vi, *fi; } Prog;
 static int key_gen, prof_prog_memo, compiled;
 static Prog progs[80];
+static uint64_t prepared_key;
+#define PREP_GET(tab, key) ((key) == prepared_key ? &progs[79] : NULL)
 static bool key_memo_on(void) { return true; }
 static uint64_t code_fp(Stage *s) { return s->code_addr; }
 static Prog *get_program_(NvnProgram *np, ShaderKey *v, ShaderKey *f) {
     return &progs[compiled++];
 }
 ''' + function('static uint64_t hash_fragment_key(') + function('static uint64_t prog_content_key(') + \
+    function('static bool prepared_slots_match(') + function('static Prog *prepared_float_variant(') + \
     function('static Prog *get_program(') + function('static bool uses_dual_source(') + r'''
 int main(void) {
     NvnProgram np = {3, {{1}, {2}}};
     ShaderKey v = {.glsl = 1}, f = {.glsl = 1};
     uint64_t base = prog_content_key(1, 2, &v, &f);
+    prepared_key = base;
+    ShaderInfo vi = {.ntex = 1}, fi = {.ntex = 1};
+    vi.tex[0].handle_offset = 0x20;
+    fi.tex[0].handle_offset = 0x20 + 8 * 4;
+    Prog *ready = &progs[79];
+    ready->vi = &vi;
+    ready->fi = &fi;
+    f.stencil_slots = 1u << 29;  // Left bound by an earlier pass during a camera turn
+    assert(!prepared_float_variant(1, 2, &v, &f));  // still compiling
+    ready->state = 1;
+    assert(prepared_float_variant(1, 2, &v, &f) == ready);
+    f.dual_source = true;
+    assert(!prepared_float_variant(1, 2, &v, &f));
+    f.dual_source = false;
+    v.sint_slots = 1;
+    assert(!prepared_float_variant(1, 2, &v, &f));
+    v.sint_slots = 0;
+    fi.tex[0].bindless = true;
+    assert(!prepared_float_variant(1, 2, &v, &f));
+    fi.tex[0].bindless = false;
+    for (int slot = 0; slot < 32; slot++) {
+        fi.tex[0].handle_offset = 0x20 + slot * 8;
+        f.stencil_slots = 1u << slot;
+        assert(!prepared_float_variant(1, 2, &v, &f));
+        f.stencil_slots = 0;
+        f.sint_slots = 1u << slot;
+        assert(!prepared_float_variant(1, 2, &v, &f));
+        f.sint_slots = 0;
+    }
     Prog *last = get_program(&np, &v, &f);
     assert(last == get_program(&np, &v, &f));
     for (int slot = 0; slot < 32; slot++) {
