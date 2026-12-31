@@ -176,6 +176,26 @@ Packets and animation
   The sampled body drives visible movement, including the dodge roll.
   Mount models and mounted actions remain unsupported.
 
+World traffic estimates
+-----------------------
+* Count 84 bytes per world datagram above the game record for IPv4,
+  UDP, the lobby header and the authenticated envelope. Exclude voice
+  chat, other lobby traffic, link headers and any tunnel overhead.
+  Gameplay sound assets play locally. T1 costs 174 bytes per copy.
+* In the three-partner portions of the crowd2 and owner captures,
+  excluding offline H1, one outbound stream used 0.413 and 0.432 Mbps
+  over 5.52 and 5.11 s. P2 ran at 41-43 Hz and B3 at 22 Hz rounded.
+  At 60 P2/s and 30 B3/s using 640 and 930 bytes of game data, plus
+  two state refreshes and one outfit per second, allow about 0.59 Mbps.
+  A busy 60 Hz example with 761-byte P2, full B3 and two throws per
+  second reaches 0.70 Mbps. Nearby idle trainers still send full poses.
+* With N total trainers and all direct paths active, each guest uploads
+  N-1 copies. The host uploads (N-1)^2 copies including guest relays.
+  Guests download 2N-3 copies, including duplicates, and the host
+  downloads N-1. This models the current send and relay loops, not a
+  measured four-machine WAN session. A future direct-path acknowledgement
+  could suppress redundant relays per destination while keeping fallback.
+
 Held and thrown items (current implementation, PLA 1.1.1)
 ---------------------------------------------------------
 * The shadow-only observations in the later diagnostic diary describe the
@@ -204,6 +224,15 @@ Held and thrown items (current implementation, PLA 1.1.1)
   frames without a new palette. For both kinds of throw unbind the hand
   and call the object's native launch method. Only use the field root
   for a partner ball's rebound as described below.
+* The held mesh and trail use different objects. The remote projectile
+  root from obj+0x1a8 was still at (0,0,0) when the effect on obj+0x3a0
+  started. The first native movement arrived several ticks later. For a
+  detached projectile only, seed its translation and obj+0x620 from the
+  T1 release point before Launch. The native update at 0x7001a72544 uses
+  the previous position to compute displacement. Leave the held mesh,
+  orientation, velocity and physics alone. In two Oran Berry replays
+  the initial positions matched (508.21,61.93,456.85) and
+  (508.33,61.93,456.90) under different aim directions.
   On cancellation hide it via 0x7001a76b84 and release the wrapper.
   Clear a hold on any native hide of that object. Allow 250 ms after ZR
   release for normal launch even when a cancel callback never arrives.
@@ -380,6 +409,11 @@ Randomized Windows test sessions
 
 Verification and remaining work
 -------------------------------
+* The Dec 31 06-27-13 log ends in a main-thread pure virtual call and
+  svcBreak after about 416 seconds. At 0x700294e6b8 the game invokes
+  vtable slot +0x40 while iterating a list. The backtrace does not
+  identify the object or establish why it was invalid. No allocation
+  failure was logged. Keep this crash open pending reproduction.
 * Windows release build from the MSYS2 UCRT64 toolchain
     make -j6 all B=build/local RELEASE=1
   Existing test DLLs already have the FN_ENTER hook. No generator change

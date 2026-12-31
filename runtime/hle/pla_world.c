@@ -1440,6 +1440,23 @@ static uint64_t throw_spawn_factory(Cpu *c, uint16_t item) {
     return in_heap(wrapper) ? wrapper : 0;
 }
 
+// The held mesh and the native projectile have different owners. The
+// trail starts inside Launch, before the first physics step. Without a
+// hand attachment the factory leaves the projectile at the map origin.
+// Seed its first transform and previous position from the sender's wrist.
+static void throw_seed_origin(uint64_t obj, const uint8_t *traj) {
+    uint64_t ref = *(const uint64_t *)(obj + 0x1a8);
+    if (!in_heap(ref)) return;
+    uint64_t root = *(const uint64_t *)(ref + 0x18) - 0x50;
+    if (!in_heap(root) || *(const uint64_t *)root != MODEL_OBJ_VTABLE ||
+        *(const uint64_t *)(root + 0x58) != ref) return;
+    // Never put a world position into a parent-relative attachment.
+    if (*(const uint64_t *)(root + 0x260) || *(const uint64_t *)(root + 0x270)) return;
+    memcpy((void *)(root + 0xd0), traj, 12);
+    *(uint8_t *)(root + 0xe0) = 1;
+    memcpy((void *)(obj + 0x620), traj, 12);
+}
+
 static bool throw_launch_obj(Cpu *c, uint64_t obj, const uint8_t traj[WORLD_THROW_TRAJ_BYTES]) {
     if (!in_heap(obj)) return false;
     uint64_t vt = *(const uint64_t *)(uintptr_t)obj;
@@ -1449,6 +1466,7 @@ static bool throw_launch_obj(Cpu *c, uint64_t obj, const uint8_t traj[WORLD_THRO
     if (!g_throw_scratch) return false;
     uint8_t *s_tb = g_throw_scratch + 0x210;
     memcpy(s_tb, traj, WORLD_THROW_TRAJ_BYTES);
+    throw_seed_origin(obj, traj);
     t_inject_throw = true;
     gcall(c, fn, obj, (uint64_t)(uintptr_t)s_tb, 0, 0);
     t_inject_throw = false;
