@@ -1,0 +1,18 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+#define PLA_WORLD_TAGS 8
+typedef struct {
+    uint64_t uid;
+    float head[3], opacity;
+} WorldTag;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool pla_tag_camera(float vp[16], float *aspect);
+int pla_world_tags(WorldTag out[PLA_WORLD_TAGS]);
+#ifdef __cplusplus
+}
+#endif

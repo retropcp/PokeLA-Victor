@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "imgui.h"
+#include "peer_ping.h"
+#include "../hle/pla_world_tags.h"
 #ifdef IMGUI_ENABLE_FREETYPE
 #include "misc/freetype/imgui_freetype.h"
 #endif
@@ -895,6 +897,19 @@ static void tab_display(bool in_game) {
     }
 #endif
     if (!la) {
+        opt_section("Multiplayer");
+        const char *players[] = {"Unlimited", "30 m", "60 m", "100 m", "200 m"};
+        const char *partners[] = {"Unlimited", "15 m", "30 m", "60 m", "100 m"};
+        const char *limits[] = {"Unlimited", "6", "8", "10", "12"};
+        const char *tags[] = {"Off", "Names", "Names + ping"};
+        opt_choice("Player distance", &g_settings.mp_player_range, players, 5, 0,
+                   "Show other trainers and their parties within this distance. Unlimited covers the entire current map.");
+        opt_choice("Pokémon distance", &g_settings.mp_partner_range, partners, 5, 0,
+                   "Reduce the distance for other trainers' Pokémon independently to save rendering time.");
+        opt_choice("Max remote Pokémon", &g_settings.mp_partner_limit, limits, 5, 0,
+                   "Keep the nearest Pokémon across all other parties. Your own party is always visible.");
+        opt_choice("Trainer tags", &g_settings.mp_name_tags, tags, 3, 2,
+                   "Show trainer names above other players. Ping measures round-trip time in milliseconds.");
         opt_section("System");
         opt_toggle("Discord status", &g_settings.discord, true,
                    "Shows \"Playing PokeLA-Victor\" on your Discord profile while the game runs (Discord must be open). "
@@ -2281,8 +2296,10 @@ static void tab_online(float scale) {
             ol_panel_u(pdl, 0, py, row_w, prh, rbg, rbd, 10);
             if (voice_ok && peer_spk[pi])
                 pdl->AddCircleFilled(ol_P(10, py + prh / 2), 4.0f * u, OLC_GREEN, 12);
-            ImVec2 nsz = ol_text(pdl, LO_F_LABEL, 15, 18, py + (prh - ol_tsz(LO_F_LABEL, 15, "A").y) / 2, OLC_TEXT, pl.name);
-            float tag_x = 18 + nsz.x + 10;
+            ImVec2 nsz = ol_text(pdl, LO_F_LABEL, 15, 18, py + (prh - ol_tsz(LO_F_LABEL, 15, "A").y) / 2
+                                 - (pl.is_self ? 0 : 8), OLC_TEXT, pl.name);
+            if (!pl.is_self) peer_ping(pdl, LO_F_LABEL, ol_P(18, py+26), 13*u, pl.ping_ms);
+            float tag_x = 18 + (pl.is_self ? nsz.x : fmaxf(68, nsz.x)) + 10;
             auto draw_tag = [&](const char *txt, ImU32 bgc, ImU32 fgc, float h_u, float f_u) {
                 ImVec2 sz = ol_tsz(LO_F_LABEL, f_u, txt);
                 float tw = sz.x + 16;
@@ -3515,6 +3532,47 @@ static void perfmon_draw(const ImVec2 &display, float scale) {
     }
 }
 
+static void draw_trainer_tags(const WorldTag *tags, int count, ImVec2 screen) {
+    float m[16], aspect;
+    if (!pla_tag_camera(m, &aspect)) return;
+    NetLobbyPlayer players[NET_LOBBY_MAX_PLAYERS];
+    pthread_mutex_lock(&g_online_lock);
+    int n = net_lobby_get_players(players, NET_LOBBY_MAX_PLAYERS);
+    pthread_mutex_unlock(&g_online_lock);
+    float h = fminf(screen.y, screen.x/aspect), w = h*aspect;
+    ImDrawList *dl = ImGui::GetBackgroundDrawList();
+    ImFont *font = g_font ? g_font : ImGui::GetFont();
+    for (int i = 0; i < count; ++i) {
+        const WorldTag &tag = tags[i];
+        const float *p = tag.head;
+        auto row = [&](int j) { return m[j]*p[0] + m[j+1]*p[1] + m[j+2]*p[2] + m[j+3]; };
+        float depth = row(12);
+        if (!(depth > .05f)) continue;
+        float x = row(0)/depth, y = row(4)/depth;
+        if (!(fabsf(x) < 1 && fabsf(y) < 1)) continue;
+        if (g_settings.mirror_mode) x = -x;
+        const char *name = nullptr;
+        int ms = -1;
+        for (int j = 0; j < n; ++j) {
+            if (players[j].uid != tag.uid || players[j].is_self) continue;
+            name = players[j].name;
+            ms = players[j].ping_ms;
+            break;
+        }
+        if (!name && getenv("LARECOMP_WORLD_TEST")) name = "Trainer";
+        if (!name || !*name) continue;
+        float s = fmaxf(.72f, h/720.f) * fmaxf(.8f, fminf(1, 12/depth));
+        bool ping = g_settings.mp_name_tags == 2;
+        float nw = font->CalcTextSizeA(17*s, FLT_MAX, 0, name).x;
+        float width = nw + 18*s + (ping ? 9*s + peer_ping(nullptr, font, {}, 14*s, ms) : 0);
+        float left = (screen.x + w*x - width)*.5f, top = (screen.y - h*y)*.5f - 30*s;
+        int a = (int)(255*tag.opacity);
+        dl->AddRectFilled(ImVec2(left,top), ImVec2(left+width,top+26*s), IM_COL32(13,21,34,a*2/5), 9*s);
+        dl->AddText(font, 17*s, ImVec2(left+9*s,top+4*s), IM_COL32(255,255,255,a), name);
+        if (ping) peer_ping(dl, font, ImVec2(left+nw+18*s,top+6*s), 14*s, ms, a);
+    }
+}
+
 // Whether menu_render draws anything: the menu, the keyboard, an overlay (FPS, inventory, tracker, chaos, race, a
 // pickup card).
 static bool render_needed(bool open, bool kbd, bool inv, bool trk, bool trkd, bool chaos, bool race, bool flyin) {
@@ -3537,7 +3595,9 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     bool notice = SDL_GetTicks() < g_notice_until.load();  // (menu_notice: a line at the bottom for a few seconds)
     bool race = race_overlay_wanted();  // (run timer, race seed hash: race_overlay.mm)
     bool flyin = pickup_flyin_wanted() && !open;  // (a silent pickup's card)
-    if (!render_needed(open, kbd, inv, trk, trkd, chaos, race, flyin) && !notice) {
+    WorldTag tags[PLA_WORLD_TAGS];
+    int ntags = !open && !kbd && g_settings.mp_name_tags ? pla_world_tags(tags) : 0;
+    if (!ntags && !render_needed(open, kbd, inv, trk, trkd, chaos, race, flyin) && !notice) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         g_ov_same = 0;  // (shown again: built afresh first)
         return;
@@ -3562,7 +3622,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         fps_note(now, io.DeltaTime);
         char rk[64];
         // (only the FPS counter and the run timer; input only reaches ImGui while the menu or the name entry is up)
-        if (!open && !kbd && !inv && !trk && !trkd && !chaos && !flyin && !perfmon_get_mode() && race_overlay_key(rk, sizeof rk)) {
+        if (!ntags && !open && !kbd && !inv && !trk && !trkd && !chaos && !flyin && !perfmon_get_mode() && race_overlay_key(rk, sizeof rk)) {
             pthread_mutex_lock(&q_lock);
             bool events = !q_events.empty();
             pthread_mutex_unlock(&q_lock);
@@ -3619,6 +3679,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #endif
     ImGui::NewFrame();
 
+    if (ntags) draw_trainer_tags(tags, ntags, io.DisplaySize);
     perfmon_draw(io.DisplaySize, scale);
 
     if (notice) {  // menu_notice: a line at the bottom for a few seconds

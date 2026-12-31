@@ -24,6 +24,7 @@
 #include <atomic>
 
 #include "imgui.h"
+#include "peer_ping.h"
 #ifdef IMGUI_ENABLE_FREETYPE
 #include "misc/freetype/imgui_freetype.h"
 #endif
@@ -4705,9 +4706,10 @@ extern "C" void launcher_run(const char *root) {
                             ImVec2 spc = P(10, py + prh / 2);
                             pdl->AddCircleFilled(spc, 4.0f * g_s, C_GREEN, 12);
                         }
-                        ImVec2 nsz = text(pdl, F_LABEL, 15, 18, py + (prh - text_size(F_LABEL, 15, "A").y) / 2,
-                                          C_TEXT, pl.name);
-                        float tag_x = 18 + nsz.x + 10;
+                        ImVec2 nsz = text(pdl, F_LABEL, 15, 18, py + (prh - text_size(F_LABEL, 15, "A").y) / 2
+                                          - (pl.is_self ? 0 : 8), C_TEXT, pl.name);
+                        if (!pl.is_self) peer_ping(pdl, F_LABEL, P(18, py+26), 13*g_s, pl.ping_ms);
+                        float tag_x = 18 + (pl.is_self ? nsz.x : fmaxf(68, nsz.x)) + 10;
                         if (pl.is_host) {
                             float hbw = text_size(F_LABEL, 12, "Host").x + 18;
                             pdl->AddRectFilled(P(tag_x, py + (prh - 22) / 2), P(tag_x + hbw, py + (prh + 22) / 2),

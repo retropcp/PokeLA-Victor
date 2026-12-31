@@ -309,11 +309,11 @@ static void test_partner_root(void) {
     memset(pose.animated, RIG_POSITION | RIG_ROTATION, sizeof pose.animated);
     uint8_t buf[640 - WORLD_PARTY3_BYTES];
     RigCursor cursor = {0};
-    assert(!rig_encode(buf, sizeof buf, 0, &pose, &cursor, false));
-    assert(!rig_encode(buf, 67, 0, &pose, &cursor, true));
+    assert(!rig_encode(buf, sizeof buf, 0, &pose, &cursor, false, false));
+    assert(!rig_encode(buf, 67, 0, &pose, &cursor, true, false));
     memset(&last, 0, sizeof last);
     for (int round = 0; round < 32; ++round) {
-        int size = rig_encode(buf, sizeof buf, 0, &pose, &cursor, true);
+        int size = rig_encode(buf, sizeof buf, 0, &pose, &cursor, true, false);
         assert(size >= 68 && size <= (int)sizeof buf);
         if (round % 5 == 2) continue; // lost datagram
         RigState decoded[WORLD_PARTNERS] = {0};
@@ -333,7 +333,7 @@ static void test_partner_root(void) {
     bones[2][7] = NAN;
     bones[3][9] = 0.338f;
     rig_capture(&pose, bones, 5);
-    int bytes = rig_encode(buf, sizeof buf, 0, &pose, &cursor, false);
+    int bytes = rig_encode(buf, sizeof buf, 0, &pose, &cursor, false, false);
     RigState decoded[WORLD_PARTNERS] = {0};
     assert(rig_decode(decoded, party, buf, bytes, true));
     assert(decoded[0].count == 5);
@@ -422,9 +422,9 @@ static void test_partners(void) {
     a.animated[0] = bpose.animated[0];
     uint8_t packet[40];
     RigCursor cursor = {0};
-    assert(!rig_encode(packet, 19, 0, &a, &cursor, false));
-    assert(rig_encode(packet, 20, 0, &a, &cursor, false) == 20);
-    assert(rig_encode(packet+20, 20, 2, &bpose, &cursor, false) == 20);
+    assert(!rig_encode(packet, 19, 0, &a, &cursor, false, false));
+    assert(rig_encode(packet, 20, 0, &a, &cursor, false, false) == 20);
+    assert(rig_encode(packet+20, 20, 2, &bpose, &cursor, false, false) == 20);
     WorldPartner field[WORLD_PARTNERS] = {{.species=501}, {0}, {.species=403}};
     RigState rigs[WORLD_PARTNERS] = {0}, mix;
     assert(rig_decode(rigs, field, packet, sizeof packet, true));
@@ -551,7 +551,81 @@ static void test_compact(void) {
     assert(!world_transcode_party(out, sizeof out, wire, m, false));
 }
 
+static void test_party_playback(void) {
+    for (int limit = 6; limit <= 12; limit += 2) {
+        PartnerView v = {0};
+        for (int i = 0; i < 24; ++i)
+            world_offer_partner(&v, limit, i/6, i%6, 24-i, false);
+        assert(v.n == limit && v.best[0].peer == 3 && v.best[0].slot == 5);
+        for (int j = 0; j < limit; ++j) assert(v.best[j].rank == j+1);
+        world_offer_partner(&v, limit, 4, 0, limit+.5f, true);
+        assert(v.best[limit-1].peer == 4);
+    }
+
+    WorldPartner prev = {.species=453,.scale=1}, empty = {0};
+    int64_t missing = 0;
+    assert(world_hold_partner(&prev,&empty,1000,&missing));
+    assert(world_hold_partner(&prev,&empty,1099,&missing));
+    assert(!world_hold_partner(&prev,&prev,1100,&missing) && !missing);
+    assert(world_hold_partner(&prev,&empty,1200,&missing));
+    assert(!world_hold_partner(&prev,&empty,1320,&missing));
+    prev.scale = .1f;
+    assert(!world_hold_partner(&prev,&empty,1333,&missing) && !missing);
+
+    PartyTiming timing = {0};
+    for (int i = 0; i < 12; ++i) party_note_arrival(&timing, 33, 4);
+    assert(timing.delay == 95);
+    party_note_arrival(&timing, 99, 4);
+    assert(timing.delay == 95);
+    party_note_arrival(&timing, 33, 75);
+    assert(timing.delay == 144);
+    for (int i = 0; i < 12; ++i) party_note_arrival(&timing, 200, 4);
+    assert(timing.delay == 324);
+    party_note_arrival(&timing, 200, 999);
+    assert(timing.delay == 400);
+    for (int i = 0; i < 12; ++i) party_note_arrival(&timing, 33, 0);
+    assert(timing.delay == 95);
+
+    // Irregular arrival, one lost packet and a pause. No backward steps
+    // or extrapolation past the latest party timestamp.
+    int64_t t = 0;
+    for (int ms = 1100; ms < 2100; ms += 16) {
+        int64_t latest = ms/40*40;
+        if (latest == 1200) latest -= 40;
+        if (latest >= 1480 && latest < 1640) latest = 1440;
+        int64_t next = party_draw_time(ms-95, latest, t, 16);
+        assert(next >= t && next <= latest && (!t || next-t <= 18));
+        if (ms < 1500) assert(next == ms-95);
+        t = next;
+    }
+
+    // A single large rig can exceed the old expansion buffer while still
+    // fitting the existing wire MTU. Check the high-index channels too.
+    uint8_t staging[2000] = {'B','3'}, wire[1144], expanded[2000];
+    WorldPartner mons[WORLD_PARTNERS] = {{.species=453,.scale=1}};
+    memcpy(staging+10, mons, sizeof mons);
+    RigState r = {.count=256}, poses[WORLD_PARTNERS] = {0};
+    for (int j = 0; j < 256; ++j) {
+        r.animated[j] = RIG_ROTATION;
+        r.q[j][3] = 1;
+    }
+    RigCursor cursor = {0};
+    for (int i = 0; i < 2; ++i) {
+        int n = WORLD_PARTY3_BYTES;
+        n += rig_encode(staging+n, sizeof wire-47, 0, &r, &cursor, true, true);
+        assert(n > (int)sizeof wire);
+        int bytes = world_transcode_party(wire, sizeof wire, staging, n, true);
+        assert(bytes > 1100 && bytes <= (int)sizeof wire);
+        assert(world_transcode_party(expanded, sizeof expanded, wire, bytes, false) == n);
+        assert(!memcmp(staging, expanded, n));
+        memset(poses, 0, sizeof poses);
+        assert(rig_decode(poses, mons, expanded+WORLD_PARTY3_BYTES, n-WORLD_PARTY3_BYTES, true));
+    }
+    assert(poses[0].animated[255] & RIG_ROTATION);
+}
+
 int main(void) {
+    test_party_playback();
     test_compact();
     test_pose();
     test_partner_root();

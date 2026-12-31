@@ -130,6 +130,8 @@ typedef struct {
     bool fps60_lock;  // with fps60: stays at 60 even when this PC can't hold it (slow motion below; runtime/hle/framepace.c)
     // mods/ folders (runtime/services/fs.c layers them): '|' between names. order: first wins where two replace the
     // same file (folders not listed come after, by name); off: not loaded. Edited on the start screen's Mods page.
+    int mp_player_range, mp_partner_range, mp_partner_limit; // preset indices, 0 = unlimited
+    int mp_name_tags; // 0 off, 1 names, 2 names and ping
     int draw_distance;        // DRAW_DISTANCE_*: 0 Low (-25%), 1 Standard (1x), 2 High (2.5x), 3 Ultra (4x)
     int fov;                  // 3D Camera FOV in degrees: 45 to 90 (default: 60)
     char mods_order[1024];

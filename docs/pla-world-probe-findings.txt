@@ -3,6 +3,33 @@ PLA in-field multiplayer — current implementation on dev-main-exp
 PLA 1.1.1, main AEE8F150DDA1B5A8. The original probe diary follows this
 section. Its position-search attempts and stage numbers are historical.
 
+Multiplayer display and playback update
+---------------------------------------
+* Video > Multiplayer sets player range (30/60/100/200 m), remote party
+  range (15/30/60/100 m) and nearest remote party count (6/8/10/12).
+  All three default to unlimited on the current map. An existing trainer
+  or partner gets a 2 m exit margin. Existing partners get a 1 m priority
+  margin at the count boundary. Hidden copies release their contact shapes.
+  The native local party remains under the game's control.
+* Trainer tags can show names alone, names with ping (default), or neither.
+  The camera thread publishes UID, opacity and a head position based on
+  the current body palette. Project it with the scene view-projection in
+  vertex slot 5. Look up the UID in the existing lobby roster each time
+  a trainer is visible. No name fields in world packets or map rejoin RPC.
+  Both lobby lists use the same Wi-Fi indicator as the overlay.
+* A T1 loaded ball still uses native flight. Before launch, record the
+  audio emitter from the object's weak reference at +0x380 and match the
+  generation at emitter+0x60. Suppress PLAY_ at LR 0x7001a77f64 for that
+  emitter only. Preserve cleanup events and the separate partner audio.
+  In a single-instance replay item 0x6ae suppressed the flyby, hit and
+  drop events when loaded. Empty 0x6ae did not trigger suppression.
+  Appearance, cry and emergence each returned a native playback ID.
+* In a close throw replay the partner ended directly behind its trainer.
+  Both B3 and B4 produced the same landing point and 60 joints. Changing
+  the camera angle exposed both copies. A longer throw also showed both.
+  This does not establish the cause of every reported two-client dropout.
+  Live Internet play and the full species set have not been verified.
+
 Spawning and placement
 ----------------------
 * A peer needs a nonzero matching area tag, clothing and buffered positions.
@@ -133,6 +160,9 @@ Packets and animation
   every other room member. Otherwise use P2/B3. P3 stores 74 rotations at
   five bytes each. B4 compacts the occupied field slots and rig rotations.
   Expand to the original layouts before interpolation and action handling.
+  C2 additionally advertises room for larger expanded rigs. Require it
+  from every peer before allocating joints at their compressed cost.
+  The 1144-byte game payload limit is unchanged.
 * P2 uses the original 33 bytes (seq, sender ms, XYZ, yaw, speed, body, area)
   plus optional float move_front at byte 33. The sender samples the player's
   real ANIM_SET_FLOAT. A 33-byte packet falls back to the speed curve.
@@ -316,8 +346,13 @@ Field Pokémon (PLA 1.1.1)
   channels within a generation so a planted foot or seated pose does
   not switch back to the detached animation. Both clients should
   update. Older receivers do not understand B3.
-  Update at most every 33 ms. Resume with the first rig that did not fit.
-  Reset on identity changes and interpolate in float on P2 playback time.
+  Send at 33/80/200 ms by distance. Resume with the first rig that did
+  not fit. Reset on identity changes. Interpolate on a separate party
+  clock with the same sender epoch as P2. A ring holds 16 snapshots.
+  Measure delay from three send gaps and twelve arrival samples (95 to
+  400 ms). A fully grown slot tolerates 120 ms of omissions. A shrinking
+  partner can clear immediately. A stale whole party expires after 2.5 s.
+  Keep a live detached skin awake only while its parent still matches.
   Multiple rigs share a packet when possible. B3 has 918 bytes for
   poses instead of 414. Each slot has its own interpolation clock so
   one delayed partner cannot pause the others. Unseen joints run natively.
@@ -326,7 +361,7 @@ Field Pokémon (PLA 1.1.1)
   and five translations over 135 frames. B1 lacked translation and rounded
   interpolated motion back to bytes. B2 synchronizes the evaluated pose,
   with no raw controller handles or animation clip IDs transmitted.
-  Reject stale updates and use P2 playback time for placement and recall.
+  Reject stale updates and use party playback time for placement and recall.
   In the two-partner replay, Oshawott and Bidoof were both deployed.
   Frames 1610 through 1800 showed both pairs. Bidoof then recalled
   with the trainer call and both ball events returning playback IDs.

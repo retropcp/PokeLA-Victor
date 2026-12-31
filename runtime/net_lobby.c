@@ -91,7 +91,8 @@ enum {
     MSG_WORLD_OUTFIT = 27,  // in-field world sync: plaintext is the sender's 'O1' packet
     MSG_WORLD_STATE = 28,   // in-field world sync: plaintext is the sender's 'S1' packet
     MSG_WORLD_THROW = 29,   // projectile, held item or field party
-    MSG_WORLD_DIRECT = 30   // recipient -> host: direct position packets are arriving from one guest
+    MSG_WORLD_DIRECT = 30,  // recipient -> host: direct position packets are arriving from one guest
+    MSG_PING = 31, MSG_PONG = 32
 };
 
 #define WORLD_REPORT_MS 150
@@ -333,9 +334,41 @@ static struct {
 static struct { uint64_t from; uint16_t len; uint8_t data[NET_WORLD_MAX]; } g_world_q[NET_WORLD_Q];
 static int g_world_q_head, g_world_q_tail;
 static pthread_mutex_t g_world_lock = PTHREAD_MUTEX_INITIALIZER;
-static void world_queue_reset(void) {
+static uint64_t world_uids[NET_LOBBY_MAX_PLAYERS];
+static int world_uid_count;
+
+// The game thread needs only remote IDs for packet negotiation. Leave
+// mutable display names, endpoints and RTT samples on the lobby thread.
+static void publish_world_uids(void) {
     pthread_mutex_lock(&g_world_lock);
-    g_world_q_head = g_world_q_tail = 0;
+    world_uid_count = 0;
+    for (int i = 0; i < g.player_count; ++i)
+        if (!g.players[i].is_self) world_uids[world_uid_count++] = g.players[i].uid;
+    pthread_mutex_unlock(&g_world_lock);
+}
+
+int net_lobby_world_uids(uint64_t *out, int cap) {
+    pthread_mutex_lock(&g_world_lock);
+    int n = world_uid_count;
+    if (n <= cap) memcpy(out, world_uids, n * sizeof *out);
+    pthread_mutex_unlock(&g_world_lock);
+    return n;
+}
+
+// Local measurements survive ordinary roster refreshes. Check the UID before
+// reusing a slot since the host can reorder the list on joins and departures.
+typedef struct {
+    uint64_t uid, sent, heard, replied, forwarded[2][NET_LOBBY_MAX_PLAYERS];
+    int ms;
+    bool pending, relay;
+} LobbyPing;
+static LobbyPing latency[NET_LOBBY_MAX_PLAYERS];
+static uint64_t next_ping;
+static void world_queue_reset(void) {
+    memset(latency, 0, sizeof latency);
+    next_ping = 0;
+    pthread_mutex_lock(&g_world_lock);
+    g_world_q_head = g_world_q_tail = world_uid_count = 0;
     pthread_mutex_unlock(&g_world_lock);
     memset(g.world_count, 0, sizeof g.world_count);
     memset(g.world_window_ms, 0, sizeof g.world_window_ms);
@@ -2203,8 +2236,85 @@ void net_lobby_set_save_verifier(NetSaveVerifierFn fn) { g.verify_fn = fn; }
 void net_lobby_set_skip_trailer_id_check(bool skip) { g.skip_trailer_id_check = skip; }
 void net_lobby_set_save_path(const char *path) { snprintf(g.self_save_path, sizeof g.self_save_path, "%s", path ? path : ""); }
 
+static LobbyPing *ping_slot(int i) {
+    LobbyPing *s = &latency[i];
+    if (s->uid != g.players[i].uid) *s = (LobbyPing){.uid = g.players[i].uid};
+    return s;
+}
+
+// A probe and echo every two seconds per peer. Only the origin measures
+// elapsed time. Try the host after a missed direct probe, then retry direct.
+static void ping_tick(uint64_t t) {
+    if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || t < next_ping) return;
+    next_ping = t + 2000;
+    for (int i = 0; i < g.player_count; ++i) {
+        uint64_t uid = g.players[i].uid;
+        if (!uid || uid == g.instance_id) continue;
+        LobbyPing *s = ping_slot(i);
+        struct sockaddr_in dst = g.host_addr;
+        if (g.state == NET_STATE_HOSTING) {
+            int slot = find_peer_by_uid(uid);
+            if (slot < 0) continue;
+            dst = g.peers[slot].addr;
+        } else if (!g.players[i].is_host) {
+            s->relay = (s->pending && !s->relay) || !peer_endpoint(uid, &dst);
+        }
+        uint8_t msg[24];
+        put_u64(msg, g.instance_id);
+        put_u64(msg+8, uid);
+        put_u64(msg+16, t);
+        s->sent = t;
+        s->pending = true;
+        send_room_plain(MSG_PING, &dst, msg, sizeof msg);
+    }
+}
+
+static void ping_receive(const struct sockaddr_in *from, uint8_t type, const uint8_t *p, uint16_t len, uint64_t t) {
+    uint8_t msg[24];
+    if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || len != 40 + sizeof msg ||
+        !room_plain_unlock(type, p, len, msg, sizeof msg)) return;
+    uint64_t src = get_u64(msg), dst = get_u64(msg+8);
+    if (!src || src == g.instance_id || src == dst) return;
+    int i = 0;
+    while (i < g.player_count && g.players[i].uid != src) ++i;
+    if (i == g.player_count) return;
+    LobbyPing *s = ping_slot(i);
+    if (g.state == NET_STATE_HOSTING) {
+        int slot = find_peer_by_addr(from);
+        if (slot < 0 || !g.peers[slot].authed || g.peers[slot].uid != src) return;
+        if (dst != g.instance_id) {
+            int target = find_peer_by_uid(dst);
+            if (target < 0) return;
+            uint64_t *last = &s->forwarded[type == MSG_PONG][target];
+            if (*last && t - *last < 500) return;
+            *last = t;
+            send_room_plain(type, &g.peers[target].addr, msg, sizeof msg);
+            return;
+        }
+    } else {
+        bool host = from->sin_addr.s_addr == g.host_addr.sin_addr.s_addr && from->sin_port == g.host_addr.sin_port;
+        if (dst != g.instance_id || (!host && !source_is_peer_endpoint(src, from))) return;
+    }
+    if (type == MSG_PING) {
+        if (s->replied && t - s->replied < 500) return;
+        s->replied = t;
+        put_u64(msg, dst);
+        put_u64(msg+8, src);
+        send_room_plain(MSG_PONG, from, msg, sizeof msg);
+    } else if (s->pending && get_u64(msg+16) == s->sent && t - s->sent < 2000) {
+        int sample = (int)(t - s->sent);
+        s->ms = s->heard && t - s->heard < 6500 ? (2*s->ms + sample + 1)/3 : sample;
+        s->heard = t;
+        s->pending = false;
+    }
+}
+
 static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, const uint8_t *p, uint16_t len) {
     uint64_t t = now_ms();
+    if (type == MSG_PING || type == MSG_PONG) {
+        ping_receive(from, type, p, len, t);
+        return;
+    }
 
     if (g.state == NET_STATE_HOSTING) {
         if (type == MSG_REJOIN && len == 40 + 60) {
@@ -3289,6 +3399,7 @@ void net_lobby_tick(void) {
     net_voice_tick();
 
     uint64_t t = now_ms();
+    ping_tick(t);
     // Expire stale discovered lobbies
     for (int i = 0; i < g.discovered_count;) {
         if (t - g.discovered[i].last_seen_ms > NET_LOBBY_TTL_MS) {
@@ -3404,6 +3515,7 @@ void net_lobby_tick(void) {
             set_status("Previous host disconnected. You are now the host.", false);
         }
     }
+    if (g.state == NET_STATE_HOSTING || g.state == NET_STATE_JOINED) publish_world_uids();
 }
 
 void net_lobby_shutdown(void) {
@@ -3767,7 +3879,12 @@ bool net_lobby_is_host(void) { return g.state == NET_STATE_HOSTING && g.is_host;
 
 int net_lobby_get_players(NetLobbyPlayer *out, int cap) {
     int n = g.player_count < cap ? g.player_count : cap;
-    for (int i = 0; i < n; i++) out[i] = g.players[i];
+    uint64_t t = now_ms();
+    for (int i = 0; i < n; i++) {
+        out[i] = g.players[i];
+        const LobbyPing *s = &latency[i];
+        out[i].ping_ms = s->uid == out[i].uid && s->heard && t - s->heard < 6500 ? s->ms : -1;
+    }
     return n;
 }
 

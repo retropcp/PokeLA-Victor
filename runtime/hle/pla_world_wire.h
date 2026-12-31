@@ -88,7 +88,7 @@ static int world_transcode_pose(uint8_t *out, int cap, const uint8_t *in, int n,
 
 // B4 has a six-bit presence mask followed by complete occupied slots,
 // each with its collision size. Empty slots still explicitly mean recall.
-// Keep the same joint budget and round-robin order as B3.
+// C2 peers can budget joints at packed cost and expand into larger scratch storage.
 static int world_transcode_party(uint8_t *out, int cap, const uint8_t *in, int n, bool pack) {
     const int base = WORLD_PARTY3_BYTES;
     if (n < (pack ? base : 11) || cap < (pack ? 11 : base)) return 0;

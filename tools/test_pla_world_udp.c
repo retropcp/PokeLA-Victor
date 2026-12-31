@@ -172,6 +172,40 @@ static void direct_routes(net_sock_t host, net_sock_t guest) {
         assert(!g.peers[1].direct_from[0].until); // stale receipt
         g.peers[1].direct_from[0].until = now_ms() + WORLD_RELAY_TIMEOUT_MS;
     }
+    // Measure a direct peer and a relay-only peer. Each endpoint shares
+    // this test process, so switch the local UID as each socket is pumped.
+    select_side(false, guest);
+    uint64_t ids[3] = {0};
+    publish_world_uids();
+    assert(net_lobby_world_uids(ids, 2) == 3 && !ids[0]);
+    assert(net_lobby_world_uids(ids, 3) == 3 && ids[0] == 1 && ids[1] == 3 && ids[2] == 4);
+    ping_tick(now_ms());
+    assert(latency[0].pending && latency[2].pending && latency[3].pending);
+    select_side(true, host);
+    recv_loop(host, false);
+    select_side(false, fallback);
+    g.instance_id = 4;
+    latency[1].replied = 0; // each simulated recipient has its own echo limiter
+    recv_loop(fallback, false);
+    select_side(true, host);
+    recv_loop(host, false);
+    select_side(false, direct);
+    g.instance_id = 3;
+    latency[1].replied = 0;
+    recv_loop(direct, false);
+    select_side(false, guest);
+    recv_loop(guest, false);
+    NetLobbyPlayer roster[4];
+    assert(net_lobby_get_players(roster, 4) == 4);
+    assert(roster[0].ping_ms >= 0 && roster[2].ping_ms >= 0 && roster[3].ping_ms >= 0);
+    assert(!latency[0].pending && !latency[2].pending && !latency[3].pending);
+    assert(!latency[2].relay && latency[3].relay);
+    g.players[2].uid = 22;
+    net_lobby_get_players(roster, 4);
+    assert(roster[2].ping_ms == -1);
+    world_queue_reset();
+    net_lobby_get_players(roster, 4);
+    assert(roster[0].ping_ms == -1 && roster[3].ping_ms == -1);
     net_close(direct);
     net_close(fallback);
 }

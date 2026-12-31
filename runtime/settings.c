@@ -61,6 +61,7 @@ Settings g_settings = {
     .aniso16 = true,
     .tex_hd = true,
     .screen_filter = 4,       // Hisui Vibrant (Recommended)
+    .mp_name_tags = 2,
     .draw_distance = DRAW_DISTANCE_HIGH,     // High (2.5x)
     .fov = 60,                // 60° (Default)
     .shadow_res = 1,
@@ -371,6 +372,16 @@ void settings_load(void) {
                     if (!strcmp(val, k_draw_distance_keys[i])) g_settings.draw_distance = i;
             }
         }
+        else if (!strcmp(key, "mp_player_range") || !strcmp(key, "mp_partner_range") ||
+                 !strcmp(key, "mp_partner_limit") || !strcmp(key, "mp_name_tags")) {
+            if (val[0] >= '0' && val[0] <= '4' && !val[1]) {
+                int v = val[0] - '0';
+                if (!strcmp(key, "mp_player_range")) g_settings.mp_player_range = v;
+                if (!strcmp(key, "mp_partner_range")) g_settings.mp_partner_range = v;
+                if (!strcmp(key, "mp_partner_limit")) g_settings.mp_partner_limit = v;
+                if (!strcmp(key, "mp_name_tags") && v <= 2) g_settings.mp_name_tags = v;
+            }
+        }
         else if (!strcmp(key, "fov")) {
             int v = atoi(val);
             if (v >= FOV_MIN && v <= FOV_MAX) g_settings.fov = v;
@@ -499,6 +510,8 @@ void settings_save(void) {
     fprintf(f, "draw_distance = %s\n",
             k_draw_distance_keys[g_settings.draw_distance >= 0 && g_settings.draw_distance < N_DRAW_DISTANCES
                                      ? g_settings.draw_distance : DRAW_DISTANCE_HIGH]);
+    fprintf(f, "mp_player_range = %d\nmp_partner_range = %d\nmp_partner_limit = %d\nmp_name_tags = %d\n",
+            g_settings.mp_player_range, g_settings.mp_partner_range, g_settings.mp_partner_limit, g_settings.mp_name_tags);
     fprintf(f, "fov = %d\n", g_settings.fov >= FOV_MIN && g_settings.fov <= FOV_MAX ? g_settings.fov : FOV_DEFAULT);
     bind_settings_save(f);
     fprintf(f, "rando_seed = %s\n", g_settings.rando_seed);

@@ -8,6 +8,7 @@
 
 #include "../hle.h"
 #include "../settings.h"
+#include "pla_world_tags.h"
 
 #define BACKDROP_HASHES 0x71fe31bbf03c3515ull
 
@@ -321,10 +322,29 @@ void widescreen_scene_ubo(const float *u, uint64_t size) {
     // thread's counter is already a frame ahead here, and every room read as "no scene camera" - boxed 16:9)
     extern uint64_t renderer_exec_frame(void);
     uint64_t f = renderer_exec_frame();
-    if (size != 320 || g_vp_frame == f) return;  // (the frame's first scene draw)
+    if (g_vp_frame == f) return;
+    if (!g_game_is_la) {
+        if (size < 48*sizeof(float) || fabsf(fabsf(u[30])-1) > 0.001f ||
+            u[31] != 0 || u[15] != 1 || u[12] != 0 || u[13] != 0 || u[14] != 0) return;
+        float fw = u[44]*u[44]+u[45]*u[45]+u[46]*u[46];
+        if (!(fw > .99f && fw < 1.01f)) return;
+        memcpy(g_vp, u+32, sizeof g_vp);
+        g_vp_frame = f;
+        return;
+    }
+    if (size != 320) return;  // (the frame's first scene draw)
     if (u[12] != 0 || u[13] != 0 || u[14] != 0 || u[15] != 1 || u[30] != -1 || u[31] != 0) return;  // perspective
     memcpy(g_vp, u + 32, sizeof g_vp);
     g_vp_frame = f;
+}
+
+// Both render backends call this from presentation on the scene thread.
+bool pla_tag_camera(float vp[16], float *aspect) {
+    extern uint64_t renderer_exec_frame(void);
+    if (g_game_is_la || renderer_exec_frame() - g_vp_frame > 1 || g_vp_frame == ~0ull) return false;
+    memcpy(vp, g_vp, sizeof g_vp);
+    *aspect = g_wide * (16.f/9.f);
+    return true;
 }
 
 static bool heap_ptr(uint64_t p) { return p >= HEAP_BASE && p + 0x40 <= HEAP_BASE + HEAP_MAX && !(p & 7); }

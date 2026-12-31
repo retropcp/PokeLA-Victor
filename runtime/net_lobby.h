@@ -51,6 +51,7 @@ typedef struct {
     bool mic_muted;       // force-muted (mic-banned) by host until unmuted
     uint32_t addr_ip;     // direct UDP endpoint as observed by the host (0 for the host's own entry / unknown)
     uint16_t direct_port; // host byte order; enables direct peer-to-peer DMs without host relay
+    int ping_ms;          // local RTT estimate, -1 while unavailable
 } NetLobbyPlayer;
 
 typedef struct {
@@ -114,6 +115,8 @@ int  net_lobby_state(void);
 const NetLobbyInfo *net_lobby_active_info(void);   // NULL unless HOSTING or JOINED
 bool net_lobby_is_host(void);
 int  net_lobby_get_players(NetLobbyPlayer *out, int cap);
+// Returns the total peer count. Writes IDs only if the complete list fits.
+int  net_lobby_world_uids(uint64_t *out, int cap);
 bool net_lobby_make_host(int player_idx);
 bool net_lobby_toggle_mic_mute(int player_idx);
 bool net_lobby_is_mic_muted(uint64_t uid);

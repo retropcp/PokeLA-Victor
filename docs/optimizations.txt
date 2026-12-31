@@ -27,6 +27,16 @@ Delivery
   use P2 and B3. A missing announcement can temporarily increase bandwidth.
   Compact encoding resumes once the room is ready. Older hosts continue
   relaying. Update all clients for the full savings.
+* C2 advertises a larger local scratch buffer. When all peers support
+  it, budget each rotation at six bytes including the joint index, using
+  room saved by omitted empty slots as well. The dynamic budget can carry
+  more complete rigs per snapshot. The wire limit remains 1144 game bytes.
+  The game thread reads a cached list of peer IDs for negotiation.
+* Reuse the lobby's trainer names. World tags are positioned and drawn
+  locally. Messages 31 and 32 measure RTT with an authenticated ping
+  and echo every two seconds. Try the host on a missed direct probe.
+  The displayed value averages recent samples and expires after 6.5 s.
+  Up to 70 ms is green, through 150 ms yellow, higher red, unknown grey.
 
 Motion and animation
 --------------------
@@ -40,8 +50,14 @@ Motion and animation
   A six-bit mask identifies occupied slots. Omitted slots mean recalled.
   Include complete descriptors and collision dimensions for occupied slots
   so a late join or a lost recall recovers on the next party snapshot.
-  Keep B3 when it is shorter. Preserve the existing round-robin joint
-  selection, periodic refresh, position accuracy and interpolation clocks.
+  Keep B3 when shorter. Preserve round-robin joint selection, periodic
+  refresh and full position accuracy. Use a 16-entry circular buffer to
+  avoid shifting six joint arrays per queued sample per update.
+* Party animation now advances independently of idle trainer pacing.
+  Use the median of three send gaps and the peak of twelve recent
+  arrival delays to select 95 to 400 ms of buffering. Ease timing changes.
+  Tolerate a short omission of a grown slot without destroying its rig.
+  Explicit shrink, replacement and map changes need no grace period.
 * Nearby movement can update every 16 ms. An empty-handed trainer at rest
   can skip a candidate when the transform, map and gait match, hip changes
   stay within 2 mm per axis and each joint changes by under about 0.77
@@ -51,7 +67,11 @@ Motion and animation
 * The nearest peer on the map still controls the distance band for the
   room. Beyond 28 m use 80 ms, beyond 60 m use 200 ms. Maintain a map
   heartbeat and let the game clip distant scenery. Do not use camera
-  visibility as a reason to remove a peer.
+  visibility as a reason to remove a peer. Parties now continue at the
+  reduced rates beyond 28 m. Nearby parties retain the 33 ms interval.
+  Video settings can limit local trainer and partner draw distance and
+  keep only the nearest 6, 8, 10 or 12 remote partners. These reduce local
+  rendering and model work. They do not control the sender's bandwidth.
 * Native action updates ride the matching nearby pose when they change
   and refresh after 500 ms. Keep pose corrections for rolls, aiming,
   ground contact and party animation. The local and remote model jobs can
@@ -97,7 +117,10 @@ comparable activity. With all direct routes confirmed, each machine sends
 and receives three streams, about 0.70 to 0.74 Mbps each way. Allow up to
 about 0.01 Mbps extra upload per guest for the two route reports and
 0.03 Mbps inbound at the host for all six reports. Each report costs 92
-bytes with IPv4 and UDP. C1 costs 86 bytes per destination every two seconds.
+bytes with IPv4 and UDP. C1 and C2 each cost 86 bytes per destination
+every two seconds. A direct ping and echo cost 100 bytes each including
+IPv4 and UDP. With three peers, periodic capabilities and two-way ping
+add about 4.5 kbps each way per machine. Relaying adds traffic on the host.
 The former nine host uploads would have cost 3.72 to 3.88 Mbps.
 
 These are projections from short replays. With 60 full poses/s, 30 party
@@ -114,13 +137,22 @@ Checks performed
   Maximum measured rotation error was 0.0434 degrees across 50,000 samples.
 * tools/test_pla_world_udp.c uses four local sockets. It checks both arrival
   orders, a failed authentication, a replayed receipt, one-way connectivity,
-  a guest missing an endpoint and relay recovery after expiry.
+  a guest missing an endpoint and relay recovery after expiry. Direct
+  and relayed ping, UID replacement and room reset are covered as well.
+* The playback suite exercises a packed 256-joint rig larger than the
+  old expansion buffer, changing cadence, lost packets, transient empty
+  slots and nearest-party selection across four simulated trainers.
 * The hidden mode 2 replay exercised the compact packets with two angled
   Oran Berry throws, a partner ball, running and a dodge. Tests used a
   scratch save and one game instance at a time. The long, level throw
   logged the flight but did not show a deployed partner in the later
   frame. The close downward throw showed the owner's Speak prompt and
   triggered the remote appearance effect and local Oshawott cry.
+* A later replay used a longer angled throw and rotated the camera.
+  Both Oshawotts remained on screen after the trainer turned. The remote
+  tag followed the body, and names-only mode also worked with FPS off.
+  A test peer has no lobby name or RTT, so it displays Trainer and a grey
+  indicator. Live two-client visibility and Internet jitter need testing.
 
 Remaining opportunities
 -----------------------

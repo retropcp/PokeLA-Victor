@@ -438,28 +438,31 @@ static void rig_sample(RigState *r, const RigState *last, RigActivity *activity)
 typedef struct { unsigned moving, refresh; } RigCursor;
 
 static int rig_encode(uint8_t *b, int cap, unsigned slot, const RigState *r,
-                      RigCursor *cursor, bool allow_partial) {
+                      RigCursor *cursor, bool allow_partial, bool compact) {
+    // Budget in wire bytes. Compact staging must allow 9/6 times cap
+    // because rotations are still full width until the final transcode.
+    int rotation = compact ? 6 : 9, pair = rotation + 7;
     if (cap < 4 || !r->count || r->count > PARTNER_JOINTS || slot >= WORLD_PARTNERS) return 0;
     uint8_t mask[PARTNER_JOINTS] = {0};
     int left = cap - 4;
     int roots = r->count < 4 ? r->count : 4;
-    if (left < roots * 16) return 0;
-    left -= roots * 16;
+    if (left < roots * pair) return 0;
+    left -= roots * pair;
     memset(mask, RIG_ROTATION | RIG_POSITION, roots);
     RigCursor next = *cursor;
     unsigned count = r->count - roots;
     if (count) {
         // A bounded refresh also advances on rigs with continuous motion.
-        for (int j = 0; j < 2 && left >= 16; ++j) {
+        for (int j = 0; j < 2 && left >= pair; ++j) {
             unsigned i = roots + next.refresh++ % count;
             if (mask[i]) break;
             mask[i] = RIG_ROTATION | RIG_POSITION;
-            left -= 16;
+            left -= pair;
         }
         for (unsigned j = 0; j < count; ++j) {
             unsigned i = roots + next.moving % count;
             int flags = r->animated[i] & ~mask[i];
-            int cost = (flags & RIG_POSITION ? 7 : 0) + (flags & RIG_ROTATION ? 9 : 0);
+            int cost = (flags & RIG_POSITION ? 7 : 0) + (flags & RIG_ROTATION ? rotation : 0);
             if (cost > left) {
                 if (!allow_partial) return 0;
                 break; // resume here next time, including high-index feet
@@ -539,6 +542,72 @@ static void rig_continue(RigState *sample, const RigState *last) {
         if (keep & RIG_ROTATION) memcpy(sample->q[i], last->q[i], sizeof sample->q[i]);
         sample->animated[i] |= keep;
     }
+}
+
+// Keep a small sorted selection across trainers. Give a visible model
+// a one-metre margin so near ties do not churn the native model jobs.
+#define WORLD_VIEW_MAX 12
+typedef struct {
+    int n;
+    struct { float rank; int peer, slot; } best[WORLD_VIEW_MAX];
+} PartnerView;
+
+static void world_offer_partner(PartnerView *view, int limit, int peer, int slot, float distance, bool drawn) {
+    if (limit < 1 || limit > WORLD_VIEW_MAX) return;
+    float rank = distance - (drawn ? 1.f : 0.f);
+    int j = view->n;
+    while (j && view->best[j-1].rank > rank) --j;
+    if (j >= limit) return;
+    if (view->n < limit) ++view->n;
+    for (int l = view->n-1; l > j; --l) view->best[l] = view->best[l-1];
+    view->best[j].rank = rank;
+    view->best[j].peer = peer;
+    view->best[j].slot = slot;
+}
+
+// A field model can briefly have no usable transform mid-turn. Hold the
+// previous fully grown slot through a short omission, never through shrink.
+static bool world_hold_partner(const WorldPartner *prev, const WorldPartner *next,
+                               int64_t at, int64_t *missing) {
+    if (next->species || !prev->species || prev->scale < .99f) {
+        *missing = 0;
+        return false;
+    }
+    if (!*missing) *missing = at;
+    return at - *missing < 120;
+}
+
+// Measure party arrival separately from idle trainer pacing. One lost
+// packet should not turn a nearby stream into a distant one, so use
+// the median of three send intervals and a short arrival-jitter window.
+typedef struct {
+    int gap[3], late[12], delay;
+    unsigned index;
+} PartyTiming;
+
+static void party_note_arrival(PartyTiming *timing, int64_t gap, int64_t late) {
+    unsigned i = timing->index++;
+    timing->gap[i%3] = gap > 0 && gap <= 300 ? (int)gap : 0;
+    timing->late[i%12] = late < 0 ? 0 : late > 300 ? 300 : (int)late;
+    int a = timing->gap[0], b = timing->gap[1], c = timing->gap[2];
+    int median = a + b + c - (int)fminf(a,fminf(b,c)) - (int)fmaxf(a,fmaxf(b,c));
+    int jitter = 0;
+    for (int j = 0; j < 12; ++j)
+        if (timing->late[j] > jitter) jitter = timing->late[j];
+    int delay = median + median/2 + 20 + jitter;
+    timing->delay = delay < 95 ? 95 : delay > 400 ? 400 : delay;
+}
+
+// Advance the party on the sender timeline even if idle trainer packets
+// pause. Leave room for one future sample and slew changes in buffer depth.
+static int64_t party_draw_time(int64_t target, int64_t latest, int64_t last, int64_t dt) {
+    if (target > latest) target = latest;
+    if (!last || dt >= 500 || target - last > 500) return target;
+    if (dt <= 0 || latest <= last) return last;
+    int64_t slack = (dt + 7)/8;
+    if (target > last + dt + slack) target = last + dt + slack;
+    if (target < last + dt - slack) target = last + dt - slack;
+    return target > latest ? latest : target;
 }
 
 // Each rig has its own sample cadence. A late sample for one member
