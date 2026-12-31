@@ -124,6 +124,15 @@ Packets and animation
   allow 100 packets/s per peer including bursts. The guest checks duplicates
   before charging that budget. The maximum plaintext is 1144 bytes,
   leaving 56 bytes for framing within a 1200-byte UDP payload.
+* Guests send directly to published endpoints. Message 30 is an authenticated
+  receipt to the host for one direction of a guest pair. After a direct
+  position arrives, stop forwarding that source to that recipient for
+  500 ms. Refresh at most once per 150 ms. A relay arriving first can
+  still be followed by a valid direct receipt without duplicate playback.
+* C1 advertises P3/B4 support every two seconds. Require a recent C1 from
+  every other room member. Otherwise use P2/B3. P3 stores 74 rotations at
+  five bytes each. B4 compacts the occupied field slots and rig rotations.
+  Expand to the original layouts before interpolation and action handling.
 * P2 uses the original 33 bytes (seq, sender ms, XYZ, yaw, speed, body, area)
   plus optional float move_front at byte 33. The sender samples the player's
   real ANIM_SET_FLOAT. A 33-byte packet falls back to the speed curve.
@@ -132,15 +141,17 @@ Packets and animation
   then hip translation as three signed 16-bit values at 0.1 mm resolution.
   This is the same timestamp as XYZ and yaw. Both players need this build.
   Nearby P2 includes H2 and a u16 held ID (zero for empty). This makes
-  the packet 41 or 640 bytes before the optional S1 record.
+  the packet 41 or 640 bytes before the optional S1 record. A compact
+  full pose with H2 uses 418 bytes.
   O1 holds all 12 item hashes (up to 101 bytes) and repeats every second
   at all distances. On entering close range refresh O1, P2 and S1.
 * All guests and the host share a room broadcast. The nearest peer on
-  the current map controls the rate. Up to 28 m send full data every
-  16 ms including with deployed partners. Through 60 m send positions
+  the current map controls the rate. Up to 28 m sample every 16 ms.
+  Quiet, empty-handed poses can wait until the first eligible tick at
+  45 ms. Movement, turns, hand changes and S1 bypass this idle rule.
+  Through 60 m send positions
   every 80 ms. Beyond that use a 200 ms heartbeat. Include available
-  poses at this lower rate. This still discovers returning players. No separate
-  destination-specific routing or change to lobby admission.
+  poses at this lower rate. This still discovers returning players.
   S1 holds up to 19 mirrored fields (121 bytes). Append changes to the
   next nearby P2 with the same sample time and repeat after 500 ms.
   This replaces the 90 ms wait with field partners active. Still accept
@@ -182,19 +193,12 @@ World traffic estimates
   UDP, the lobby header and the authenticated envelope. Exclude voice
   chat, other lobby traffic, link headers and any tunnel overhead.
   Gameplay sound assets play locally. T1 costs 174 bytes per copy.
-* In the three-partner portions of the crowd2 and owner captures,
-  excluding offline H1, one outbound stream used 0.413 and 0.432 Mbps
-  over 5.52 and 5.11 s. P2 ran at 41-43 Hz and B3 at 22 Hz rounded.
-  At 60 P2/s and 30 B3/s using 640 and 930 bytes of game data, plus
-  two state refreshes and one outfit per second, allow about 0.59 Mbps.
-  A busy 60 Hz example with 761-byte P2, full B3 and two throws per
-  second reaches 0.70 Mbps. Nearby idle trainers still send full poses.
-* With N total trainers and all direct paths active, each guest uploads
-  N-1 copies. The host uploads (N-1)^2 copies including guest relays.
-  Guests download 2N-3 copies, including duplicates, and the host
-  downloads N-1. This models the current send and relay loops, not a
-  measured four-machine WAN session. A future direct-path acknowledgement
-  could suppress redundant relays per destination while keeping fallback.
+* Replayed the three-partner sections of crowd2 and owner through the
+  compact codecs and idle filter. One stream went from 0.413 to 0.234
+  and from 0.431 to 0.246 Mbps. With N trainers and confirmed direct
+  paths, each sends and receives N-1 streams. Previously the host
+  uploaded (N-1)^2 copies. See optimizations.txt for assumptions,
+  control traffic, tests and follow-up work.
 
 Held and thrown items (current implementation, PLA 1.1.1)
 ---------------------------------------------------------
@@ -425,7 +429,11 @@ Verification and remaining work
     build/test_pla_world_udp.exe
   Passed playback, wrapping, jitter, gap, outfit and fade checks. The UDP
   fixture sent encrypted position, maximum-size outfit and animation bursts
-  plus H1, T1, both B1 sizes and full-size P2/B2 in both directions over localhost.
+  plus H1, T1, both B1 sizes, P2/B2, C1, P3 and B4 over localhost.
+  Four UDP endpoints exercised direct-first and relay-first arrival,
+  corrupted direct packets, receipt replay, one-way routing, missing
+  endpoints and expiry. Mode 2 replayed two Oran Berry throws and an
+  Oshawott launch through the compact formats.
   It does not exercise lobby admission. A separate synthetic test with
   40-100 ms one-way delay, reordering and 5% loss exercised constant-speed
   movement for eight seconds. This cannot predict a particular WAN route.

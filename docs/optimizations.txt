@@ -1,0 +1,141 @@
+PLA multiplayer optimizations
+=============================
+
+Scope
+-----
+Each player supplies their own trainer, items and deployed party. The host
+still plays, manages membership and provides a fallback when a peer cannot
+reach another peer directly. Wild spawns and boss fights remain future work
+in sections 1 and 3 of coop-gameplay-todo.txt.
+
+Delivery
+--------
+* Use the existing UDP endpoints published by the lobby. A guest sends one
+  copy to each known guest endpoint and one to the host as a player.
+* Start with relay coverage. When guest B authenticates a position packet
+  directly from guest A, B sends an encrypted receipt to the host. The host
+  checks the reporting endpoint, membership, recipient ID and replay history.
+  Only A to B stops being relayed. B to A needs its own confirmation.
+* A receipt covers all world messages on that path. Refresh at most once
+  per 150 ms per source. After 500 ms without confirmation the host resumes
+  forwarding. A direct copy arriving after its relay can still establish
+  the route. The game sees the packet once in either arrival order.
+* The report uses message 30, separate from the 100 world packets/s budget.
+  Voice, chat, lobby admission and save verification retain their own paths.
+* Periodic C1 announcements advertise both compact formats. Every sender
+  checks all other roster entries for a C1 within six seconds. Until then,
+  use P2 and B3. A missing announcement can temporarily increase bandwidth.
+  Compact encoding resumes once the room is ready. Older hosts continue
+  relaying. Update all clients for the full savings.
+
+Motion and animation
+--------------------
+* P3 stores each of 74 joint rotations in five bytes instead of eight.
+  Omit the largest quaternion component, preserve its index, choose the
+  equivalent sign with that component positive, then encode the other
+  three components in 13, 13 and 12 bits. Reconstruct the unit quaternion
+  before playback. Translation, facing, timestamps, hand and action data
+  retain their original bytes. Each pose decodes without an earlier packet.
+* B4 uses the same rotation encoding for each transmitted partner joint.
+  A six-bit mask identifies occupied slots. Omitted slots mean recalled.
+  Include complete descriptors and collision dimensions for occupied slots
+  so a late join or a lost recall recovers on the next party snapshot.
+  Keep B3 when it is shorter. Preserve the existing round-robin joint
+  selection, periodic refresh, position accuracy and interpolation clocks.
+* Nearby movement can update every 16 ms. An empty-handed trainer at rest
+  can skip a candidate when the transform, map and gait match, hip changes
+  stay within 2 mm per axis and each joint changes by under about 0.77
+  degrees. Compare with the last sent sample. Send on the first eligible
+  tick at or after 45 ms. Changes to the hand, action, position or facing
+  bypass the idle filter. The receiver continues interpolating every frame.
+* The nearest peer on the map still controls the distance band for the
+  room. Beyond 28 m use 80 ms, beyond 60 m use 200 ms. Maintain a map
+  heartbeat and let the game clip distant scenery. Do not use camera
+  visibility as a reason to remove a peer.
+* Native action updates ride the matching nearby pose when they change
+  and refresh after 500 ms. Keep pose corrections for rolls, aiming,
+  ground contact and party animation. The local and remote model jobs can
+  be several frames out of phase even with the same game data.
+
+Throws and sound
+----------------
+* Keep one T1 per throw, 90 bytes before framing. The receiving game uses
+  the supplied origin, rotation and velocity to run native flight. Seed
+  the projectile and trail at the release point. No periodic item position
+  messages are needed. Partner appearance and the post-impact rebound use
+  the existing party snapshots. No second projectile stream is created.
+* Gameplay sound comes from each installation. Optional voice chat carries
+  microphone audio separately.
+
+Packet and bandwidth checks
+---------------------------
+Game payload sizes in bytes, before the 84 bytes of IPv4, UDP, lobby and
+authenticated world framing. The UDP payload limit remains 1200 bytes.
+
+  Record                                Previous    Compact
+  Trainer pose and hand                      640        418
+  Same with all 19 action fields             761        539
+  Empty party                                226         11
+  Three partners before joint records        226        119
+  Partner rotation with its joint index        9          6
+  Item release                                90         90
+
+Offline replay of recorded sender packets, one copy including framing,
+excluding the test-only H1 and separate route/capability reports. Group
+records by the current number of deployed partners, run the idle filter
+and compact encoders at the recorded timestamps, and count retained bytes.
+The compact results assume negotiation has completed.
+
+  Capture                  Duration    Old Mbps   New Mbps   Poses sent
+  crowd2, three partners     5.524 s      0.413      0.234    224 -> 148
+  owner, three partners      5.114 s      0.431      0.246    222 -> 152
+  crowd2, complete          42.815 s      0.366      0.212
+  owner, complete           40.344 s      0.367      0.212
+
+Example with four nearby trainers, three deployed partners each and
+comparable activity. With all direct routes confirmed, each machine sends
+and receives three streams, about 0.70 to 0.74 Mbps each way. Allow up to
+about 0.01 Mbps extra upload per guest for the two route reports and
+0.03 Mbps inbound at the host for all six reports. Each report costs 92
+bytes with IPv4 and UDP. C1 costs 86 bytes per destination every two seconds.
+The former nine host uploads would have cost 3.72 to 3.88 Mbps.
+
+These are projections from short replays. With 60 full poses/s, 30 party
+updates/s averaging 700 game bytes, two full action suffixes, one full
+outfit and two throws per second, three copies cost about 1.31 Mbps up
+per player. Actual party packet sizes depend on rig activity. A missing
+direct path adds one stream to host upload. Excludes voice, other lobby
+messages, local link framing and VPN overhead.
+
+Checks performed
+----------------
+* tools/test_pla_world.c tests malformed lengths, slot 5 and joint 255,
+  empty parties, ordered actions, idle exceptions and playback under jitter.
+  Maximum measured rotation error was 0.0434 degrees across 50,000 samples.
+* tools/test_pla_world_udp.c uses four local sockets. It checks both arrival
+  orders, a failed authentication, a replayed receipt, one-way connectivity,
+  a guest missing an endpoint and relay recovery after expiry.
+* The hidden mode 2 replay exercised the compact packets with two angled
+  Oran Berry throws, a partner ball, running and a dodge. Tests used a
+  scratch save and one game instance at a time. The long, level throw
+  logged the flight but did not show a deployed partner in the later
+  frame. The close downward throw showed the owner's Speak prompt and
+  triggered the remote appearance effect and local Oshawott cry.
+
+Remaining opportunities
+-----------------------
+1. Measure delivered bytes, loss, latency and animation timing on four
+   independent machines. Include asymmetric NAT, a path failing mid-throw,
+   mixed versions, reconnects and host migration. A short outage can lose
+   a one-shot event before relay coverage returns. Evaluate event IDs and
+   selective retries without replaying a throw or sound twice.
+2. Schedule distance bands per destination. Mixed near and distant groups
+   currently inherit the nearest peer's rate. Retain a low-rate map
+   heartbeat and immediate refresh when a player returns.
+3. Identify native clip, phase, playback speed, blend and transition data.
+   Compare the actual wrist and foot transforms against roll, aim and
+   terrain replays before dropping joint corrections. Keep fallback poses
+   for rigs or actions whose native playback does not match.
+4. Test caching unchanged party descriptors by generation with a bounded
+   refresh and recovery for loss and late join. Measure per-species rig
+   traffic before changing the update budget.

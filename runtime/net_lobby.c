@@ -90,8 +90,12 @@ enum {
     MSG_WORLD_POS   = 26,   // in-field world sync: plaintext is the sender's 'P2' packet (hle/pla_world.c)
     MSG_WORLD_OUTFIT = 27,  // in-field world sync: plaintext is the sender's 'O1' packet
     MSG_WORLD_STATE = 28,   // in-field world sync: plaintext is the sender's 'S1' packet
-    MSG_WORLD_THROW = 29    // in-field world sync: plaintext is the sender's T1 projectile, H1 held item or B1 field party
+    MSG_WORLD_THROW = 29,   // projectile, held item or field party
+    MSG_WORLD_DIRECT = 30   // recipient -> host: direct position packets are arriving from one guest
 };
+
+#define WORLD_REPORT_MS 150
+#define WORLD_RELAY_TIMEOUT_MS 500
 
 enum {
     ERR_PASSWORD = 1,
@@ -139,6 +143,11 @@ typedef struct {
     uint32_t world_count;
     uint64_t world_rx_ring[128];
     uint32_t world_rx_idx;
+    // A route belongs to one source -> recipient pair. A guest may be
+    // reachable in one direction only, and peer slots can be recycled.
+    struct { uint64_t uid, until; } direct_from[NET_LOBBY_MAX_PLAYERS];
+    uint64_t report_ring[128];
+    uint32_t report_idx;
 } HostPeer;
 
 typedef struct {
@@ -297,6 +306,8 @@ static struct {
     uint64_t voice_last_ms[NET_LOBBY_MAX_PLAYERS];
     uint64_t world_rx_ring[256];
     uint32_t world_rx_idx;
+    uint64_t world_relay_first[256];
+    uint64_t world_report_ms[NET_LOBBY_MAX_PLAYERS];
     uint64_t world_window_ms[NET_LOBBY_MAX_PLAYERS];
     uint32_t world_count[NET_LOBBY_MAX_PLAYERS];
     int self_gender;  // (-1 unknown, else KMyStatus byte from the last snapshot build)
@@ -328,6 +339,8 @@ static void world_queue_reset(void) {
     pthread_mutex_unlock(&g_world_lock);
     memset(g.world_count, 0, sizeof g.world_count);
     memset(g.world_window_ms, 0, sizeof g.world_window_ms);
+    memset(g.world_report_ms, 0, sizeof g.world_report_ms);
+    memset(g.world_relay_first, 0, sizeof g.world_relay_first);
 }
 
 static void world_queue_push(uint64_t from, const uint8_t *data, uint16_t len) {
@@ -2241,6 +2254,9 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
                 send_room_plain(MSG_REVERIFY_REQ, &hp->addr, hp->auth_nonce, 32);
             } else {
                 // Known peer reconnecting (address change): keep this host session's verification status.
+                memset(hp->direct_from, 0, sizeof hp->direct_from);
+                for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; ++i)
+                    g.peers[i].direct_from[slot].until = 0;
                 hp->addr = *from;
                 hp->last_seen_ms = t;
                 memcpy(hp->dm_pk, plain + 28, 32);
@@ -2411,6 +2427,22 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             return;
         }
         if (!hp->authed) return;
+
+        if (type == MSG_WORLD_DIRECT) {
+            if (g.active.type == 2 || len != 40 + 16) return;
+            uint8_t report[16];
+            uint64_t rh = replay_hash(p, type, hp->uid);
+            if (replay_has(hp->report_ring, 128, rh) ||
+                !room_plain_unlock(type, p, len, report, sizeof report) ||
+                get_u64(report) != hp->uid) return;
+            uint64_t source = get_u64(report + 8);
+            int src = find_peer_by_uid(source);
+            if (src < 0 || src == slot) return;
+            replay_add(hp->report_ring, 128, &hp->report_idx, rh);
+            hp->direct_from[src].uid = source;
+            hp->direct_from[src].until = t + WORLD_RELAY_TIMEOUT_MS;
+            return;
+        }
 
         if (type == MSG_HEARTBEAT) {
             uint8_t plain[12];
@@ -2583,6 +2615,8 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (!net_lobby_is_blocked(src_uid)) world_queue_push(src_uid, plain, (uint16_t)ct_len);
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {  // (relay verified bytes to the other peers)
                 if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
+                if (g.peers[i].direct_from[slot].uid == src_uid &&
+                    t < g.peers[i].direct_from[slot].until) continue;
                 send_pkt(g.direct_sock, &g.peers[i].addr, type, p, len);
             }
             return;
@@ -3004,14 +3038,25 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             for (int i = 0; i < g.player_count; i++) if (g.players[i].uid == src_uid) { wi = i; break; }
             if (wi < 0) return;
             uint64_t wrh = replay_hash(p + 8, type, src_uid);
-            if (replay_has(g.world_rx_ring, 256, wrh)) return;
+            // If the relay wins the race, still authenticate the later
+            // direct copy once for route discovery. Never enqueue it twice.
+            bool report = !from_host && type == MSG_WORLD_POS &&
+                (!g.world_report_ms[wi] || t - g.world_report_ms[wi] >= WORLD_REPORT_MS);
+            int duplicate = -1;
+            for (int j = 0; j < 256; ++j) {
+                if (g.world_rx_ring[j] != wrh) continue;
+                if (!report || !g.world_relay_first[j] ||
+                    t - g.world_relay_first[j] >= WORLD_RELAY_TIMEOUT_MS) return;
+                duplicate = j;
+                break;
+            }
             // A single tick can send position, clothing and actions together. Bound the
             // rate per second like the host, allowing bursts and ignoring relay duplicates.
             if (t - g.world_window_ms[wi] >= 1000) {
                 g.world_window_ms[wi] = t;
                 g.world_count[wi] = 0;
             }
-            if (++g.world_count[wi] > 100) return;
+            if (duplicate < 0 && ++g.world_count[wi] > 100) return;
             uint8_t ad[15];
             memcpy(ad, g.active.id, 6);
             ad[6] = type;
@@ -3019,6 +3064,18 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             uint8_t plain[NET_WORLD_MAX];
             size_t ct_len = len - 48;
             if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0) {
+                if (report && ct_len >= 33 && plain[0] == 'P' && (plain[1] == '2' || plain[1] == '3')) {
+                    uint8_t receipt[16];
+                    put_u64(receipt, g.instance_id);
+                    put_u64(receipt + 8, src_uid);
+                    send_room_plain(MSG_WORLD_DIRECT, &g.host_addr, receipt, sizeof receipt);
+                    g.world_report_ms[wi] = t;
+                }
+                if (duplicate >= 0) {
+                    g.world_relay_first[duplicate] = 0;
+                    return;
+                }
+                g.world_relay_first[g.world_rx_idx % 256] = from_host && type == MSG_WORLD_POS ? t : 0;
                 replay_add(g.world_rx_ring, 256, &g.world_rx_idx, wrh);
                 world_queue_push(src_uid, plain, (uint16_t)ct_len);
             }
@@ -3995,7 +4052,7 @@ void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {
 
 // In-field world sync (hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state, 3 = throw/held item/field party.
 // Guests send direct to STATE-published peer endpoints when known, and always to the host
-// (who is also a player, and relays verified packets to everyone else).
+// as a player. The host forwards to recipients without a fresh direct receipt.
 bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
     if ((unsigned)kind > 3 || !data || len <= 0 || len > NET_WORLD_MAX) return false;
     if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || g.active.type == 2) return false;

@@ -28,7 +28,7 @@
 #include "../hle.h"
 #include "../net_lobby.h"
 #include "../rt.h"
-#include "pla_world_sync.h"
+#include "pla_world_wire.h"
 
 void rt_register_fnhook_at(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
 void rt_call_original(Cpu *c, uint64_t addr);
@@ -776,7 +776,7 @@ typedef struct {
 #define CONTACT_IN  5.0f
 #define CONTACT_OUT 7.0f
 typedef struct {
-    uint64_t id, heard_ns, retry_ns;
+    uint64_t id, heard_ns, retry_ns, compact_ns;
     int gender, own;
     bool have, has_seq, has_outfit;
     bool area_ok;
@@ -817,7 +817,7 @@ typedef struct {
 } Peer;
 static Peer g_peers[MAXPEER];
 
-static bool sending_partners, send_details;
+static bool sending_partners, send_details, send_compact;
 
 static void peer_let_go(Cpu *c, Peer *p, const char *why) {
     throw_peer_release(c, (int)(p - g_peers));
@@ -906,8 +906,19 @@ static void receive_state(uint64_t from, const uint8_t *b, int n, uint64_t now) 
 
 static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64_t now, uint32_t area) {
     uint64_t ms = now / 1000000ull;
+    if (n == 2 && b[0] == 'C' && b[1] == '1') {
+        Peer *p = peer_for(from, now);
+        if (p) p->compact_ns = now;
+        return;
+    }
+    uint8_t expanded[NET_WORLD_MAX];
+    if (n >= 2 && b[0] == 'P' && b[1] == '3') {
+        n = world_transcode_pose(expanded, sizeof expanded, b, n, false);
+        if (!n) return;
+        b = expanded;
+    }
     if (n >= 2 && ((b[1] == '1' && (b[0] == 'T' || b[0] == 'H' || b[0] == 'B')) ||
-                   (b[0] == 'B' && (b[1] == '2' || b[1] == '3')))) {
+                   (b[0] == 'B' && (b[1] == '2' || b[1] == '3' || b[1] == '4')))) {
         throw_incoming_pkt(from, b, n, area);
         return;
     }
@@ -1021,9 +1032,30 @@ static int test_outfit(uint8_t *buf, int n, int i) {
     return encode_outfit(buf, fit, 0);
 }
 
+// Broadcast one format the whole room can read, including guests whose
+// traffic needs relay. New members start with legacy snapshots.
+static bool room_supports_compact(uint64_t now) {
+    NetLobbyPlayer players[MAXPEER + 2];
+    int count = net_lobby_get_players(players, MAXPEER + 2);
+    if (count < 2 || count > MAXPEER + 1) return false;
+    for (int i = 0; i < count; ++i) {
+        if (players[i].is_self) continue;
+        int k = 0;
+        while (k < MAXPEER && (!g_peers[k].have || g_peers[k].id != players[i].uid)) ++k;
+        if (k == MAXPEER || !g_peers[k].compact_ns || now - g_peers[k].compact_ns > 6000000000ull)
+            return false;
+    }
+    return true;
+}
+
 // Offline loopback: 2 follows beside us, 3 exercises four different rigs,
 // 4 moves a peer across the player's path and stops it for collision tests.
 static void send_world(Cpu *c, int mode, int kind, const uint8_t *data, int n, uint64_t now, uint32_t area) {
+    uint8_t compact[NET_WORLD_MAX];
+    if (!kind && send_compact && n >= WORLD_POSE_BYTES) {
+        int bytes = world_transcode_pose(compact, sizeof compact, data, n, true);
+        if (bytes) data = compact, n = bytes;
+    }
     if (!mode) {
         net_lobby_send_world(kind, data, n);
         return;
@@ -1067,7 +1099,9 @@ static void send_world(Cpu *c, int mode, int kind, const uint8_t *data, int n, u
 // Per-frame (camera update): send ours, hear theirs, draw them a little in their past.
 static void world_net_tick(Cpu *c) {
     static uint16_t seq;
-    static uint64_t sent_ms, outfit_ms, st_ms, level;
+    static uint64_t sent_ms, outfit_ms, st_ms, level, capability_ms;
+    static uint8_t last_pose[WORLD_POSE_BYTES + WORLD_HAND_BYTES];
+    static int last_pose_n;
     static char room[6];
     static uint64_t sent_outfit[12];
     static float last_me[3], my_speed;
@@ -1085,7 +1119,8 @@ static void world_net_tick(Cpu *c) {
         world_disconnect(c);
         memcpy(room, id, 6);
         level = g_level;
-        last_me_ns = sent_ms = st_ms = outfit_ms = 0;
+        last_me_ns = sent_ms = st_ms = outfit_ms = capability_ms = 0;
+        last_pose_n = 0;
         my_speed = 0;
         g_connected = true;
     }
@@ -1139,13 +1174,17 @@ static void world_net_tick(Cpu *c) {
     bool nearby = interval == 16;
     if (nearby && !send_details) sent_ms = outfit_ms = st_ms = 0;
     send_details = nearby;
+    if (in_lobby && (!capability_ms || ms - capability_ms >= 2000)) {
+        static const uint8_t capability[] = {'C','1'};
+        net_lobby_send_world(2, capability, sizeof capability);
+        capability_ms = ms;
+    }
+    send_compact = mode ? mode == 2 : room_supports_compact(now);
     if (me_ok && ms - sent_ms >= interval) {
-        sent_ms = ms;
         uint8_t b[WORLD_POSE_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES] = {'P', '2'};
         uint32_t m32 = (uint32_t)ms;
         float v[5] = {pos[0], pos[1], pos[2], yaw, my_speed};
-        seq++;
-        memcpy(b + 2, &seq, 2), memcpy(b + 4, &m32, 4), memcpy(b + 8, v, 20);
+        memcpy(b + 4, &m32, 4), memcpy(b + 8, v, 20);
         b[28] = pla_world_gender() > 0;
         memcpy(b + 29, &area, 4);
         float gait = g_player_gait;
@@ -1192,7 +1231,15 @@ static void world_net_tick(Cpu *c) {
                 st_ms = ms;
             }
         }
-        send_world(c, mode, 0, b, len, now, area);
+        if (!nearby || !ordered || !sent_ms || my_speed > 0.05f ||
+            !world_defer_pose(last_pose, last_pose_n, b, len, ms - sent_ms)) {
+            sent_ms = ms;
+            seq++;
+            memcpy(b+2, &seq, 2);
+            last_pose_n = len;
+            if (len == sizeof last_pose) memcpy(last_pose, b, sizeof last_pose);
+            send_world(c, mode, 0, b, len, now, area);
+        }
     }
     if (me_ok) {  // ('O1': on change, and every second for who joined since)
         uint64_t mine[12];
@@ -1867,8 +1914,12 @@ static int partner_send(int mode, uint32_t area, uint64_t ms, PartnerContact *lo
         n += bytes;
     }
     pthread_mutex_unlock(&throw_lock);
-    if (!mode) net_lobby_send_world(3, b, n);
-    else throw_incoming_pkt(1, b, n, area);
+    uint8_t compact[NET_WORLD_MAX];
+    int bytes = send_compact ? world_transcode_party(compact, sizeof compact, b, n, true) : 0;
+    const uint8_t *packet = b;
+    if (bytes && bytes < n) packet = compact, n = bytes;
+    if (!mode) net_lobby_send_world(3, packet, n);
+    else throw_incoming_pkt(1, packet, n, area);
     return count;
 }
 
@@ -2138,6 +2189,12 @@ static void throw_incoming_pkt(uint64_t from, const uint8_t *b, int n, uint32_t 
     // so a release doesn't run ahead of the interpolated throwing arm.
     int64_t at = p->play.snap[p->play.n_snap - 1].ms;
     if (b[0] == 'B') {
+        uint8_t expanded[NET_WORLD_MAX];
+        if (b[1] == '4') {
+            n = world_transcode_party(expanded, sizeof expanded, b, n, false);
+            if (!n) return;
+            b = expanded;
+        }
         PartnerUpdate update = {0};
         uint32_t stamp;
         int base = WORLD_PARTNER_BYTES;

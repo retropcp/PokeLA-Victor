@@ -139,8 +139,8 @@ bool net_lobby_send_dm(uint64_t peer_uid, const char *text);
 int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
 
 #define NET_WORLD_MAX 1144  // 1200-byte UDP payload including 8-byte header and 48-byte envelope
-// In-field world sync (runtime/hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state.
-// P2P direct when endpoints are known (STATE), host relays otherwise; disabled in Trade lobbies.
+// Field sync kinds: 0 position, 1 outfit, 2 action/capability, 3 throw/party.
+// Peers send directly to published endpoints. Relay until direct delivery is confirmed.
 bool net_lobby_send_world(int kind, const uint8_t *data, int len);
 int  net_lobby_self_gender(void);  // (-1 unknown, else 0/1 from KMyStatus in the last snapshot build)
 int  net_lobby_recv_world(uint64_t *from, uint8_t *buf, int cap);

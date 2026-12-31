@@ -30,14 +30,16 @@ static void select_side(bool host, net_sock_t sock) {
 }
 
 static void burst(bool host, net_sock_t src, net_sock_t dst) {
-    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3, 0, 3, 3, 3, 0, 3};
-    static const int sizes[] = {636, 101, 121, 90, 10, 202, 636, 640, 640, 226, 640, 761, NET_WORLD_MAX};
+    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3, 0, 3, 3, 3, 0, 3, 2, 0, 0, 3};
+    static const int sizes[] = {636, 101, 121, 90, 10, 202, 636, 640, 640, 226, 640, 761, NET_WORLD_MAX,
+                                2, 418, 539, 11};
     enum { COUNT = sizeof kinds / sizeof kinds[0] };
     uint8_t data[COUNT][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}, {'T','1'}, {'H','1'}, {'B','1'}, {'B','1'},
-                                          {'P','2'}, {'B','2'}, {'B','3'}, {'B','3'}, {'P','2'}, {'B','3'}};
+                                          {'P','2'}, {'B','2'}, {'B','3'}, {'B','3'}, {'P','2'}, {'B','3'},
+                                          {'C','1'}, {'P','3'}, {'P','3'}, {'B','4'}};
     select_side(host, src);
     for (int i = 0; i < COUNT; i++) {
-        data[i][sizes[i]-1] = 42 + i;
+        if (sizes[i] > 2) data[i][sizes[i]-1] = 42 + i;
         assert(net_lobby_send_world(kinds[i], data[i], sizes[i]));
     }
     assert(!net_lobby_send_world(4, data[0], 2));
@@ -90,6 +92,90 @@ static void item_pairs(bool host, net_sock_t src, net_sock_t dst) {
     }
 }
 
+static int packet(net_sock_t sock, uint8_t *buf, struct sockaddr_in *from) {
+    socklen_t flen = sizeof *from;
+    for (uint64_t start = now_ms(); now_ms() - start < 500;) {
+        int n = recvfrom(sock, (char *)buf, NET_MAX_PKT, 0, (struct sockaddr *)from, &flen);
+        if (n >= 8) return n;
+    }
+    assert(false);
+    return 0;
+}
+
+// Four UDP endpoints. Guest 2 reaches guest 3 directly, while guest 4
+// has no published endpoint and must keep receiving the host's relay.
+static void direct_routes(net_sock_t host, net_sock_t guest) {
+    net_sock_t direct = loopback(&g.peers[1].addr);
+    net_sock_t fallback = loopback(&g.peers[2].addr);
+    for (int i = 0; i < 3; ++i) {
+        HostPeer *hp = &g.peers[i];
+        hp->active = hp->authed = true;
+        hp->uid = 2+i;
+        g.players[i+1].uid = hp->uid;
+        if (i == 2) continue;
+        g.players[i+1].addr_ip = hp->addr.sin_addr.s_addr;
+        g.players[i+1].direct_port = ntohs(hp->addr.sin_port);
+    }
+    g.player_count = 4;
+    g.players[1].is_self = true;
+    uint8_t pos[41] = {'P','2'}, buf[NET_MAX_PKT], relay[NET_MAX_PKT];
+    struct sockaddr_in src, via;
+    for (int step = 0; step < 3; ++step) {
+        select_side(false, guest);
+        pos[2] = step;
+        assert(net_lobby_send_world(0, pos, sizeof pos));
+        select_side(true, host);
+        recv_loop(host, false);
+        assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof pos);
+        assert(packet(fallback, buf, &via) == 56 + sizeof pos && via.sin_port == g.host_addr.sin_port);
+        assert(packet(direct, buf, &src) == 56 + sizeof pos && src.sin_port == g.peers[0].addr.sin_port);
+        if (step == 1) {
+            // With the confirmed route there must be no second datagram.
+            socklen_t flen = sizeof via;
+            assert(recvfrom(direct, (char *)relay, sizeof relay, 0, (struct sockaddr *)&via, &flen) < 0);
+            g.peers[1].direct_from[0].until = now_ms(); // simulate timeout
+            continue;
+        }
+        assert(packet(direct, relay, &via) == 56 + sizeof pos && via.sin_port == g.host_addr.sin_port);
+        select_side(false, direct);
+        g.instance_id = 3;
+        if (step == 2) {
+            // The route expired. Now let the direct copy win the race.
+            g.world_report_ms[1] = 0;
+            handle_direct_pkt(&src, buf[5], buf+8, get_u16(buf+6));
+            handle_direct_pkt(&via, relay[5], relay+8, get_u16(relay+6));
+            assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof pos);
+            assert(!net_lobby_recv_world(NULL, buf, sizeof buf));
+            select_side(true, host);
+            recv_loop(host, false);
+            assert(g.peers[1].direct_from[0].until > now_ms());
+            break;
+        }
+        // Deliver the authenticated relay first. A corrupt direct copy
+        // must neither confirm the path nor consume another queue entry.
+        handle_direct_pkt(&via, relay[5], relay+8, get_u16(relay+6));
+        buf[40] ^= 1;
+        handle_direct_pkt(&src, buf[5], buf+8, get_u16(buf+6));
+        assert(!g.world_report_ms[1]);
+        buf[40] ^= 1;
+        handle_direct_pkt(&src, buf[5], buf+8, get_u16(buf+6));
+        assert(g.world_report_ms[1]);
+        assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof pos);
+        assert(!net_lobby_recv_world(NULL, buf, sizeof buf));
+        select_side(true, host);
+        assert(packet(host, buf, &src) == 64 && buf[5] == MSG_WORLD_DIRECT);
+        handle_direct_pkt(&src, buf[5], buf+8, 56);
+        assert(g.peers[1].direct_from[0].until > now_ms());
+        assert(!g.peers[0].direct_from[1].until && !g.peers[2].direct_from[0].until);
+        g.peers[1].direct_from[0].until = 0;
+        handle_direct_pkt(&src, buf[5], buf+8, 56);
+        assert(!g.peers[1].direct_from[0].until); // stale receipt
+        g.peers[1].direct_from[0].until = now_ms() + WORLD_RELAY_TIMEOUT_MS;
+    }
+    net_close(direct);
+    net_close(fallback);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -108,6 +194,7 @@ int main(void) {
     burst(false, guest, host);
     item_pairs(true, host, guest);
     item_pairs(false, guest, host);
+    direct_routes(host, guest);
     uint8_t data[] = {'P','2'};
     g.active.type = 2;
     assert(!net_lobby_send_world(0, data, sizeof data));

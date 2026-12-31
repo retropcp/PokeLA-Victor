@@ -1,7 +1,7 @@
 // cc -std=c11 -Wall -Wextra tools/test_pla_world.c -lm -o build/test_pla_world
 #include <assert.h>
 #include <stdio.h>
-#include "../runtime/hle/pla_world_sync.h"
+#include "../runtime/hle/pla_world_wire.h"
 
 static void test_wrap_and_turn(void) {
     Playback p = {0};
@@ -470,7 +470,89 @@ static void test_partners(void) {
     assert(world_partners_decode(got, &stamp, b, sizeof b, 42) && !got[0].species);
 }
 
+static void test_compact(void) {
+    // All largest-component choices, signs and close ties. Compare the
+    // shorter arc so rotations q and -q remain equivalent.
+    uint32_t seed = 45;
+    double worst = 0;
+    for (int sample = 0; sample < 50000; ++sample) {
+        double d[4], norm = 0;
+        for (int j = 0; j < 4; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            d[j] = sample ? (int32_t)seed : 1;
+            norm += d[j]*d[j];
+        }
+        int16_t q[4], restored[4];
+        for (int j = 0; j < 4; ++j) q[j] = (int16_t)lround(d[j]*32767 / sqrt(norm));
+        uint8_t wire[5];
+        world_pack_rotation(wire, (const uint8_t *)q);
+        assert(world_unpack_rotation((uint8_t *)restored, wire));
+        double dot = 0, a = 0, b = 0;
+        for (int j = 0; j < 4; ++j) {
+            dot += q[j]*restored[j];
+            a += q[j]*q[j];
+            b += restored[j]*restored[j];
+        }
+        double angle = 2 * acos(fmin(1, fabs(dot)/sqrt(a*b))) * 57.295779513;
+        if (angle > worst) worst = angle;
+    }
+    printf("Rotation round-trip: maximum %.4f degrees over 50000 samples\n", worst);
+    assert(worst < 0.060);
+    uint8_t b[1144] = {'P','2'}, wire[1144], out[1144];
+    b[37] = 1;
+    int16_t one = 32767;
+    for (int i = 0; i < BODY_JOINTS; ++i) memcpy(b+38+8*i+6, &one, 2);
+    b[WORLD_POSE_BYTES-2] = 15;
+    memcpy(b+WORLD_POSE_BYTES, "H2", 2);
+    int n = WORLD_POSE_BYTES + WORLD_HAND_BYTES;
+    memcpy(out, b, n);
+    assert(world_defer_pose(out, n, b, n, 32));
+    assert(!world_defer_pose(out, n, b, n, 45));
+    b[38] = 240;
+    assert(!world_defer_pose(out, n, b, n, 16));
+    b[38] = 0;
+    b[20] = 1;
+    assert(!world_defer_pose(out, n, b, n, 16));
+    b[n-2] = 155;
+    assert(!world_defer_pose(b, n, b, n, 16));
+    memcpy(b+n, "S1", 2);
+    b[n+6] = NMIRROR;
+    n += WORLD_STATE_BYTES;
+    assert(!world_defer_pose(b, n, b, n, 16));
+    int m = world_transcode_pose(wire, sizeof wire, b, n, true);
+    assert(m == n - 222);
+    assert(world_transcode_pose(out, sizeof out, wire, m, false) == n);
+    assert(!memcmp(b, out, n) && world_pose_state(out, n) == WORLD_STATE_BYTES);
+    assert(!world_transcode_pose(out, n-1, wire, m, false));
+    assert(!world_transcode_pose(out, sizeof out, wire, WORLD_POSE3_BYTES-1, false));
+    memset(wire+38, 0xff, 5);
+    assert(!world_transcode_pose(out, sizeof out, wire, m, false));
+
+    memset(b, 0, sizeof b);
+    memcpy(b, "B3", 2);
+    n = WORLD_PARTY3_BYTES;
+    assert(world_transcode_party(wire, sizeof wire, b, n, true) == 11);
+    assert(world_transcode_party(out, sizeof out, wire, 11, false) == n && !memcmp(b, out, n));
+    b[10+5*sizeof(WorldPartner)] = 55;
+    b[WORLD_PARTNER_BYTES+5*sizeof(PartnerSize)] = 88;
+    b[n] = 5;
+    b[n+1] = 255;
+    b[n+2] = b[n+3] = 1;
+    b[n+4] = b[n+13] = 255;
+    memcpy(b+n+11, &one, 2);
+    b[n+17] = 42;
+    n += 20;
+    m = world_transcode_party(wire, sizeof wire, b, n, true);
+    assert(m == 11 + 36 + 17);
+    assert(world_transcode_party(out, sizeof out, wire, m, false) == n && !memcmp(b, out, n));
+    assert(!world_transcode_party(out, n-1, wire, m, false));
+    assert(!world_transcode_party(out, sizeof out, wire, m-1, false));
+    wire[10] |= 128;
+    assert(!world_transcode_party(out, sizeof out, wire, m, false));
+}
+
 int main(void) {
+    test_compact();
     test_pose();
     test_partner_root();
     test_held_turn();
