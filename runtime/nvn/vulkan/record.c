@@ -656,6 +656,20 @@ CMD_ARGS(CmdDispatch, uint32_t x, y, z;)
 static void CmdDispatch_run(const void *p) { const CmdDispatchArgs *a = p; vkCmdDispatch(a->cb, a->x, a->y, a->z); }
 void rec_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) { CMD_QUEUE(CmdDispatch, cb, x, y, z); }
 
+// Device-loss tracing must follow the queued begin and precede the draw or dispatch it marks.
+CMD_ARGS(Checkpoint, uint64_t mark;)
+static void checkpoint_run(const void *p) {
+    const CheckpointArgs *a = p;
+    vk_checkpoint(a->cb, a->mark);
+}
+void rec_checkpoint(VkCommandBuffer cb, uint64_t mark) {
+    if (on <= 0) { vk_checkpoint(cb, mark); return; }
+    ENQ_T0();
+    *(CheckpointArgs *)push(checkpoint_run, sizeof(CheckpointArgs), 0) = (CheckpointArgs){cb, mark};
+    commit();
+    ENQ_END();
+}
+
 CMD_ARGS(CmdBindIndexBuffer, VkBuffer buf; VkDeviceSize off; VkIndexType type;)
 static void CmdBindIndexBuffer_run(const void *p) { const CmdBindIndexBufferArgs *a = p; vkCmdBindIndexBuffer(a->cb, a->buf, a->off, a->type); }
 void rec_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIndexType type) { CMD_QUEUE(CmdBindIndexBuffer, cb, buf, off, type); }

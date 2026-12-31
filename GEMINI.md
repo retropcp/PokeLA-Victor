@@ -1,104 +1,198 @@
-# PokeL-ARecomp: Developer & Architecture Guide (Antigravity / Gemini)
+# PokeLA-Victor: Developer & Architecture Guide
 
-Port nativo e recompilador estático para PC de **Pokémon Legends: Arceus (1.1.1)**, adaptado e otimizado a partir do projeto PokeZ-ARecomp / LAS Recomp por **@fabioschmidt01** em colaboração com o assistente de IA **Antigravity (Google DeepMind / Gemini)**.
+Native PC port and static recompiler for **Pokémon Legends: Arceus 1.1.1**,
+maintained by [retropcp](https://github.com/retropcp/PokeLA-Victor). It is a
+fork of [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp)
+v0.27.2 with selected v0.27.3 fixes, derived from LAS Recomp by Peiikai.
 
-O código ARM64 do Nintendo Switch é traduzido antecipadamente (AOT) para C puro e compilado para x86-64 nativo; o runtime recria o microkernel Horizon do Switch e o subsistema gráfico NVN diretamente sobre a API **Vulkan**.
+The Switch's ARM64 code is translated ahead-of-time to C, then compiled
+natively (x86-64 and others); the runtime re-implements the Horizon microkernel
+and the NVN graphics layer on **Vulkan** (plus Metal on macOS). Game files,
+keys, saves and generated code are never shipped or committed.
 
----
+## Supported game
 
-## 1. Identificação do Jogo Suportado
+| Attribute | Value |
+| --- | --- |
+| Title | Pokémon Legends: Arceus (PLA) |
+| Base Title ID | `01001F5010DFA000` |
+| Update Title ID | `01001F5010DFA800` |
+| Supported version | **1.1.1** (Update `v262144`) |
+| `main` build ID | `AEE8F150DDA1B5A8` |
+| Guest modules | `main`, `sdk`, `subsdk0`, `subsdk1` |
 
-| Atributo | Valor Oficial |
-|---|---|
-| **Título** | Pokémon Legends: Arceus (PLA) |
-| **Title ID Base** | `01001F5010DFA000` |
-| **Title ID Update** | `01001F5010DFA800` |
-| **Versão Homologada** | **1.1.1** (Update v262144) |
-| **Build ID (`main`)** | `AEE8F150DDA1B5A8` |
-| **Módulos Convidados** | `main`, `sdk`, `subsdk0`, `subsdk1` |
+## Branches and releases
 
----
+- `main` — official releases only.
+- `dev-main-rel` — bug fixes and small improvements for the next release.
+- `dev-main-exp` — experimental features and larger changes.
 
-## 2. Hardware-Alvo e Otimizações Específicas
+Open pull requests against the matching branch (see `CONTRIBUTING.md`). The
+GitHub Actions workflow `.github/workflows/build-all.yml` builds Windows and
+Linux packages; pushes to `main` publish a release, other branches produce
+test artifacts. Release notes live in `.github/RELEASE_NOTES.md`; global
+project docs and license notices are indexed from `README.md` and
+`licenses/README.md`.
 
-O projeto conta com calibrações dedicadas para a estação de trabalho do desenvolvedor:
+## Platform features
 
-### A. Intel Xeon Multi-Threading (>= 24 threads lógicas)
-- **Localização**: [`runtime/nvn/vulkan/textures.c`](file:///D:/Rons/Pokemon%20Legends%20Arceus/PokeZ-ARecomp/runtime/nvn/vulkan/textures.c)
-- **Otimização**: Detecção dinâmica de alta contagem de threads na CPU. Em processadores com 24 ou mais threads lógicas (como a linha Intel Xeon E5), o descompactador paralelo de texturas (`LARECOMP_TEX_UNPACK_THREADS`) é elevado para até 10 threads dedicadas, eliminando engasgos (stutter) durante streaming de áreas abertas de Hisui.
+- Static recompilation, build cache/resume and on-demand first-launch build
+  (`runtime/gamebuild.c`, `runtime/build_cache.cpp`, `runtime/gamelib.c`).
+- Vulkan renderer with Maxwell shader translation, pipeline/descriptor reuse,
+  texture unpacking, shader preparation and memory-page tracking
+  (`runtime/nvn/`, `runtime/nvn/vulkan/`, `runtime/nvn/maxwell/`).
+- CPU and GPU scaling: dynamic texture unpack worker counts and high-VRAM
+  device memory handling in `runtime/nvn/vulkan/textures.c` and `device.c`.
+- Intel XeSS, AMD FSR 2/3, SMAA and MetalFX upscaling/anti-aliasing support
+  (`third_party/xess/`, `third_party/fsr2/`, `third_party/fidelityfx-fsr3/`,
+  `third_party/smaa/`, `runtime/nvn/vulkan/`).
+- Launcher and in-game UI: `runtime/ui/launcher.mm` (start screen with
+  Home / Mods / Saves / Settings / About tabs, game-file setup, save import,
+  update check, log saving) and `runtime/ui/menu.mm` (F1 settings menu).
+- Mods and saves: `runtime/services/fs.c` (LayeredFS mods, RomFS, save
+  backups).
+- Crash reporting: `runtime/crash_report.c` gathers logs and opens a
+  prefilled GitHub bug report; `runtime/ui/launcher.mm`'s About page also
+  opens a prefilled report.
 
-### B. Intel Arc B580 (Arquitetura Xe2 Battlemage, 12 GB GDDR6)
-- **Localização**: [`runtime/nvn/vulkan/device.c`](file:///D:/Rons/Pokemon%20Legends%20Arceus/PokeZ-ARecomp/runtime/nvn/vulkan/device.c)
-- **Otimização**: Identificação de GPUs discretas Intel (`0x8086` + `VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`). Desbloqueio do pool de memória guest de 3.1 GB original do Switch, permitindo alocação ampla nos 12 GB de VRAM de alta velocidade.
-
-### C. Intel XeSS (Xe Super Sampling) SDK 3.0.2
-- **Localização**: [`runtime/nvn/vulkan/vk_xess.h`](file:///D:/Rons/Pokemon%20Legends%20Arceus/PokeZ-ARecomp/runtime/nvn/vulkan/vk_xess.h), [`runtime/nvn/vulkan/xess.cpp`](file:///D:/Rons/Pokemon%20Legends%20Arceus/PokeZ-ARecomp/runtime/nvn/vulkan/xess.cpp), [`third_party/xess/`](file:///D:/Rons/Pokemon%20Legends%20Arceus/PokeZ-ARecomp/third_party/xess/)
-- **Otimização**: Carregador dinâmico de `libxess.dll` via Vulkan. Quando uma GPU Intel Arc com aceleradores matriciais XMX é detectada, o upscale neural por IA é habilitado diretamente no pipeline gráfico.
-
----
-
-## 3. Filosofia de Desenvolvimento e CI na Nuvem
-
-Para preservar o sistema operacional local limpo e sem necessidade de dezenas de gigabytes de compiladores globais:
-
-- **Desenvolvimento Local Leve**: O computador local necessita apenas de [.NET SDK](https://dotnet.microsoft.com/) e [Python](https://www.python.org/) para manipulação de dados e extração do jogo.
-- **Compilação 100% no GitHub Actions**: Toda compilação pesada (Clang, UCRT64, LLVM, FFmpeg, SDL3, Zig Slim e Docker Ubuntu para AppImage) roda automaticamente na infraestrutura do GitHub.
-- **Ambiente de Testes e Versionamento**:
-  - Versionamento granular por tags (`v0.0.1`, `v0.0.2`, `v0.0.3`, `v0.0.4`...) até atingir a versão estável `0.1.0`.
-  - Quando a versão 0.1 estiver testada e validada, o repositório público oficial será publicado como fork.
-
----
-
-## 4. Estrutura de Diretórios e Onde Fica Cada Coisa
+## Repository layout
 
 ```
-PokeL-ARecomp/
-├── .github/workflows/
-│   └── build-all.yml         # CI/CD: Compila Windows (.zip) e Linux (.AppImage)
-├── docs/
-│   ├── icon/                 # Roda Celestial de Arceus (SVG, ICO multi-res, PNG 1024)
-│   └── start_screen.jpg      # Arte panorâmica 16:9 de Hisui para o Launcher
-├── extracted/                # (Ignorado no git) Arquivos do jogo extraídos
-│   ├── exefs/                # main, sdk, subsdk0, subsdk1, main.npdm
-│   └── romfs.bin             # RomFS de 6.42 GB gerada com patch 1.1.1
-├── runtime/
-│   ├── gamebuild.c           # Orquestrador de geração e compilação do jogo
-│   ├── loader.c              # Carregador de NSO com suporte a subsdk0/subsdk1
-│   ├── nvn/vulkan/           # Backend Vulkan, Intel Arc e XeSS 3.0.2
-│   └── ui/                   # Interface gráfica (Launcher & Menu F1 com tema Arceus)
-├── third_party/
-│   └── xess/                 # Headers e bibliotecas de importação do Intel XeSS SDK
-└── tools/
-    ├── zaimport/             # Importador C# / .NET para extrair NSPs e montar RomFS
-    ├── gen.py                # Tradutor estático ARM64 -> C nativo
-    ├── build_deps_windows.sh # Compilador do FFmpeg LGPL para Windows UCRT64
-    └── za/dist.sh            # Empacotador do release final com Zig e dependências
+.github/
+  ISSUE_TEMPLATE/            # bug report form and links
+  workflows/build-all.yml    # Windows ZIP + Linux AppImage/tarball CI
+docs/                        # user and maintainer docs
+fonts/README.md              # system font notes (no game fonts shipped)
+licenses/                    # upstream/standalone notices (third_party/ keeps its own)
+runtime/
+  gamebuild.c                # orchestrates first-launch game build
+  build_cache.cpp            # cached build reuse/resume
+  loader.c / main.c          # NSO loader and entry
+  kernel.c                   # threads, locks, memory map, SVCs
+  paths.c                    # data root and resources
+  services/fs.c              # RomFS, mods, saves
+  crash_report.c             # crash dialog and prefilled issue URL
+  hle/                       # HLE hooks and implementations
+  nvn/                       # render queue, shaders, textures, Vulkan
+  platform/                  # Windows / Linux / macOS OS layers
+  ui/                        # start screen and F1 menu
+third_party/                 # vendored libraries (own licenses retained)
+tools/
+  gen.py / lifter.py / ...   # ARM64 -> C generator passes
+  zaimport/                  # C#/.NET NSP/XCI importer
+  PokeL-Extractor/           # optional standalone extractor
+  za/                        # build/release and diagnostic scripts
+  test_*.py / test_*.sh      # unit and integration checks
 ```
 
----
+## Building (use relative paths from the repo root)
 
-## 5. Comandos Úteis
+### Windows
 
-### Extrair a ROM do Jogo Localmente (via `zaimport`)
+One-time setup from PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1
+```
+
+Release package from an MSYS2 UCRT64 shell:
+
+```bash
+ZIP=1 bash tools/za/dist.sh
+```
+
+Output: `build/dist-za/PokeLA-Victor/` and
+`build/dist-za/PokeLA-Victor-windows-x64.zip`. Details: `docs/BUILD-windows.md`.
+
+### Linux
+
+Native build:
+
+```bash
+tools/za/build-linux.sh
+GAME=1 tools/za/build-linux.sh   # also build game code from extracted/exefs
+```
+
+Release (AppImage + tarball):
+
+```bash
+tools/za/dist-linux.sh
+```
+
+Output: `build/dist/PokeLA-Victor-<version>-linux-x86_64.AppImage` and
+`.tar.gz`. Details: `docs/linux.md`.
+
+### Notes
+
+- `GAMELIB_ID` in the Makefile hashes generator sources and public headers;
+  changes force every player to recompile game code (10–30 minutes). Prefer
+  runtime/UI changes when possible.
+- Keep LF line endings (`core.autocrlf=false`).
+- Keep game files, keys, saves, generated code and shader caches out of
+  commits and bug reports.
+- Never call `vkCmd*` directly from translation code: use the `rec_*` wrappers
+  in `runtime/nvn/vulkan/record.c`.
+
+## Useful commands
+
+Inspect a legal local dump (paths are user-supplied; never commit output):
+
 ```powershell
 dotnet run --project tools/zaimport -- `
-  --title-keys "<caminho>/title.keys" `
-  "<caminho>/prod.keys" `
+  --title-keys "<path>/title.keys" `
+  "<path>/prod.keys" `
   "extracted" `
-  "<caminho>/Pokemon Legends Arceus[01001F5010DFA000][US][v0].nsp" `
-  "<caminho>/Pokemon Legends Arceus [01001F5010DFA800][v262144].nsp"
+  "<base-game>.nsp" `
+  "<arceus-1.1.1-update>.nsp"
 ```
 
-### Acompanhar o Status da Compilação no GitHub Actions
-```powershell
+Quick checks:
+
+```bash
+python tools/test_release.py
+python tools/test_launcher_package.py build/dist-za/PokeLA-Victor
+bash tools/test_translate.sh
+python tools/test_simd.py
+python tools/test_lift.py
+```
+
+Follow CI:
+
+```bash
 gh run list
 gh run watch <run-id>
 ```
 
----
+## In-game keys
 
-## 6. Atalhos e Teclas no Jogo
+- **F1 / Esc**: open/close settings menu.
+- **F9**: dump next frame passes.
+- **F10**: cycle performance overlay.
+- **F11 / Alt+Enter**: toggle fullscreen.
+- **F12**: save screenshot to `screenshots/`.
 
-- **F1**: Abre o Menu de Configurações (Resolução, VSync, Filtros, Áudio, Controles).
-- **F9**: Captura o dump de passes do próximo frame renderizado.
-- **F10**: Salva captura de tela em alta qualidade na pasta `screenshots/`.
+## Testing and debugging
+
+- Test runs ignore keyboard/controller; warn the user before launching one and
+  don't kill their running game.
+- `tools/za/perf-win.sh` runs on a scratch copy (`GAME=`, `EXE=`, `IN=@file`,
+  `SAVE=`, `INI=`, `T=`; Windows paths must be absolute).
+- Record input: `LARECOMP_RECORD_INPUT=<file>`. Replay:
+  `LARECOMP_INPUT=@<file>`.
+- `GAME=<install> tools/za/watch-log.sh` tails `logs/play.log`.
+- Profiling: `LARECOMP_VK_PROF=1`, `LARECOMP_SLOW_FRAME_MS`,
+  `LARECOMP_SAMPLE=<delay>,<dur>` (`LARECOMP_SAMPLE_EXEC=1` for
+  command-list stacks), `LARECOMP_PROF_SVC=1`, `LARECOMP_LOG_READS=<file>`.
+- Common kill switches: `LARECOMP_RENDER_THREAD=0`, `LARECOMP_VK_RECORDER=0`,
+  `LARECOMP_VK_NO_SET_REUSE=1`, `LARECOMP_VK_NO_KEY_MEMO=1`,
+  `LARECOMP_VK_GMEM_FAST=0`, `LARECOMP_VK_GFAST_MERGE=0`,
+  `LARECOMP_VK_PAGES_OUTSIDE=0`.
+- Detail for contributors is in `CLAUDE.md`, `CONTRIBUTING.md` and
+  `docs/`.
+
+## Licenses
+
+Root `LICENSE` is MIT (RetroPCP). Upstream/standalone notices are in
+`licenses/`; vendored components in `third_party/` keep their own licenses.
+Never remove or rename third-party license files when packaging; release
+scripts copy `licenses/` alongside `README.md` and `LICENSE`.

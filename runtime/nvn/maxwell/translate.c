@@ -2775,7 +2775,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
             int kind = key ? key->rt_kind[rt] : 0;
-            sp(&s, "layout(location = %d) out %s c%d;\n", rt, kind == 1 ? "ivec4" : kind == 2 ? "uvec4" : "vec4", rt);
+            if (rt == 1 && key && key->dual_source)
+                sp(&s, "layout(location = 0, index = 1) out vec4 c1;\n");
+            else
+                sp(&s, "layout(location = %d) out %s c%d;\n", rt, kind == 1 ? "ivec4" : kind == 2 ? "uvec4" : "vec4", rt);
         }
         if (c->omap_depth) info->writes_depth = true;
         if (glsl_early_tests(c)) sp(&s, "layout(early_fragment_tests) in;\n");
@@ -2787,7 +2790,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
             if (c->out_attr_mask & (1u << i)) sp(&s, "  v%d = vec4(0, 0, 0, 1);\n", i);
-        if (info->writes_point_size) sp(&s, "  gl_PointSize = 0.0f;\n");
+        // Dynamic topology can select points even when the guest never exports a size.
+        sp(&s, "  gl_PointSize = 1.0f;\n");
         if (info->writes_layer) sp(&s, "  gl_Layer = 0;\n");
     }
     for (int i = 0; i < 256; i++)
@@ -2838,7 +2842,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         for (int rt = 0; rt < 8; rt++) {
             uint32_t m = (c->omap_target >> (rt * 4)) & 0xF;
             if (!m) continue;
-            int kind = key ? key->rt_kind[rt] : 0;
+            int kind = key ? key->rt_kind[rt == 1 && key->dual_source ? 0 : rt] : 0;
             const char *cv = kind == 1 ? "int" : kind == 2 ? "uint" : "";
             for (int comp = 0; comp < 4; comp++) {
                 if (!(m & (1u << comp))) continue;

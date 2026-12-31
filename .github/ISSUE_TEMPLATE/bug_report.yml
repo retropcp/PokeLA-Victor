@@ -6,13 +6,13 @@ body:
     attributes:
       value: |
         Thanks for reporting! Please check the [Quick Start](https://github.com/retropcp/PokeLA-Victor#quick-start) and the known issues in the [latest release](https://github.com/retropcp/PokeLA-Victor/releases/latest) first.
-        If the game **crashed**, the crash window's **Report on GitHub** button fills most of this in for you.
+        If the game **crashed**, the crash window's **Report on GitHub** button fills this in for you. The start screen's **About > Report a problem** button also opens this form prefilled with your system details.
   - type: input
     id: version
     attributes:
       label: PokeLA-Victor version
-      description: Shown at the top of the start screen (e.g. v1.1.1).
-      placeholder: v1.1.1
+      description: Shown at the top of the start screen (e.g. v1.1.3).
+      placeholder: v1.1.3
     validations:
       required: true
   - type: dropdown

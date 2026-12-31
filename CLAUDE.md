@@ -1,112 +1,154 @@
-# ZA Recomp: notes for Claude
+# PokeLA-Victor: notes for Claude
 
-A static-recompilation PC port of Pokémon Legends: Z-A, forked from LAS Recomp (Zelda: Link's Awakening, by
-Peiikai). The game's ARM64 code is turned into C ahead of time; the runtime re-implements the Switch's OS and its GPU
-(NVN -> Vulkan). Supported game versions: 1.0.0, 2.0.0, 2.0.2. Development branch: `pokemon-za`.
+A static-recompilation PC port of **Pokémon Legends: Arceus 1.1.1**, fork of
+[PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) v0.27.2 with
+selected v0.27.3 fixes, itself derived from LAS Recomp by Peiikai. Maintained
+by retropcp. The game's ARM64 code is turned into C ahead of time; the runtime
+re-implements the Switch OS and its GPU (NVN -> Vulkan, plus Metal on macOS).
+Supported game version: **1.1.1** (base title `01001F5010DFA000`, update
+`01001F5010DFA800`, `main` build ID `AEE8F150DDA1B5A8`).
 
-Machine-specific paths (game files, install folder) are in `CLAUDE.local.md` when present.
+Branches: `main` is official releases only; `dev-main-rel` takes fixes and
+small improvements for the next release; `dev-main-exp` holds experimental
+work. See `CONTRIBUTING.md`.
+
+Machine-specific paths (game files, install folder) belong in
+`CLAUDE.local.md` when present.
 
 ## Where things are
 
-- `tools/gen.py`, `lifter.py`, `analyze.py`, `patches.py`, `simd_c.py`, `flagfuse.py`, `za_patches.py`: the generator,
-  which turns ARM64 into C. Players' machines run it from the start screen (`runtime/gamebuild.c`). `flagfuse.py`
-  fuses a compare with its branch when nothing else reads the flags (a flag-liveness pass; Z-A's battle-loading freeze
-  1.36 s -> 0.6 s); `regpromote.py` keeps x19..x28 in C locals (callee-saved: written back only at exits). (`tools/passes.py`
-  is a log summarizer, not part of the generator.)
-- Dev rebuild of the game code: `cd tools && PYTHONUTF8=1 ../build/gen-venv/Scripts/python.exe gen.py main
-  ../testroot/extracted/exefs/main 0x7000000000 ../generated/main --simd c` (and `sdk ... 0x7008000000 ../generated/sdk
-  --hle ../runtime/hle/hle_symbols.txt`), then `make ... build/za-dist/lasgame.dll` (~20 min).
-- `runtime/kernel.c`: threads, mutexes and condvars, the address arbiter, the memory map, SVCs.
-- `runtime/services/fs.c`: the RomFS, the mod layers (`mods/<name>/romfs`, with `arc/data.trpfd` unlisting) and the
-  save files (`save/save_0/`).
-- `runtime/nvn/rqueue.c`: the render thread. `nvnQueueSubmitCommands` queues the call's lists (one item:
-  `rq_submit_lists`) and returns; the render thread translates them. Fences are item numbers.
-- `runtime/nvn/vulkan/exec.c`: command-list translation, per draw: pipeline key (with a memo), descriptor sets (reused
-  while their contents repeat), uniforms. Also GMEM_FAST (compute-buffer copies with a merge copy-back,
-  `gfast_merge.comp`), the vertex cache, page-write tracking, and Z-A's guest window (`gwin`: Z-A has no heap).
-- `runtime/nvn/vulkan/record.c`: the recorder thread. Every `vkCmd*` / descriptor / queue call goes through a `rec_*`
-  wrapper - never call `vkCmd*` directly from translation code (a race with the recorder).
-- `runtime/nvn/vulkan/textures.c`: texture upload and change checks. Unpacking (deswizzle) is queued and done on a
-  few threads just before the submission (`vk_tex_unpack_finish`, `LARECOMP_TEX_UNPACK_THREADS`). Textures are
-  uploaded when the game registers them (`backend_prefetch_texture`, a render-queue item from
-  `nvnTexturePoolRegisterTexture`; `LARECOMP_TEX_PREFETCH=0` off): a battle's textures load during its loading
-  freeze, not on its first frame. Costs ~350 MB more GPU memory.
-- `runtime/nvn/shader_prep.c` / `shader_seen.c`: shader preparation. Z-A records every variant it builds
-  (`cache/shader_seen.txt`) and its shader code (`cache/shader_code.bin`, the player's own data, never shipped), and
-  prepares them at its GPU device setup (`shader_prep_boot`, ~0.2 s warm; `LARECOMP_SHADER_PREP=0` off). Not from the
-  start screen: before boot the guest memory window is Zelda's and the translations would bake the wrong one in.
-- `runtime/crash_explain.c`: the crash dialog's plain-language explanation.
-- `runtime/nvn/vulkan/device.c`: present, `[mem]` and `[scale]` log lines, screenshots.
+- `tools/gen.py`, `lifter.py`, `analyze.py`, `patches.py`, `simd_c.py`,
+  `flagfuse.py`, `regpromote.py`, `pla_patches.py`: the generator that turns
+  ARM64 into C. Players run the frozen `lasgen` helper from the start screen
+  (`runtime/gamebuild.c`) to build `lasgame` from their own files.
+- `runtime/main.c`: logging, startup and launcher entry.
+- `runtime/kernel.c`: threads, mutexes/condvars, address arbiter, memory map,
+  SVCs.
+- `runtime/paths.c`: data root selection and bundled resources. Windows is
+  portable (data next to `PokeLA-Victor.exe`); Linux is
+  `$XDG_DATA_HOME/plarecomp` (`~/.local/share/plarecomp`); macOS uses
+  `~/Library/Application Support/com.peiikai.lasrecomp`. `larecomp.ini`,
+  `extracted/`, `save/`, `mods/`, `cache/`, `logs/` live there.
+- `runtime/services/fs.c`: RomFS, mod layers (`mods/<name>/romfs`, including
+  `arc/data.trpfd` unlisting) and saves (`save/save_0/`).
+- `runtime/gamebuild.c`: first-launch game build orchestration (extraction,
+  code generation, Zig compile, cache/resume handling).
+- `runtime/build_cache.cpp`, `runtime/gamelib.c`: cached game library build
+  and loading.
+- `runtime/crash_report.c`: crash dialog, log gathering and prefilled GitHub
+  bug reports. `runtime/crash_explain.c`: plain-language crash explanation.
+- `runtime/nvn/rqueue.c`: render thread. `nvnQueueSubmitCommands` queues the
+  call's lists and returns; the render thread translates them. Fences are
+  item numbers.
+- `runtime/nvn/vulkan/exec.c`: command-list translation, pipeline keys,
+  descriptor/uniform handling, GMEM_FAST, vertex cache, page-write tracking.
+- `runtime/nvn/vulkan/record.c`: recorder thread. Every `vkCmd*` /
+  descriptor / queue call goes through a `rec_*` wrapper; never call `vkCmd*`
+  directly from translation code (race with the recorder).
+- `runtime/nvn/vulkan/textures.c`: texture upload/unpack (deswizzle queue and
+  `LARECOMP_TEX_UNPACK_THREADS`), prefetching, changes.
+- `runtime/nvn/vulkan/device.c`: Vulkan device/swapchain, present, `[mem]`,
+  `[scale]`, screenshots, driver checks.
 - `runtime/nvn/maxwell/translate.c`: Maxwell shader -> GLSL/MSL.
-- `runtime/ui/launcher.mm`: the start screen (game-file setup, save import, update check).
-- `runtime/ui/menu.mm`: the F1 settings menu.
-- `runtime/hle/*`: host-side function hooks. The Zelda-only ones (warp, souls, digs, rando, cheats...) read Zelda
-  addresses through `GA()` (`runtime/game_addresses.h`); for Z-A that table is Zelda 1.0.0's and the hooks are gated
-  off by `g_game_is_la`. Any new per-frame or per-draw code that reads or writes `GA()` must check it.
-- Merged from upstream LAS Recomp (`peiikai` remote) on 2026-10-26: Z-A-specific decisions are marked "Pokémon Z-A"
-  in comments (saves written in place, no heap chunks, pacer off, `tools/za_patches.py`).
-- Issue numbers in comments that came from upstream (`issue #205`, `#19`, ...) are LAS Recomp's
-  (github.com/peiikai/LASRecomp/issues), not this repository's: kept as they are so upstream merges stay clean.
-  Link's Awakening-only code (randomizer, cosmetics, hint sheet, LiveSplit, `runtime/nvn/shader_variants.txt`...) is
-  kept for the same reason; it is gated off for Pokémon Z-A (`g_game_is_la`, and the menus' `menu_la_rows()`).
-- `runtime/ui/launcher.mm` is ZA Recomp's own start screen (not upstream's): upstream launcher changes are ported by
-  hand. Never delete `romfs.bin` there - for Pokémon Z-A it is the game's only data (zaimport writes no romfs/).
-- `tools/za/`: Z-A scripts (perf runs, log watcher, stack symbolizer, texture and font tools).
+- `runtime/nvn/shader_prep.c`, `shader_seen.c`: shader variant preparation
+  and cache warming.
+- `runtime/ui/launcher.mm`: PokeLA-Victor's own start screen (Home, Mods,
+  Saves, Settings, About; game-file setup, save import, update check, log
+  saving, GitHub report button). `runtime/ui/menu.mm`: F1 settings menu.
+- `runtime/hle/*`: host-side HLE hooks and HLE implementations (input, audio,
+  framepace, etc.). LAS Recomp's Zelda-only features (warp, souls, digs,
+  rando, cosmetics, LiveSplit, etc.) are gated off for Pokémon Arceus; keep
+  them compiling and avoid breaking upstream merge paths where practical.
+- `runtime/platform/*`: Windows/macOS/Linux OS layers (`platform.h`).
+- `tools/za/`: Z-A/Arceus tooling and scripts (`dist.sh`, `dist-linux.sh`,
+  `build-linux.sh`, `build-win.sh`, `perf-win.sh`, `watch-log.sh`,
+  `xbox_attack_layout.py`, `za-default.ini`, etc.).
+- `tools/zaimport/`: C#/.NET game-file importer (publishes self-contained
+  single-file `zaimport`). `tools/PokeL-Extractor/`: optional standalone
+  extractor. `tools/zaprompts.spec`: frozen prompt/button icon helper.
 
-## Building (Windows, Git Bash)
+## Building
 
-One-time setup: `tools/setup_windows.ps1` (MSYS2 UCRT64 toolchain). Fast exe rebuild:
+Use relative paths from the repository root. Never hard-code machine paths.
 
-    (export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"; make -j"$(nproc)" B=build/za-dist \
-      DEPS="$PWD/build/deps-win" RELEASE=1 GENARCH=-march=x86-64-v3 GENOPT="-O1 -DGUEST_VOLATILE" \
-      build/za-dist/lasrecomp.exe)
-
-- Keep the PATH change in a subshell: an exported MSYS PATH breaks `cmd` in later commands.
-- `build/za-dist/lasrecomp.exe` has no DLLs next to it, so it can't start from there. Copy `lasrecomp.exe` and
-  `lasrecomp.dll.a` into `build/dist-za/ZA Recomp/` (the test copy) and run that.
-- **`GAMELIB_ID`** (Makefile) hashes the generator sources, `cpu.h`, `simd*.h`, `gamelib.h`, `hle_symbols.txt` and the
-  flags. Changing any of them makes every player recompile the game (10-30 min). Runtime, Vulkan and UI changes
-  don't, so prefer them.
+- **Windows release**: from an MSYS2 UCRT64 shell,
+  `ZIP=1 bash tools/za/dist.sh` -> `build/dist-za/PokeLA-Victor/` and
+  `PokeLA-Victor-windows-x64.zip`. One-time setup:
+  `powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1`.
+  Details in `docs/BUILD-windows.md`.
+- **Windows dev exe**:
+  `make -j"$(nproc)" B=build/za-dist DEPS="$PWD/build/deps-win" RELEASE=1 GENARCH=-march=x86-64-v3 GENOPT="-O1 -DGUEST_VOLATILE" build/za-dist/PokeLA-Victor.exe`.
+  Copy the exe, its `.dll.a`, and needed DLLs next to each other to run (or
+  use the package folder); the bare `build/za-dist/` exe has no DLLs beside
+  it.
+- **Linux native**: `tools/za/build-linux.sh` -> `build/linux/x86_64/za/lasrecomp`
+  (`GAME=1` also builds game code from `extracted/exefs`).
+- **Linux release**: `tools/za/dist-linux.sh` ->
+  `build/dist/PokeLA-Victor-<version>-linux-x86_64.AppImage` and `.tar.gz`.
+  See `docs/linux.md`.
+- Keep PATH changes for MSYS2 in a subshell; an exported MSYS PATH breaks
+  `cmd` in later commands.
+- **`GAMELIB_ID`** (Makefile) hashes generator sources, `runtime/cpu.h`,
+  `runtime/simd*.h`, `runtime/gamelib.h`, `runtime/hle/hle_symbols.txt` and
+  the build flags. Changing any makes every player recompile the game
+  (10-30 minutes). Runtime, Vulkan and UI changes don't, so prefer them.
 - LF line endings everywhere (`core.autocrlf=false`, set by the setup script).
 
 ## Testing and debugging
 
-- Test windows ignore keyboard and controller. Warn the user before starting one, and never kill or replace their
-  running game.
-- `tools/za/perf-win.sh`: a scripted run on a scratch copy (never touches the player's save, settings or caches).
-  Takes `GAME=`, `EXE=`, `IN=@<recorded input>`, `SAVE=`, `INI=`, `T=`. Settings and data paths must be absolute
-  Windows paths, or the run silently uses defaults.
-- Record input: `LARECOMP_RECORD_INPUT=<file>`. Replay: `LARECOMP_INPUT=@<file>`.
-- `GAME=<install> tools/za/watch-log.sh`: follows `logs/play.log` live (hitches, errors, crashes, `[shot]`).
-- Profiling:
-  - `LARECOMP_VK_PROF=1`: ms per second by category in the fps line (recorder, set reuse, key memo stats too).
-  - `[slow]` lines: every frame over `LARECOMP_SLOW_FRAME_MS` (default 50) with what it did.
-  - `LARECOMP_SAMPLE=<delay>,<dur>` with `LARECOMP_SAMPLE_EXEC=1`: stack sampling of the command-list thread into
-    `build/stacks.txt`; symbolize it with `tools/za/stacks.py`. Without `_EXEC`: every thread's instruction pointer
-    (~30 Hz each) into `<data root>/build/samples.txt`, for `tools/za/samples.py`. Run with `LARECOMP_RENDER_THREAD=0`
-    to stack-sample the game thread.
-  - `LARECOMP_PROF_SVC=1`: kernel calls over 10 ms, and per-thread call counts (`[svcprof]`).
-  - `LARECOMP_LOG_READS=<file>`: every RomFS read with its time and duration.
-- Windows: never `VirtualQuery` inside the guest window on a hot path. It measures the run of like pages, GBs here,
-  ~15 ms a call (it made every file read 3 ms and every first touch of guest memory slow until 2026-10-27).
-- Test runs read an ini with `fps60 = 0`: pass `LARECOMP_FPS=60`, or the fps line shows 30.
-- In game: F1 opens the menu, F9 dumps the next frame's passes, F10 saves a screenshot to `screenshots/`.
-- Kill switches for recent changes, to bisect visual bugs:
-  - `LARECOMP_VK_GMEM_FAST=0`, `LARECOMP_VK_GFAST_MERGE=0`, `LARECOMP_IB_GUARD=0`, `LARECOMP_VK_CLAMP_COLOR=1`,
-    `LARECOMP_WARP_EMU=0`
-  - `LARECOMP_VK_SUBMIT_EACH=1`, `LARECOMP_VK_BATCH_DRAWS=<n>`
-  - `LARECOMP_RENDER_THREAD=0` (translate on the game thread), `LARECOMP_VK_RECORDER=0`, `LARECOMP_VK_NO_SET_REUSE=1`,
-    `LARECOMP_VK_NO_KEY_MEMO=1`, `LARECOMP_VK_NO_CBUF_LEAN=1`
-  - `LARECOMP_VK_PAGES_OUTSIDE=0`, `LARECOMP_VK_NO_SLOT_MEMO=1`
-- Unit and fuzz tests exist (`tools/test_translate.sh`, `test_vk_pipelines.sh`, `test_lift.py`, `test_simd.py`,
-  `test_flagfuse.py`, `test_regpromote.py`, `test_widescreen_proj.py`: the ultrawide camera math and its generator
-  patch) but there is no CI. Most checks are real game runs.
+- CI is `.github/workflows/build-all.yml`; pushes to `main`,
+  `dev-main-exp`, `dev-main-rel` build and test, releases only from `main`.
+  `python tools/test_release.py` and `tools/test_launcher_package.py` are
+  quick checks.
+- Release-stamping tests expect `# PokeLA-Victor vX.Y.Z` in `README.md`,
+  version in `runtime/ui/launcher.mm` / `runtime/platform/windows.rc`, and
+  `github.com/retropcp/PokeLA-Victor/releases` in `README.md`,
+  `.github/RELEASE_NOTES.md` and `.github/ISSUE_TEMPLATE/bug_report.yml`.
+- Test windows ignore keyboard and controller. Warn the user before starting
+  one, and never kill or replace their running game.
+- `tools/za/perf-win.sh`: scripted scratch run (never touches player saves,
+  settings or caches). Takes `GAME=`, `EXE=`, `IN=@<recorded input>`, `SAVE=`,
+  `INI=`, `T=`. Settings/data paths must be absolute Windows paths or the run
+  silently uses defaults. Record input with `LARECOMP_RECORD_INPUT=<file>`;
+  replay with `LARECOMP_INPUT=@<file>`.
+- `GAME=<install> tools/za/watch-log.sh`: follows `logs/play.log` live.
+- Profiling env vars include `LARECOMP_VK_PROF=1`, `LARECOMP_SLOW_FRAME_MS`,
+  `LARECOMP_SAMPLE=<delay>,<dur>` with `LARECOMP_SAMPLE_EXEC=1`,
+  `LARECOMP_PROF_SVC=1`, `LARECOMP_LOG_READS=<file>`, and
+  `LARECOMP_RENDER_THREAD=0`. Symbolize stacks with `tools/za/stacks.py`.
+- Windows: never `VirtualQuery` inside the guest window on a hot path; it is
+  very slow (milliseconds per call on multi-GB windows).
+- Kill switches: `LARECOMP_VK_GMEM_FAST=0`, `LARECOMP_VK_GFAST_MERGE=0`,
+  `LARECOMP_IB_GUARD=0`, `LARECOMP_VK_CLAMP_COLOR=1`, `LARECOMP_WARP_EMU=0`,
+  `LARECOMP_VK_SUBMIT_EACH=1`, `LARECOMP_VK_BATCH_DRAWS=<n>`,
+  `LARECOMP_RENDER_THREAD=0`, `LARECOMP_VK_RECORDER=0`,
+  `LARECOMP_VK_NO_SET_REUSE=1`, `LARECOMP_VK_NO_KEY_MEMO=1`,
+  `LARECOMP_VK_NO_CBUF_LEAN=1`, `LARECOMP_VK_PAGES_OUTSIDE=0`,
+  `LARECOMP_VK_NO_SLOT_MEMO=1`.
+- In game: F1 opens the menu, F9 dumps the next frame's passes, F10 cycles the
+  performance overlay, F11 / Alt+Enter toggles fullscreen, F12 saves a
+  screenshot to `screenshots/`.
+- Unit/fuzz tests live in `tools/test_*` (`test_lift.py`, `test_simd.py`,
+  `test_flagfuse.py`, `test_regpromote.py`, `test_widescreen_proj.py`,
+  `test_settings.py`, `test_save.py`, `test_nvn`/Vulkan tests, etc.); most
+  checks still need real game runs.
+- Issue numbers in comments that came from upstream (e.g. `issue #205`) are
+  LAS Recomp's (github.com/peiikai/LASRecomp/issues), not this repository's;
+  keep them so upstream merges stay clean.
 
 ## Rules
 
-- Never commit or attach Nintendo files: game files, `extracted/`, `generated/`, fonts, textures, saves.
-- Mods from GameBanana etc. are not ours to bundle. They go in the player's `mods/` folder only.
-- Comments follow the existing style: dense, explaining *why*, with parenthetical asides and the env var that
-  changes the behaviour. Match it.
-- Guest threads are real host threads, around 150 in Z-A. Any shared kernel state needs a lock (`g_klock`, or
-  `g_mlock` for the memory map).
+- Never commit or attach Nintendo files: game files, `extracted/`,
+  `generated/`, fonts, textures, saves. Keep game files, keys, saves and
+  caches out of commits and bug reports. (The pre-existing
+  `textures/prompts/` button prompts are the legacy exception shipped by
+  upstream; do not add more game-derived assets.)
+- Mods from GameBanana etc. are not ours to bundle; they go in the player's
+  `mods/` folder only.
+- Comments follow the existing style: dense, explaining *why*, with
+  parenthetical asides and the env var that changes behaviour. Match it.
+- Guest threads are real host threads (around 150 in Arceus). Shared kernel
+  state needs a lock (`g_klock`, or `g_mlock` for the memory map).
+- Licenses: root `LICENSE` is MIT for RetroPCP only; other standalone/upstream
+  notices are in `licenses/`; `third_party/` keeps its own licenses unchanged.
+  When packaging, copy `licenses/` alongside `LICENSE`/`README.md`.

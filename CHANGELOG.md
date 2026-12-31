@@ -35,6 +35,18 @@ All notable user-facing changes in PokeLA-Victor are listed here.
 - **Flood & replay limits** — Per-IP join pacing and pending-slot caps plus a global handshake rate cap, a 1/second state-sync limit per peer, a 75 pkt/s voice cap that is verified before relaying, AEAD nonce replay caches on chat/DM/voice/state, monotonic state sequencing, and join receipts re-issued by each new host so reporting keeps working after promotion or failover. Host-side snapshot verification now runs on a worker thread with a verifier timeout, so a crafted snapshot cannot freeze the host's game. The host also re-requests a fresh snapshot from each peer periodically (staggered, with the same upload deadline), so save edits made while in a lobby are caught without needing the launcher Play gate.
 - **Direct peer-to-peer DMs** — Guest-to-guest DM key exchange and ciphertext now travel directly between the two players over the endpoints the host publishes in state updates (room-key authenticated and bound to the sender's published endpoint), so the host never sees DM keys or content. The host relay remains only as a fallback when no direct endpoint is known; public chat and voice stay host-relayed for moderation. Direct exchanges are throttled per peer and recover from lost packets, and pre-key direct DMs are rate-limited on receipt.
 
+## v1.1.3
+
+### Fixed
+- **Vulkan shader cache** — Fixed a case where loading from the title screen could reuse a shader that expected floating-point textures when the game bound integer textures. This fixes the driver timeout reported on the Radeon RX 7900 XTX; the fix was tested on that card and the game ran smoothly.
+- **Vulkan rendering** — Corrected dual-source blending, supplied a default point size when a shader omits it, and disabled alpha-to-coverage for passes that output no alpha.
+- **HUD rendering** — Fixed an invalid Vulkan image transition when SMAA, HDR or frame generation creates or resizes the scene image used to separate the HUD.
+- **Mesh indices** — Fixed a case where the renderer could read mesh indices from a Vulkan buffer that only supported vertex data when mapping part of the game's memory.
+- **NVIDIA crash diagnostics** — Fixed a timing issue that could make optional GPU tracing write a checkpoint before command recording began.
+
+### Performance
+- **Camera turns** — Reduced shader work when new scenery comes into view. The renderer now reuses prepared shaders when only unused texture slots have changed type.
+
 ## v1.1.2
 
 ### Fixed

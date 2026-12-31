@@ -121,9 +121,6 @@ jobs:
       - name: Verify Output Zip
         shell: pwsh
         run: |
-          if (Test-Path "build/dist-za/ZA-Recomp-windows.zip") {
-            Move-Item -Force "build/dist-za/ZA-Recomp-windows.zip" "build/dist-za/PokeLA-Victor-windows-x64.zip"
-          }
           if (!(Test-Path "build/dist-za/PokeLA-Victor-windows-x64.zip")) {
             throw "Expected package build/dist-za/PokeLA-Victor-windows-x64.zip was not found!"
           }
@@ -154,10 +151,12 @@ jobs:
       - name: Stamp release version
         run: python3 tools/stamp_release.py --tag "${{ needs.version.outputs.tag }}"
 
-      - name: Test SteamOS memory selection and Vulkan particle buffers
+      - name: Test SteamOS memory selection, Vulkan particle buffers and shader variants
         run: |
           python3 tools/test_steamos.py
           python3 tools/test_vulkan_overlap.py
+          python3 tools/test_vulkan_xfb.py
+          python3 tools/test_vulkan_programs.py
 
       - name: Build Docker Container
         run: docker build -t za-linux-build -f tools/linux/Containerfile tools/linux

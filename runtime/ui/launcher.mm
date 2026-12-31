@@ -5670,8 +5670,13 @@ extern "C" void launcher_run(const char *root) {
                 if (button("##gh", "Project page (GitHub)", x, y, 0, 48, BTN_SECONDARY))
                     SDL_OpenURL(VICTOR_URL);
                 float bx2 = x + ImGui::GetItemRectSize().x / g_s + 12;
-                if (button("##issues", "Report a problem", bx2, y, 0, 48, BTN_SECONDARY))
-                    SDL_OpenURL(VICTOR_URL "/issues");
+                if (button("##issues", "Report a problem", bx2, y, 0, 48, BTN_SECONDARY)) {
+                    char issue_url[8192];
+                    if (rt_bug_report_url(issue_url, sizeof issue_url, NULL, NULL, NULL, NULL))
+                        SDL_OpenURL(issue_url);
+                    else
+                        SDL_OpenURL(VICTOR_URL "/issues/new?template=bug_report.yml");
+                }
                 bx2 += ImGui::GetItemRectSize().x / g_s + 12;
                 if (button("##logs", "Open the logs folder", bx2, y, 0, 48, BTN_SECONDARY, true, IC_FOLDER))
                     reveal_folder("logs");

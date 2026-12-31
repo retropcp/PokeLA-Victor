@@ -1,5 +1,5 @@
 #!/bin/bash
-# ZA Recomp on Linux x86-64, built natively (no container): the start screen, and with GAME=1 the game code from the
+# PokeLA-Victor on Linux x86-64, built natively (no container): the start screen, and with GAME=1 the game code from the
 # player's own extracted/ (exefs/ + romfs.bin, as the start screen sets them up). Checked on Linux Mint 22.3 (Ubuntu
 # 24.04 base). The result needs this machine's glibc or newer; tools/linux/appimage.sh (podman, Ubuntu 22.04) is the
 # portable way. No game files or game code are read unless GAME=1, and nothing outside this checkout is written.
