@@ -2,8 +2,8 @@
 # Windows input format IN="frame:button:duration,..." and timeout T in seconds.
 # Stop after 25 seconds without a new frame. Screenshots go to build/frame_*.png.
 S=$(cd "$(dirname "$0")" && pwd)
-cd "$S/../LASRecomp" 2>/dev/null || cd "$S/../.." || exit 1  # (from za-tools/ or LASRecomp/tools/za/)
-# EXE=build/o1/lasrecomp.exe also takes that build's game library
+cd "$S/../.." || exit 1
+# EXE=build/o1/PokeLA-Victor.exe also takes that build's game library
 [ -n "$EXE" ] && [ -z "$LARECOMP_GAME_LIB" ] && export LARECOMP_GAME_LIB="$PWD/$(dirname "$EXE")/lasgame.dll"
 export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
 rm -f build/frame_*.png build/pass_*.png
@@ -13,7 +13,7 @@ rm -f build/frame_*.png build/pass_*.png
 export LARECOMP_SAVE_DIR=$PWD/build/testsave
 export LARECOMP_SETTINGS=$S/za.ini LARECOMP_INPUT="$IN" LARECOMP_KBD_AUTO=Test LARECOMP_SCREENSHOT_EVERY=${SHOT:-60} LARECOMP_WAIT_DUMP=10 LARECOMP_PROF_SVC=1 \
     LARECOMP_SKIP_WHY=1
-./${EXE:-build/lasrecomp.exe} extracted --play > "$S/auto.log" 2>&1 &
+./${EXE:-build/PokeLA-Victor.exe} extracted --play > "$S/auto.log" 2>&1 &
 G=$!
 start=$SECONDS; last=""; stuck=0
 while kill -0 $G 2>/dev/null; do
@@ -24,7 +24,7 @@ while kill -0 $G 2>/dev/null; do
     if [ "$cur" = "$last" ]; then stuck=$((stuck+5)); else stuck=0; last="$cur"; fi
     if [ $stuck -ge 25 ]; then echo "Hang at $cur"; break; fi
 done
-taskkill //F //IM lasrecomp.exe > /dev/null 2>&1
+taskkill //F //IM PokeLA-Victor.exe > /dev/null 2>&1
 wait $G 2>/dev/null
 echo "Last frame $(grep -a '^\[vk\] t=' "$S/auto.log" | tail -1 | cut -c1-40)"; grep -a -m3 "FATAL\|EXCEPTION\|access violation" "$S/auto.log"
 ls build/frame_*.png 2>/dev/null | tail -1

@@ -1,10 +1,12 @@
 #include "project.h"
+#include "platform.h"
 // "Report on GitHub" (the crash dialog's button, platform/windows.c and linux.c plat_fatal_notice): everything a bug
 // report needs, gathered in one click - the player's settings (larecomp.ini), this session's log and the game's last
 // two play logs, and a system.txt with the PC (version, OS, CPU, RAM, GPU and driver, the video profile: the log's
-// own first lines) - copied into logs/report-<date>/, that folder shown, and a new GitHub issue opened in the browser
-// with the title, the PC, what happened and the crash lines already filled in. GitHub can't take files through a link,
-// so the issue text asks for the folder's files to be dragged in; nothing is sent anywhere by itself.
+// own first lines) - copied into logs/report-<date>/, that folder shown, and the GitHub bug-report form opened in the
+// browser with its required fields (version, system, GPU, CPU/RAM, what happened, mods, logs) prefilled. GitHub can't
+// take files through a link, so the logs field asks for the folder's files to be dragged in; nothing is sent anywhere
+// by itself. The start screen's About tab uses the same URL builder with generic values.
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,7 @@
 #include <SDL3/SDL.h>
 
 #define REPORT_REPO VICTOR_URL
+extern const char *rt_version(void);  // runtime/ui/launcher.mm
 
 static bool copy_file(const char *from, const char *to) {
     FILE *in = fopen(from, "rb");
@@ -93,15 +96,138 @@ static void crash_lines(const char *log_tail, char *out, size_t cap) {
     }
 }
 
-static void url_encode(const char *s, char *out, size_t cap) {
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p && o + 4 < cap; p++) {
-        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || strchr("-_.~", *p))
-            out[o++] = (char)*p;
-        else out[o++] = '%', out[o++] = hex[*p >> 4], out[o++] = hex[*p & 15];
+// First value after `prefix` on any line of the logs (trimmed), false if no line has it.
+static bool field_line(const char *const *texts, int ntexts, const char *prefix, char *out, size_t cap) {
+    size_t plen = strlen(prefix);
+    for (int t = 0; t < ntexts; t++) {
+        for (const char *p = texts[t]; p && *p;) {
+            const char *e = strchr(p, '\n');
+            size_t len = e ? (size_t)(e - p) : strlen(p);
+            if (len >= plen && !strncmp(p, prefix, plen)) {
+                const char *v = p + plen;
+                while (v < p + len && (*v == ' ' || *v == '\t')) v++;
+                while (len > (size_t)(v - p) && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+                size_t vl = len - (size_t)(v - p);
+                if (vl >= cap) vl = cap - 1;
+                memcpy(out, v, vl);
+                out[vl] = 0;
+                if (vl) return true;
+            }
+            p = e ? e + 1 : NULL;
+        }
     }
-    out[o] = 0;
+    return false;
+}
+
+// Appends `&name=value` (URL-encoded), stopping at max_enc encoded bytes or the output's capacity.
+static void url_add(char *url, size_t cap, const char *name, const char *value, size_t max_enc) {
+    if (!value || !*value) return;
+    size_t l = strlen(url), nl = strlen(name);
+    if (l + 1 + nl + 1 >= cap) return;
+    url[l++] = '&';
+    memcpy(url + l, name, nl);
+    l += nl;
+    url[l++] = '=';
+    url[l] = 0;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t enc = 0;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        bool plain = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+                     *p == '-' || *p == '_' || *p == '.' || *p == '~';
+        size_t need = plain ? 1 : 3;
+        if (max_enc && enc + need > max_enc) break;
+        if (l + need >= cap) break;
+        if (plain) url[l++] = (char)*p;
+        else url[l++] = '%', url[l++] = hex[*p >> 4], url[l++] = hex[*p & 15];
+        enc += need;
+    }
+    url[l] = 0;
+}
+
+// Builds https://github.com/<repo>/issues/new?template=bug_report.yml&... with the issue form's field ids.
+bool rt_bug_report_url(char *out, size_t cap, const char *title, const char *what, const char *log_path,
+                       const char *report_dir) {
+    if (!out || cap < 256) return false;
+    PlatSysInfo si = {0};
+    plat_system_info(&si);
+    // Read the session log and the game's play log (both are where the startup lines and the [vk]/[mods] lines go).
+    char *texts[3] = {NULL, NULL, NULL};
+    int ntexts = 0;
+    const char *paths[3] = {log_path && *log_path ? log_path : NULL, "logs/PokeLA-Victor.log", "logs/play.log"};
+    for (int i = 0; i < 3; i++) {
+        if (!paths[i]) continue;
+        bool dup = false;
+        for (int j = 0; j < i; j++) if (paths[j] && !strcmp(paths[j], paths[i])) dup = true;
+        if (dup) continue;
+        char *t = read_part(paths[i], 64 << 10, false);
+        if (t) texts[ntexts++] = t;
+    }
+
+    char version[96];
+    const char *ver = rt_version();
+    snprintf(version, sizeof version, "%s", ver && *ver ? ver : "unknown");
+    if (!ver || !*ver) field_line((const char *const *)texts, ntexts, "[info] PokeLA-Victor ", version, sizeof version);
+
+    const char *os_value;
+#if defined(_WIN32)
+    os_value = "Windows 10 / 11";
+#else
+    // Only Windows and Linux are released (macOS dev builds have no form option and fall into "Linux (other)").
+    if (strstr(si.os, "SteamOS") || strstr(si.os, "Steam Deck") || strstr(si.os, "steamdeck")) os_value = "Steam Deck / SteamOS";
+    else if (si.package && !strcmp(si.package, "AppImage")) os_value = "Linux (AppImage)";
+    else os_value = "Linux (other)";
+#endif
+
+    char gpu[512], mods[512], cpu[512];
+    if (!field_line((const char *const *)texts, ntexts, "[vk] using ", gpu, sizeof gpu) &&
+        !field_line((const char *const *)texts, ntexts, "[vk] gpu ", gpu, sizeof gpu))
+        snprintf(gpu, sizeof gpu, "Unknown - not in the logs yet (please fill in)");
+    if (!field_line((const char *const *)texts, ntexts, "[mods] on:", mods, sizeof mods))
+        snprintf(mods, sizeof mods, "Unknown - check start screen > Mods and F1 > Cheats (write none if none)");
+
+    char ram[48] = "";
+    if (si.ram) {
+        unsigned long long tenths = (si.ram * 10 + (1ull << 29)) >> 30;
+        if (tenths % 10) snprintf(ram, sizeof ram, "%llu.%llu GB RAM", tenths / 10, tenths % 10);
+        else snprintf(ram, sizeof ram, "%llu GB RAM", tenths / 10);
+    }
+    size_t cn = 0;
+    cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, "%s", si.cpu[0] ? si.cpu : "Unknown CPU");
+    if (cn < sizeof cpu && (si.cores > 0 || si.threads > 0)) {
+        cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, " (");
+        if (si.cores > 0) cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, "%d cores", si.cores);
+        if (si.cores > 0 && si.threads > si.cores) cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, " / ");
+        if (si.threads > si.cores) cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, "%d threads", si.threads);
+        cn += (size_t)snprintf(cpu + cn, sizeof cpu - cn, ")");
+    }
+    if (cn < sizeof cpu && ram[0]) snprintf(cpu + cn, sizeof cpu - cn, ", %s", ram);
+
+    char logs[1200], what_default[512];
+    if (report_dir && *report_dir)
+        snprintf(logs, sizeof logs,
+                 "Please drag the files from this folder into the issue (larecomp.ini, the logs, system.txt):\n`%s`",
+                 report_dir);
+    else
+        snprintf(logs, sizeof logs,
+                 "Attach larecomp.ini (save it as a .txt file) and the newest PokeLA-Victor.log from the logs folder. "
+                 "Use \"Save logs to...\" on the About tab to collect them. A screenshot (F12) helps.");
+    if (!what || !*what) {
+        snprintf(what_default, sizeof what_default,
+                 "What happened?\n\nWhat I was doing (area, battle, menu, cutscene):\n");
+        what = what_default;
+    }
+
+    snprintf(out, cap, REPORT_REPO "/issues/new?template=bug_report.yml");
+    url_add(out, cap, "title", title, 300);
+    url_add(out, cap, "version", version, 96);
+    url_add(out, cap, "os", os_value, 96);
+    url_add(out, cap, "gpu", gpu, 1500);
+    url_add(out, cap, "cpu", cpu, 900);
+    url_add(out, cap, "mods", mods, 1200);
+    url_add(out, cap, "logs", logs, 1500);
+    url_add(out, cap, "what", what, 3600);
+    for (int i = 0; i < ntexts; i++) free(texts[i]);
+    return true;
 }
 
 // Gathers the report and opens the folder and the issue page. head: what happened, in plain words (crash_explain.c's
@@ -128,7 +254,7 @@ bool rt_crash_report(const char *head, const char *log_path) {
 
     char *log_head = log_path ? read_part(log_path, 64 << 10, false) : NULL;
     char *log_tail = log_path ? read_part(log_path, 256 << 10, true) : NULL;
-    static char sys[4096], crash[6144], body[12288], enc[32768], url[34000];
+    static char sys[4096], crash[6144], what[4096], url[8192];
     system_lines(log_head, sys, sizeof sys);
     crash_lines(log_tail, crash, sizeof crash);
     free(log_head);
@@ -144,31 +270,14 @@ bool rt_crash_report(const char *head, const char *log_path) {
 #ifdef _WIN32
     for (char *c = abs_dir; *c; c++) if (*c == '/') *c = '\\';
 #endif
-    snprintf(body, sizeof body,
-             "**What happened:** %s\n\n"
-             "**Where were you / what were you doing?** (area, battle, menu, cutscene...)\n\n\n"
-             "**Files:** please drag the files from this folder into this issue (larecomp.ini, the logs, system.txt):\n`%s`\n\n"
-             "### PC\n```\n%s```\n### Crash\n```\n%s```\n",
-             head && *head ? head : "The game crashed", abs_dir, sys[0] ? sys : "(not in the log)\n",
-             crash[0] ? crash : "(no crash lines in the log)\n");
-    // (a browser takes ~8 KB of link safely: the crash lines shortened first)
-    for (;;) {
-        url_encode(body, enc, sizeof enc);
-        if (strlen(enc) < 7000 || !crash[0]) break;
-        size_t l = strlen(crash);
-        char *cut = l > 400 ? crash + l - 400 : crash;
-        while (cut > crash && *cut != '\n') cut--;
-        *cut = 0;
-        if (!*crash) strcpy(crash, "(see the attached log)\n");
-        snprintf(body, sizeof body,
-                 "**What happened:** %s\n\n**Where were you / what were you doing?**\n\n\n**Files:** please drag the files from "
-                 "this folder into this issue:\n`%s`\n\n### PC\n```\n%s```\n### Crash\n```\n%s```\n",
-                 head && *head ? head : "The game crashed", abs_dir, sys, crash);
-    }
-    char title[256], tenc[768];
+    snprintf(what, sizeof what,
+             "%s\n\nWhat I was doing (area, battle, menu, cutscene):\n\n\nCrash lines:\n%s",
+             head && *head ? head : "The game crashed",
+             crash[0] ? crash : "(no crash lines in the log)");
+    char title[256];
     snprintf(title, sizeof title, "Crash: %s", head && *head ? head : "the game crashed");
-    url_encode(title, tenc, sizeof tenc);
-    snprintf(url, sizeof url, REPORT_REPO "/issues/new?labels=crash&title=%s&body=%s", tenc, enc);
+    if (!rt_bug_report_url(url, sizeof url, title, what, log_path, abs_dir))
+        snprintf(url, sizeof url, REPORT_REPO "/issues/new?template=bug_report.yml");
 
     char folder_url[1200];
 #ifdef _WIN32

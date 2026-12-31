@@ -76,7 +76,7 @@ identical archive. A failed move rolls back the previous copy; if rollback
 itself fails, the private backup is retained and the runtime fails closed.
 No original game file, save, setting or shader cache is overwritten.
 
-Updating only `lasrecomp.exe` is insufficient if `zaprompts` is still an older
+Updating only `PokeLA-Victor.exe` is insufficient if `zaprompts` is still an older
 helper. Use the complete release ZIP. Maintainers must rebuild and ship both.
 
 ## Implementation
@@ -122,7 +122,7 @@ python -B tools/test_xbox_attack_prepare.py
 python -B tools/test_xbox_attack_launcher.py
 python -B tools/test_settings.py
 python -B tools/test_windows_processes.py
-make -j4 GENOPT='-O1 -DGUEST_VOLATILE' GENARCH=-march=x86-64-v3 build/lasrecomp.exe
+make -j4 GENOPT='-O1 -DGUEST_VOLATILE' GENARCH=-march=x86-64-v3 build/PokeLA-Victor.exe
 ```
 
 Runtime tests cover all 24 valid face permutations, 1272 invalid combinations,

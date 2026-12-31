@@ -111,10 +111,10 @@ In one Jubilife test on a Ryzen 5 3600 and GTX 1660 SUPER, a crowded view went f
 
 ### Standalone
 
-1. Download the latest build from [Releases](https://github.com/retropcp/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip` or `.AppImage`).
+1. Download the latest build from [Releases](https://github.com/retropcp/PokeLA-Victor/releases/latest) (`PokeLA-Victor-windows-x64.zip`, or the Linux `.AppImage` / `.tar.gz`).
 2. Extract it into a writable folder (outside protected system directories).
 3. Have your legal game dump ready: base `.nsp`/`.xci`, **1.1.1** update `.nsp`, and `prod.keys` (plus `title.keys` if needed).
-4. Launch `PokeLA-Victor.exe` (or the Linux `.AppImage`).
+4. Launch `PokeLA-Victor.exe` (or `AppRun` in the extracted Linux tarball / the Linux `.AppImage`).
 5. Select your game files / keys in the launcher and let the **one-time** native AOT build complete.
 6. Click **Play game**. Press **F1** (or **Esc** / **Minus+Plus**) anytime to configure Video, Controls, Audio, and Cheats.
 
@@ -138,16 +138,17 @@ Let setup finish compiling, then press **Play**. RecompLauncher manages updates 
 | `F1` / `Esc` | Open / Close Settings Menu | `+` + `-` (or Home) |
 | `Q` / `E` | Switch Menu Tabs | `L` / `R` |
 | `F9` | Dump Next Frame Passes | — |
-| `F10` | Save Screenshot (`screenshots/`) | — |
+| `F10` | Cycle Performance Overlay | — |
+| `F12` | Save Screenshot (`screenshots/`) | — |
 | `F11` / `Alt+Enter` | Toggle Fullscreen | — |
 
 ---
 
 ## Updating
 
-On Windows, close the game and extract the new ZIP over the previous folder. On Linux, replace the AppImage and make it executable. Keep your saves and settings. Back up your save folder before upgrading.
+On Windows, close the game and extract the new ZIP over the previous folder. On Linux, replace the AppImage (or extract the new tarball over the old folder) and make the AppImage executable again. Keep your saves and settings. Back up your save folder before upgrading.
 
-Bug fixes for v1.1.0 will ship as v1.1.x releases. For maintainers, [publishing a build](docs/releases.md) covers repository links, version numbers and the release workflow.
+For maintainers, [publishing a build](docs/releases.md) covers repository links, version numbers and the release workflow.
 
 ## Contributions & Credits
 
@@ -170,7 +171,7 @@ PokeLA-Victor builds on work from the static recompilation and Pokémon emulatio
 
 ## License
 
-PokeLA-Victor is available under the [MIT License](LICENSE). The license preserves Peiikai’s original copyright notice.
+PokeLA-Victor is available under the [MIT License](LICENSE). Upstream and standalone notices, including Peiikai’s original LAS Recomp copyright notice, are in [`licenses/`](licenses/README.md).
 
 > [!NOTE]
 > The MIT License covers this project's own source code. It does not cover *Pokémon Legends: Arceus* or any Nintendo / Game Freak / The Pokémon Company intellectual property, nor third-party libraries in `third_party/`, which retain their respective licenses. This fan-made preservation and research project is not affiliated with or endorsed by Nintendo, Game Freak, Creatures Inc., or The Pokémon Company.

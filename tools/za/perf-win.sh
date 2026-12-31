@@ -4,7 +4,7 @@
 # settings, the save (the game autosaves) and the shader cache - the player's are never touched. Then the [slow] lines
 # (frames over 50 ms, runtime/nvn/slowframe.c) summed up.
 #   GAME=<install folder> (with extracted/, save/save_0, larecomp.ini: the game code built and a save to start from)
-#   EXE=<lasrecomp.exe> (default: build/dist-za/ZA Recomp/lasrecomp.exe, with its DLLs next to it)
+#   EXE=<PokeLA-Victor.exe> (default: build/dist-za/PokeLA-Victor/PokeLA-Victor.exe, with its DLLs next to it)
 #   CACHE=cold (empty shader caches: every shader is new, as the first time a move is seen; default) | warm (the
 #   install's caches) | keep (the previous run's: what a second session finds)
 #   SHOT=<n>: the window every n frames in build/perf/build/frame_*.png (0: none, default)
@@ -14,8 +14,8 @@
 # Log: build/perf/perf.log. Like auto-win.sh: no MSYS timeout (it stalls the window) - killed after T s or 25 s with
 # no new frames.
 cd "$(dirname "$0")/../.." || exit 1
-[ -n "$GAME" ] || { echo "GAME=<the ZA Recomp folder> needed"; exit 1; }
-EXE=${EXE:-build/dist-za/ZA Recomp/lasrecomp.exe}
+[ -n "$GAME" ] || { echo "GAME=<the PokeLA-Victor folder> needed"; exit 1; }
+EXE=${EXE:-build/dist-za/PokeLA-Victor/PokeLA-Victor.exe}
 R=build/perf
 [ -f "$GAME/extracted/lasgame.dll" ] || { echo "no game code in $GAME/extracted"; exit 1; }
 rm -rf "$R/build" "$R/save" "$R/logs" "$R/perf.log"

@@ -1,6 +1,6 @@
 #!/bin/bash
-# ZA Recomp release for Linux x86-64, built natively (the Linux counterpart of tools/za/dist.sh):
-# build/dist/ZA Recomp-<version>-linux-x86_64.AppImage. No game code or game files: the start screen reads the player's
+# PokeLA-Victor release for Linux x86-64, built natively (the Linux counterpart of tools/za/dist.sh):
+# build/dist/PokeLA-Victor-<version>-linux-x86_64.AppImage (+ .tar.gz). No game code or game files: the start screen reads the player's
 # own .xci / .nsp with their prod.keys (zaimport/) or an extracted exefs + romfs, and recompiles the game on their
 # machine (lasgen/ = tools/gen.py frozen by PyInstaller, zig/ = the compiler, gamelib-src/ = the headers it includes).
 # Built against this machine's glibc: the AppImage runs on distributions at least as new (Linux Mint 22 / Ubuntu 24.04
@@ -86,13 +86,13 @@ cp third_party/fonts/BIZUDPGothic/OFL.txt "$D/BIZUDPGothic-OFL.txt"
 cp third_party/fonts/DejaVu/DejaVuSans.ttf third_party/fonts/DejaVu/DejaVuSans-Bold.ttf "$D/"  # (last-resort fonts)
 cp third_party/fonts/DejaVu/LICENSE "$D/DejaVu-LICENSE.txt"
 cp README.md LICENSE "$D/"  # (licenses and source links of the bundled components: README "License")
+cp -R licenses "$D/"
 mkdir -p "$D/docs" && cp docs/XBOX-ATTACK-LAYOUT.md "$D/docs/"
 # the Xbox / PlayStation button icons (as tools/za/dist.sh): copied into the data folder at start (runtime/paths.c
 # sync_bundled_prompts), where the game reads them; missing before, so Linux showed the Switch's letters
 [ -d textures/prompts ] && mkdir -p "$D/textures" && cp -R textures/prompts "$D/textures/"
 cp tools/za/za-default.ini "$D/za-default.ini"  # (not larecomp.ini: the data folder holds the player's own)
 cp recomplauncher.json "$APPDIR/"
-cp docs/ZstdSharp-LICENSE.txt "$D/"
 cp tools/linux/AppRun "$APPDIR/" && chmod +x "$APPDIR/AppRun"
 cat > "$APPDIR/pokelrecomp.desktop" <<EOF
 [Desktop Entry]

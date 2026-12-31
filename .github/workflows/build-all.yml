@@ -119,9 +119,6 @@ jobs:
       - name: Verify Output Zip
         shell: pwsh
         run: |
-          if (Test-Path "build/dist-za/ZA-Recomp-windows.zip") {
-            Move-Item -Force "build/dist-za/ZA-Recomp-windows.zip" "build/dist-za/PokeLA-Victor-windows-x64.zip"
-          }
           if (!(Test-Path "build/dist-za/PokeLA-Victor-windows-x64.zip")) {
             throw "Expected package build/dist-za/PokeLA-Victor-windows-x64.zip was not found!"
           }

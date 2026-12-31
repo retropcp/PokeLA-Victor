@@ -1,5 +1,5 @@
 #!/bin/bash
-# ZA Recomp release for Windows: build/dist-za/ZA Recomp/ (ZIP=1: + ZA-Recomp-windows.zip). No game code or game files:
+# PokeLA-Victor release for Windows: build/dist-za/PokeLA-Victor/ (ZIP=1: + PokeLA-Victor-windows-x64.zip). No game code or game files:
 # the start screen reads the player's own .xci / .nsp with their prod.keys (zaimport/) and recompiles the game on their
 # machine (lasgen/ = tools/gen.py frozen by PyInstaller, zig/ = the compiler, gamelib-src/ = the headers it includes).
 # Run from Git Bash with MSYS2 (UCRT64) installed, Python 3.12 (py launcher) and the .NET 8 SDK. Downloads once: zig
@@ -78,7 +78,7 @@ fi
 USERPROFILE="$(cygpath -w ~)" build/prompts-venv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN \
     --distpath build/helper --workpath build/pyinstaller-prompts tools/zaprompts.spec
 build/helper/zaprompts/zaprompts.exe --xbox-attack-layout-version  # refuse a ZIP with an older/incomplete helper
-# 3. the LGPL FFmpeg, the exe (release: no console, log in lasrecomp.log) and zig with its runtime built ahead of time
+# 3. the LGPL FFmpeg, the exe (release: no console, logs under logs/PokeLA-Victor.log) and zig with its runtime built ahead of time
 SRC_FF=build/deps-win/src/ffmpeg-9.0.2.tar.xz
 if [ ! -f "$SRC_FF" ]; then
     mkdir -p build/deps-win/src
@@ -127,7 +127,7 @@ cp docs/releases.md "$D/docs/"
 cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf "$D/"
 cp third_party/fonts/Baloo2/OFL.txt "$D/Baloo2-OFL.txt"
 cp README.md LICENSE recomplauncher.json "$D/"
-cp docs/ZstdSharp-LICENSE.txt "$D/"
+cp -R licenses "$D/"
 [ -d textures/prompts ] && mkdir -p "$D/textures" && cp -R textures/prompts "$D/textures/"
 mkdir -p "$D/docs"
 cp docs/XBOX-ATTACK-LAYOUT.md "$D/docs/"

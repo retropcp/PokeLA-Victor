@@ -1,53 +1,93 @@
-# Building LAS Recomp on Windows (x86-64)
+# Building on Windows
 
-Status: part of main. Builds and runs the game on Vulkan (with your own game files); `make dist` packages the
-release zip.
+PokeLA-Victor is built from an **MSYS2 UCRT64** shell with clang, lld,
+make, Python 3.12 and the .NET 8 SDK. The release build produces
+`PokeLA-Victor-windows-x64.zip`, a folder with `PokeLA-Victor.exe` and its
+helpers. No game code or game files are included: the start screen builds the
+game from the player's own files.
 
 ## One-time setup
-Run in PowerShell from the repo root:
 
-    powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1
+From PowerShell in the repository root:
 
-This installs MSYS2 (UCRT64: clang, lld, make, SDL3, FFmpeg, Vulkan loader + headers, shaderc, Vulkan Memory
-Allocator, validation layers), Python 3.12 for the tools (`tools\venv`: unicorn, capstone, lz4) and the randomizer
-(`third_party\LAS-Randomizer\venv`) and switches the clone to LF line endings.
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1
+```
 
-## Build
-From an MSYS2 UCRT64 shell, or Git Bash with MSYS2 first on PATH:
+This installs MSYS2 and the UCRT64 toolchain packages (clang, lld, make,
+SDL3, FFmpeg, Vulkan headers/loader, shaderc, VMA, nasm), Python 3.12, the
+tools virtualenv, and configures LF line endings so the bash scripts work.
 
-    export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
-    make gen        # once: recompile the game from extracted/exefs (your own game files; see the start screen)
-    make -j         # -> build/lasrecomp.exe and the game code library build/lasgame.dll
+For a release build you also need the **.NET 8 SDK** (`dotnet` on `PATH`).
+The release script downloads Zig, the XeSS runtime SDK, the LGPL FFmpeg build
+and the Python packages used by its frozen helpers on first use.
 
-Without `generated/` only the app is built: the start screen builds the game code itself when you set up the game
-files (as for players), given the generator and the compiler (`make gen-helper`, `tools/fetch_zig.sh`).
-`make runtime-objs` compiles the runtime only (quick check).
+Open an **MSYS2 UCRT64** shell (or put `C:\msys64\ucrt64\bin` and
+`C:\msys64\usr\bin` first on `PATH`) and from the repository root run the
+build.
 
-Run from a shell that has `C:\msys64\ucrt64\bin` on PATH (SDL3, FFmpeg, Vulkan, shaderc DLLs).
+## Release build
 
-## Package
-    make rando-helper   # the seed generator without Python (build/helper/rando-gen)
-    make gen-helper     # the game code generator without Python (build/helper/lasgen)
-    tools/fetch_zig.sh  # the compiler the start screen builds the game code with (build/zig)
-    make dist           # -> build/dist/LAS Recomp-<version>-windows.zip (no game code inside)
+```bash
+# Produces build/dist-za/PokeLA-Victor/
+bash tools/za/dist.sh
 
-The zip's `LAS Recomp/` folder holds `lasrecomp.exe` (icon from `docs/icon/icon.ico`, via windres),
-`rando-gen/` and the MSYS2 DLLs. No installer: game files, saves, seeds and settings are kept next to the exe, so
-the folder must be writable (the app says so and quits if it isn't, e.g. under Program Files). A source checkout
-with `extracted/` in the starting folder keeps using that folder instead.
+# Also creates build/dist-za/PokeLA-Victor-windows-x64.zip
+ZIP=1 bash tools/za/dist.sh
+```
 
-## Differences from macOS
-- Guest window 0x70_0000_0000..0x73_2000_0000 is reserved with VirtualAlloc and committed per region
-  (kernel regions, modules, HLE heap); stray first touches are committed by a vectored exception handler.
-- AArch64 FP/SIMD instructions are lowered to C (`gen.py --simd=c`, the default on non-arm64 hosts) instead of
-  inline-asm passthrough.
-- Renderer: Vulkan (runtime/nvn/vulkan) instead of Metal; shaders are translated to GLSL and compiled with
-  shaderc. macOS keeps Metal.
-- Seed switches and "Title screen" reboot the game in place on both (runtime/main.c); the only re-exec left is
-  the startup retry when the guest window is taken, which on Windows starts a new process and exits.
+The release app is `PokeLA-Victor.exe` with `PokeLA-Victor.dll.a`, built in
+`build/za-dist/` with `RELEASE=1`, `GENARCH=-march=x86-64-v3` and
+`GENOPT="-O1 -DGUEST_VOLATILE"`. The package also contains the frozen
+generator (`lasgen/`), button prompt helper (`zaprompts/`), the slimmed Zig
+compiler, `zaimport/`, `gamelib-src/`, the LGPL FFmpeg DLLs, fonts, icons,
+`recomplauncher.json`, `licenses/` and the player docs.
 
-## Tests
-- `tools/test_translate.sh`: shader translator fuzz (MSL output unchanged, GLSL compiles and validates).
-- `tools/test_vk_pipelines.sh`: fuzzed shaders through the backend's compile/reflection into real pipelines.
-- `LARECOMP_VK_VALIDATION=1` with `VK_ADD_LAYER_PATH` pointing at `C:\msys64\ucrt64\bin`: Khronos validation layer.
-- Run test windows directly, not under MSYS `timeout` (it stalls the window).
+Set `EXTRACTOR=1` to also build and include the optional standalone
+PokeL-Extractor. The default package has no game code and no game files.
+
+## Development build
+
+Game code (if you want it linked into a local development library) comes
+from your own legally dumped files, never committed. Put the extracted
+game files in `extracted/` and generate the C sources:
+
+```bash
+make gen
+```
+
+Build the application (no game code linked in):
+
+```bash
+make -j"$(nproc)" B=build/za-dist DEPS="$PWD/build/deps-win" RELEASE=1 \
+  GENARCH=-march=x86-64-v3 GENOPT="-O1 -DGUEST_VOLATILE" \
+  build/za-dist/PokeLA-Victor.exe
+```
+
+Use `make runtime-objs` to rebuild only the host runtime objects, or run the
+Windows tests from the repository root with the Python in `tools/venv`:
+
+```bash
+tools/venv/Scripts/python.exe tools/test_release.py
+tools/venv/Scripts/python.exe tools/test_launcher_package.py build/dist-za/PokeLA-Victor
+```
+
+`build/deps-win` is built by `tools/build_deps_windows.sh` (called from
+`tools/za/dist.sh`): an LGPL FFmpeg build, without GPL codecs. The release
+script checks that no `x264`/`x265`/`xvid` libraries are packaged.
+
+The program runs in portable mode next to the executable: the data folder,
+`logs/`, saves, mods and settings live beside `PokeLA-Victor.exe`. Keep it in
+a writable folder outside protected system directories.
+
+## Notes
+
+- The game code is compiled on the player's machine at first launch by the
+  bundled `lasgen` and `zig`; the app binary itself must never contain game
+  code (`nm` check in `tools/za/dist.sh`).
+- Changing generator sources, `runtime/cpu.h`, `runtime/simd.h`,
+  `runtime/gamelib.h` or `runtime/hle/hle_symbols.txt` changes `GAMELIB_ID`,
+  which makes players recompile the game code. Prefer runtime/UI changes when
+  possible.
+- Tests are not run by CI for every script; see `tools/test_*` and
+  [releases](releases.md) for the release workflow.
