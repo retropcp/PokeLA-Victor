@@ -3,6 +3,62 @@
 #include <stdio.h>
 #include "../runtime/hle/pla_world_wire.h"
 
+static void test_rides(void) {
+    uint8_t base_pose[1144] = {'P','2'}, b[1144], expanded[1144];
+    base_pose[37] = 1;
+    int16_t one = 32767;
+    for (int j = 0; j < BODY_JOINTS; ++j) memcpy(base_pose+38+8*j+6, &one, 2);
+    memcpy(base_pose+WORLD_POSE_BYTES, "H2", 2);
+    int state = WORLD_POSE_BYTES + WORLD_HAND_BYTES;
+    memcpy(base_pose+state, "S1", 2);
+    base_pose[state+6] = NMIRROR;
+    int size = state + WORLD_STATE_BYTES;
+    int base = world_transcode_pose(b, sizeof b, base_pose, size, true);
+    assert(base == WORLD_POSE3_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES);
+    float saddle[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1};
+    float half_turn[16] = {-1,0,0,0, 0,1,0,0, 0,0,-1,0, 0,0,0,1};
+    RidePose src = {.count = RIDE_JOINTS, .offset = {42,-6210,17}}, dst = {0};
+    assert(!ride_orientation(src.q[0], (float[16]){0}));
+    assert(ride_orientation(src.q[0], saddle));
+    assert(ride_orientation(src.q[1], half_turn));
+    for (int j = 0; j < RIDE_JOINTS; ++j) src.q[2+j][3] = 32767;
+    for (int type = 1; type <= RIDE_TYPES; ++type) {
+        b[1] = '3';
+        src.type = type;
+        int n = world_append_ride(b, sizeof b, base, &src);
+        assert(n <= 1144 && n > base && b[1] == '4');
+        assert(!world_append_ride(b, n-1, base, &src));
+        assert(world_read_ride(&dst, b, n) == base);
+        assert(world_transcode_pose(expanded, sizeof expanded, b, base, false) == size);
+        assert(!memcmp(expanded, base_pose, size) && world_pose_state(expanded, size) == WORLD_STATE_BYTES);
+        assert(dst.type == type && dst.count == RIDE_JOINTS && dst.offset[1] == -6210);
+        assert(dst.q[1][1] == 32767 && dst.q[0][2] > 23165);
+        assert(!world_read_ride(&dst, b, n-1));
+        b[n-1] = RIDE_JOINTS+1;
+        assert(!world_read_ride(&dst, b, n));
+        b[n-1] = RIDE_JOINTS;
+        b[n-2] = 6;
+        assert(!world_read_ride(&dst, b, n));
+    }
+    Playback p = {0};
+    float pos[5] = {0,70,0,0,0};
+    assert(playback_push(&p, 1000, 1000, pos) == SNAP_OK);
+    p.snap[0].ride = src;
+    assert(playback_push(&p, 1032, 1032, pos) == SNAP_OK);
+    p.snap[1].ride = src;
+    for (int j = 0; j < 4; ++j) p.snap[1].ride.q[0][j] *= -1;
+    playback_draw(&p, 1086);
+    float q[4];
+    ride_rotation(q, &p, 0);
+    assert(p.ride_b == 1 && fabsf(q[2]-.707107f) < .0001f && q[3] > .7f);
+    p.snap[1].ride.type = 3;
+    playback_draw(&p, 1087);
+    assert(p.ride_a == p.ride_b); // never blend two different skeletons
+    for (int i = 2; i <= NSNAP; ++i)
+        assert(playback_push(&p, 1000+32*i, 1000+32*i, pos) == SNAP_OK);
+    assert(!p.snap[NSNAP-1].ride.type);
+}
+
 static void test_wrap_and_turn(void) {
     Playback p = {0};
     float a[5] = {0, 1, 2, 3.10f, 0}, b[5] = {1, 2, 3, -3.10f, 1};
@@ -358,11 +414,12 @@ static void test_held_turn(void) {
 }
 
 static void test_partner_contact(void) {
-    float bounds[3], origin[3] = {10, 5, 7};
-    trainer_bounds(bounds, origin, (float[]){16,5,10});
-    assert(bounds[0] == 16 && bounds[1] == 5 && bounds[2] == 10);
-    trainer_bounds(bounds, origin, (float[]){-38,5,71});
-    assert(bounds[0] == 4 && bounds[1] == 5 && bounds[2] == 15);
+    float origin[3] = {10, 5, 7};
+    assert(world_native_gait(.7f, false, origin, origin) == .7f);
+    assert(!world_native_gait(1, true, origin, origin));
+    assert(!world_native_gait(1, false, origin, (float[]){10,22,7}));
+    assert(world_audible(origin, (float[]){42,5,7}, 32));
+    assert(!world_audible(origin, (float[]){42,6,7}, 32));
     WorldPartner local = {.species=453, .scale=1, .at={4,0,3,0}};
     PartnerSize size = {50,140};
     PartnerContact owner, visitor;
@@ -626,6 +683,7 @@ static void test_party_playback(void) {
 
 int main(void) {
     test_party_playback();
+    test_rides();
     test_compact();
     test_pose();
     test_partner_root();

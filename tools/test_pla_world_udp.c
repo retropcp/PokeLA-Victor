@@ -30,13 +30,13 @@ static void select_side(bool host, net_sock_t sock) {
 }
 
 static void burst(bool host, net_sock_t src, net_sock_t dst) {
-    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3, 0, 3, 3, 3, 0, 3, 2, 0, 0, 3};
+    static const int kinds[] = {0, 1, 2, 3, 3, 3, 3, 0, 3, 3, 3, 0, 3, 2, 0, 0, 3, 2, 0};
     static const int sizes[] = {636, 101, 121, 90, 10, 202, 636, 640, 640, 226, 640, 761, NET_WORLD_MAX,
-                                2, 418, 539, 11};
+                                2, 418, 539, 11, 2, 1061};
     enum { COUNT = sizeof kinds / sizeof kinds[0] };
     uint8_t data[COUNT][NET_WORLD_MAX] = {{'P','2'}, {'O','1'}, {'S','1'}, {'T','1'}, {'H','1'}, {'B','1'}, {'B','1'},
                                           {'P','2'}, {'B','2'}, {'B','3'}, {'B','3'}, {'P','2'}, {'B','3'},
-                                          {'C','1'}, {'P','3'}, {'P','3'}, {'B','4'}};
+                                          {'C','1'}, {'P','3'}, {'P','3'}, {'B','4'}, {'C','3'}, {'P','4'}};
     select_side(host, src);
     for (int i = 0; i < COUNT; i++) {
         if (sizes[i] > 2) data[i][sizes[i]-1] = 42 + i;

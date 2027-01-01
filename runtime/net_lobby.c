@@ -3174,7 +3174,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             uint8_t plain[NET_WORLD_MAX];
             size_t ct_len = len - 48;
             if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0) {
-                if (report && ct_len >= 33 && plain[0] == 'P' && (plain[1] == '2' || plain[1] == '3')) {
+                if (report && ct_len >= 33 && plain[0] == 'P' && (plain[1] == '2' || plain[1] == '3' || plain[1] == '4')) {
                     uint8_t receipt[16];
                     put_u64(receipt, g.instance_id);
                     put_u64(receipt + 8, src_uid);

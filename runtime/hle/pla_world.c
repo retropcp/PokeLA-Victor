@@ -121,14 +121,23 @@ typedef struct {
     float at[4];
     bool valid;
     PackedPose pose;
+    int16_t orientation[4];
 } LocalSample;
+static _Atomic unsigned active_ride;
+static struct {
+    RidePose pose;
+    float at[4];
+    uint64_t frame;
+} local_ride;
 static LocalSample local_sample;
 // Render workers can run concurrently with camera and model jobs. Publish a
 // complete pose, and use atomics only as a fast filter for unrelated models.
 typedef struct {
     _Atomic uint64_t owner, actl, held_owner;
-    float draw[4], bounds[3], move_front;
+    float draw[4], listener[3], move_front;
     BodyPose body;
+    bool mounted;
+    float saddle[4];
     float (*matrices)[16];
     float hand_mat[16], hand_scale[3], tag_height;
     bool hand_valid, flying;
@@ -142,14 +151,16 @@ static void publish_pose(Own *o, const Playback *play) {
     pthread_mutex_lock(&render_lock);
     if (play) {
         memcpy(r->draw, play->tgt, sizeof r->draw);
-        trainer_bounds(r->bounds, g_me, play->tgt);
+        memcpy(r->listener, g_me, sizeof r->listener);
         // Physics-only samples must not toggle between the native NPC
         // idle and an established peer rig. Releases clear the binding,
         // so a new occupant can still use the legacy gait-only fallback.
         if (play->body.valid || r->owner != o->owner)
             r->body = play->body;
         if (r->body.valid && !r->matrices) r->matrices = hle_alloc(MAX_BONES * sizeof *r->matrices);
-        r->move_front = play->tgt_gait;
+        r->mounted = play->snap[play->ride_a].ride.type != 0;
+        r->move_front = world_native_gait(play->tgt_gait, r->mounted, g_me, play->tgt);
+        if (r->mounted) ride_rotation(r->saddle, play, 0);
     }
     if (!play || r->owner != o->owner || !r->body.valid) {
         r->hand_valid = false;
@@ -428,7 +439,8 @@ static unsigned g_nctl;
 static void reset_level_bindings(void) {
     for (int i = 0; i < NOWN; i++) publish_pose(&g_own[i], NULL);
     pthread_mutex_lock(&render_lock);
-    local_sample.frame = 0;
+    local_sample.frame = local_ride.frame = 0;
+    active_ride = 0;
     pthread_mutex_unlock(&render_lock);
     g_navn = g_nctl = 0;
     memset(g_navchr, 0, sizeof g_navchr);
@@ -781,7 +793,7 @@ typedef struct {
 #define CONTACT_IN  5.0f
 #define CONTACT_OUT 7.0f
 typedef struct {
-    uint64_t id, heard_ns, retry_ns, compact_ns, wide_ns;
+    uint64_t id, heard_ns, retry_ns, compact_ns, wide_ns, ride_ns;
     int gender, own;
     bool have, has_seq, has_outfit;
     bool area_ok;
@@ -845,14 +857,17 @@ static void publish_tags(void) {
         Peer *p = &g_peers[i];
         if (!p->have || p->own < 0) continue;
         Own *o = &g_own[p->own];
-        if (o->state != 3 || !o->draw_valid || o->opacity <= 0) continue;
+        unsigned ride = p->play.snap[p->play.ride_a].ride.type;
+        if (o->state != 3 || !o->draw_valid || (!ride && o->opacity <= 0)) continue;
         WorldTag *tag = &tags[tag_count++];
         tag->uid = p->id;
-        tag->opacity = o->opacity;
+        tag->opacity = ride == 5 ? world_fade(o->fade_elapsed) : o->opacity;
         memcpy(tag->head, p->play.tgt, sizeof tag->head);
         pthread_mutex_lock(&render_lock);
         float height = g_render[p->own].tag_height;
         pthread_mutex_unlock(&render_lock);
+        // Keep the tag above Braviary's harness and Sneasler's basket.
+        if (ride == 4 || ride == 5) height = 2.1f;
         tag->head[1] += height > .35f && height < 2.2f ? height + .29f : 1.58f;
     }
     pthread_mutex_unlock(&tag_lock);
@@ -864,7 +879,7 @@ static float distance_squared(const float *a, const float *b) {
 }
 
 
-static bool sending_partners, send_details, send_compact, wide_party;
+static bool sending_partners, send_details, send_compact, wide_party, send_rides;
 static unsigned party_interval;
 
 static void peer_let_go(Cpu *c, Peer *p, const char *why) {
@@ -955,14 +970,20 @@ static void receive_state(uint64_t from, const uint8_t *b, int n, uint64_t now) 
 
 static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64_t now, uint32_t area) {
     uint64_t ms = now / 1000000ull;
-    if (n == 2 && b[0] == 'C' && (b[1] == '1' || b[1] == '2')) {
+    if (n == 2 && b[0] == 'C' && b[1] >= '1' && b[1] <= '3') {
         Peer *p = peer_for(from, now);
         if (p) p->compact_ns = now;
-        if (p && b[1] == '2') p->wide_ns = now;
+        if (p && b[1] >= '2') p->wide_ns = now;
+        if (p && b[1] == '3') p->ride_ns = now;
         return;
     }
     uint8_t expanded[NET_WORLD_MAX];
-    if (n >= 2 && b[0] == 'P' && b[1] == '3') {
+    RidePose ride = {0};
+    if (n >= 2 && b[0] == 'P' && (b[1] == '3' || b[1] == '4')) {
+        if (b[1] == '4') {
+            n = world_read_ride(&ride, b, n);
+            if (!n) return;
+        }
         n = world_transcode_pose(expanded, sizeof expanded, b, n, false);
         if (!n) return;
         b = expanded;
@@ -1046,6 +1067,7 @@ static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64
         p->held_seen_ms = ms;
     }
     snap->has_pose = pose_decode(&snap->pose, b, n);
+    if (snap->has_pose && ride.type) snap->ride = ride;
     p->gender = b[28];
 }
 
@@ -1085,7 +1107,7 @@ static int test_outfit(uint8_t *buf, int n, int i) {
 // Broadcast one format the whole room can read, including guests whose
 // traffic needs relay. New members start with legacy snapshots.
 static bool room_supports_compact(uint64_t now) {
-    wide_party = true;
+    send_rides = wide_party = true;
     uint64_t ids[MAXPEER];
     int count = net_lobby_world_uids(ids, MAXPEER);
     if (!count || count > MAXPEER) return false;
@@ -1094,6 +1116,7 @@ static bool room_supports_compact(uint64_t now) {
         while (k < MAXPEER && (!g_peers[k].have || g_peers[k].id != ids[i])) ++k;
         if (k == MAXPEER || !g_peers[k].compact_ns || now - g_peers[k].compact_ns > 6000000000ull)
             return false;
+        if (!g_peers[k].ride_ns || now - g_peers[k].ride_ns > 6000000000ull) send_rides = false;
         if (!g_peers[k].wide_ns || now - g_peers[k].wide_ns > 6000000000ull) wide_party = false;
     }
     return true;
@@ -1101,10 +1124,16 @@ static bool room_supports_compact(uint64_t now) {
 
 // Offline loopback: 2 follows beside us, 3 exercises four different rigs,
 // 4 moves a peer across the player's path and stops it for collision tests.
-static void send_world(Cpu *c, int mode, int kind, const uint8_t *data, int n, uint64_t now, uint32_t area) {
+static void send_world(Cpu *c, int mode, int kind, const uint8_t *data, int n, uint64_t now, uint32_t area, const RidePose *ride) {
     uint8_t compact[NET_WORLD_MAX];
     if (!kind && send_compact && n >= WORLD_POSE_BYTES) {
         int bytes = world_transcode_pose(compact, sizeof compact, data, n, true);
+        if (bytes && ride && send_rides) {
+            _Static_assert(WORLD_POSE3_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES +
+                           RIDE_FIXED + 5*RIDE_JOINTS <= NET_WORLD_MAX, "mounted movement exceeds lobby MTU");
+            int full = world_append_ride(compact, sizeof compact, bytes, ride);
+            if (full) bytes = full;
+        }
         if (bytes) data = compact, n = bytes;
     }
     if (!mode) {
@@ -1182,13 +1211,31 @@ static void world_net_tick(Cpu *c) {
     uint32_t area = pla_world_area_tag();
     pthread_mutex_lock(&render_lock);
     LocalSample sample = local_sample;
+    RidePose ride;
+    unsigned type = active_ride;
+    bool mounted = type && type == local_ride.pose.type && local_ride.frame && g_frame - local_ride.frame <= 6;
+    float mount_at[4];
+    if (mounted) {
+        ride = local_ride.pose;
+        memcpy(mount_at, local_ride.at, sizeof mount_at);
+    }
     pthread_mutex_unlock(&render_lock);
     // A slow present may take hundreds of ms with no game ticks. The
     // previous pose is still current then. The physics yaw can lag a turn.
     // During loading the first valid palette can still be at the model
     // origin. Wait for the local walking body before advertising a spawn
     // or placing a peer. Ignore a stale pre-warp palette as well.
-    if (me_ok && sample.frame && sample.owner == g_player_owner && g_frame - sample.frame <= 3 &&
+    // The walking controller can stay behind on the ground. Only accept
+    // the saddle transform paired with the current field's active mount.
+    mounted = mounted && sample.frame && sample.owner == g_player_owner;
+    if (mounted) {
+        bool seated = type != 5 && g_frame - sample.frame <= 6 && distance_squared(sample.at, mount_at) < 36;
+        memcpy(pos, seated ? sample.at : mount_at, sizeof pos);
+        yaw = mount_at[3];
+        me_ok = sample.valid = true;
+        memcpy(ride.q[0], seated ? sample.orientation : ride.q[1], sizeof ride.q[0]);
+        for (int j = 0; j < 3; ++j) ride.offset[j] = (int16_t)lroundf((mount_at[j]-pos[j])*4096);
+    } else if (me_ok && sample.frame && sample.owner == g_player_owner && g_frame - sample.frame <= 3 &&
         world_pose_near_body(pos, sample.at)) {
         memcpy(pos, sample.at, sizeof pos);
         yaw = sample.at[3];
@@ -1234,10 +1281,14 @@ static void world_net_tick(Cpu *c) {
         // C1 clients only have a datagram-sized expansion buffer.
         static const uint8_t wide[] = {'C','2'};
         net_lobby_send_world(2, wide, sizeof wide);
+        static const uint8_t rides[] = {'C','3'};
+        net_lobby_send_world(2, rides, sizeof rides);
         capability_ms = ms;
     }
     send_compact = mode ? mode == 2 : room_supports_compact(now);
     wide_party = send_compact && (mode || wide_party);
+    send_rides = send_compact && (mode || send_rides);
+    if (mounted && interval < 33) interval = 33;
     if (me_ok && ms - sent_ms >= interval) {
         uint8_t b[WORLD_POSE_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES] = {'P', '2'};
         uint32_t m32 = (uint32_t)ms;
@@ -1284,19 +1335,19 @@ static void world_net_tick(Cpu *c) {
                     memcpy(o+9+i*6, &kv[i], 4);
                 }
                 if (ordered) len += 7 + ns*6;
-                else send_world(c, mode, 2, o, 7 + ns*6, now, area);
+                else send_world(c, mode, 2, o, 7 + ns*6, now, area, NULL);
                 sent_seq = sq;
                 st_ms = ms;
             }
         }
-        if (!nearby || !ordered || !sent_ms || my_speed > 0.05f ||
+        if (mounted || !nearby || !ordered || !sent_ms || my_speed > 0.05f ||
             !world_defer_pose(last_pose, last_pose_n, b, len, ms - sent_ms)) {
             sent_ms = ms;
             seq++;
             memcpy(b+2, &seq, 2);
             last_pose_n = len;
             if (len == sizeof last_pose) memcpy(last_pose, b, sizeof last_pose);
-            send_world(c, mode, 0, b, len, now, area);
+            send_world(c, mode, 0, b, len, now, area, mounted ? &ride : NULL);
         }
     }
     if (me_ok) {  // ('O1': on change, and every second for who joined since)
@@ -1306,7 +1357,7 @@ static void world_net_tick(Cpu *c) {
             int n = encode_outfit(o, mine, pla_world_gender());
             memcpy(sent_outfit, mine, sizeof mine);
             outfit_ms = ms;
-            send_world(c, mode, 1, o, n, now, area);
+            send_world(c, mode, 1, o, n, now, area, NULL);
         }
     }
     uint8_t b[NET_WORLD_MAX];
@@ -1422,10 +1473,12 @@ static bool is_throw_vt(uint64_t vt) {
 // wrapper reference, and capture the model while THROW_SPAWN owns the action.
 typedef struct {
     uint64_t serial, wrapper, obj, owner, ready, vt;
-    uint64_t silent_emitter, emitter_serial;
+    uint64_t remote_emitter, emitter_serial;
+    bool silent;
     uint16_t item;
 } ThrowObject;
 static pthread_mutex_t throw_lock = PTHREAD_MUTEX_INITIALIZER;
+static float throw_listener[3];
 static ThrowObject g_throw_objmap[64];
 static uint64_t g_throw_serial;
 static _Atomic uint64_t g_throw_comp;
@@ -1665,6 +1718,244 @@ static bool partner_alive(uint64_t root, uint64_t serial) {
            *(const uint64_t *)(root + 0x60) == serial;
 }
 
+// PLA 1.1.1 preloads five special models per field. Their saddles and
+// skeletons differ from ordinary party members, even for the same species.
+// Keep a native descriptor copy without the local parent and load a
+// render-only instance on demand. No ride controller or save state is shared.
+#define RIDE_CALLBACK 0x7002604fc0ull
+#define LOAD_MODEL 0x7001252900ull
+#define RIDE_TOKEN 0x5249444500000000ull
+typedef struct {
+    uint64_t desc, alloc, args[2];
+    _Atomic uint64_t parent, level, root;
+} RideAsset;
+static RideAsset ride_assets[RIDE_TYPES+1];
+typedef struct {
+    uint64_t ticket, request, level, serial, retry, ready, glow;
+    bool summon;
+    _Atomic uint64_t skin;
+    unsigned type;
+    RigState pose;
+} RideModel;
+static RideModel mounts[MAXPEER];
+static uint32_t ride_serial;
+static uint64_t *ride_mem;
+static _Atomic uint64_t ride_manager;
+
+static void ride_template(Cpu *c) {
+    static const char *const names[] = {NULL, "pm1001_00_00", "pm1006_11_41", "pm1007_00_00",
+                                       "pm0628_00_41", "pm1003_00_41"};
+    const uint64_t *d = (const uint64_t *)c->x[3];
+    if (!guest_ptr((uintptr_t)d) || !guest_ptr(d[0]) || !guest_ptr(c->x[2])) return;
+    const char *path = *(const char **)(d[0]+16);
+    if (!guest_ptr((uintptr_t)path)) return;
+    unsigned type = 1;
+    while (type <= RIDE_TYPES && !strstr(path, names[type])) ++type;
+    if (type > RIDE_TYPES || !in_heap(d[36])) return;
+    uint64_t root = *(const uint64_t *)(d[36]+0x18)-0x50;
+    if (!in_heap(root) || *(const uint64_t *)(root+0x58) != d[36]) return;
+    RideAsset *asset = &ride_assets[type];
+    if (!asset->desc) asset->desc = (uint64_t)hle_alloc(0x400);
+    if (!asset->desc) return;
+    uint64_t *copy = (uint64_t *)(asset->desc+0x200);
+    memcpy(copy, d, 0x1f0);
+    copy[36] = copy[37] = copy[38] = 0; // optional parent weak reference and flag
+    if (asset->alloc) gcall(c, 0x7000a17558ull, asset->desc, 0, 0, 0);
+    gcall(c, 0x70009fadb8ull, asset->desc, (uint64_t)copy, 0, 0);
+    asset->alloc = c->x[1];
+    asset->root = root;
+    asset->parent = d[36];
+    memcpy(asset->args, (void *)c->x[2], sizeof asset->args);
+    asset->level = g_level;
+}
+
+// Dispose the descriptor while the original field allocator is still live.
+// A later visit to the map can reuse these addresses with a new generation.
+static int ride_root_destroy(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (g_game_is_la || !c->x[0]) return 0;
+    for (int i = 1; i <= RIDE_TYPES; ++i) {
+        RideAsset *asset = &ride_assets[i];
+        if (asset->root != c->x[0]) continue;
+        asset->level = asset->root = asset->parent = 0;
+        asset->alloc = 0;
+        gcall(c, 0x7000a17558ull, asset->desc, 0, 0, 0);
+        break;
+    }
+    return 0;
+}
+
+// The native completion closure owns its result. Consume only our own
+// tickets, including stale completions after switching rides or maps.
+static int ride_job(Cpu *c, uint64_t addr) {
+    if (g_game_is_la) return 0;
+    if (addr == LOAD_MODEL) {
+        if (c->x[30] == 0x70025d8614ull) ride_manager = c->x[0];
+        return 0;
+    }
+    if (!in_heap(c->x[0]) || !in_heap(c->x[1])) return 0;
+    uint64_t ticket = *(const uint64_t *)c->x[0];
+    if ((ticket & 0xffffffff00000000ull) != RIDE_TOKEN) return 0;
+    uint64_t *result = (uint64_t *)c->x[1], job = *result;
+    *result = 0;
+    uint64_t skin = in_heap(job) ? *(const uint64_t *)(job+0x68) : 0;
+    if (in_heap(skin) && *(const uint64_t *)skin == MODEL_OBJ_VTABLE) {
+        uint64_t rc = *(const uint64_t *)(skin+0x58);
+        if (in_heap(rc) && *(const uint64_t *)(rc+0x18) == skin+0x50) {
+            gcall(c, 0x7002954690ull, skin, 0, 0, 0);
+            pthread_mutex_lock(&render_lock);
+            for (int i = 0; i < MAXPEER; ++i) {
+                RideModel *model = &mounts[i];
+                if (model->ticket != ticket || model->ready) continue;
+                __sync_add_and_fetch((uint32_t *)(rc+12), 1);
+                model->ready = skin;
+                break;
+            }
+            pthread_mutex_unlock(&render_lock);
+        }
+    }
+    release_rc_obj(c, job);
+    return 1;
+}
+
+static void ride_request(Cpu *c, RideModel *model, unsigned type, uint64_t ms) {
+    RideAsset *asset = &ride_assets[type];
+    uint64_t manager = ride_manager;
+    uint64_t root = asset->root, parent = asset->parent;
+    if (!root || !parent || *(const uint64_t *)(parent+0x18) != root+0x50) return;
+    if (asset->level != g_level || !in_heap(manager) || !in_heap(asset->alloc)) return;
+    const uint64_t *slot = *(const uint64_t *const *)0x700427a788ull;
+    if (!in_heap((uintptr_t)slot) || !in_heap(*slot)) return;
+    uint64_t service = *slot;
+    if (!ride_mem) ride_mem = hle_alloc(0x100);
+    uint64_t *mem = ride_mem;
+    if (!mem) return;
+    memset(mem, 0, 0x100);
+    memcpy(mem, asset->args, sizeof asset->args);
+    uint64_t job = gcall4(c, CREATE_MODEL, 0, asset->alloc, (uint64_t)mem, asset->desc, 0);
+    if (!in_heap(job)) return;
+    uint64_t rc = *(const uint64_t *)(job+0x58);
+    __sync_add_and_fetch((uint32_t *)(rc+12), 1);
+    // The ride loader transfers a scene-service weak reference into the job.
+    gcall(c, 0x7001d65a40ull, service, 0, 0, (uint64_t)(mem+12));
+    gcall(c, 0x700125ad58ull, job+0x268, (uint64_t)(mem+12), 0, 0);
+    mem[2] = job;
+    // The game's single-word callback closure copies the ticket by value.
+    mem[3] = RIDE_CALLBACK;
+    mem[4] = 0x7002606574ull;
+    mem[5] = 0x7002606578ull;
+    mem[6] = 0x7002606584ull;
+    pthread_mutex_lock(&render_lock);
+    mem[7] = model->ticket = RIDE_TOKEN | ++ride_serial;
+    model->type = type;
+    model->level = g_level;
+    model->retry = ms + 3000;
+    pthread_mutex_unlock(&render_lock);
+    uint64_t save = c->x[8];
+    c->x[8] = (uint64_t)(mem+10);
+    gcall4(c, LOAD_MODEL, manager, 0, (uint64_t)(mem+2), (uint64_t)(mem+3), 0);
+    c->x[8] = save;
+    model->request = mem[10];
+    release_rc_obj(c, mem[2]);
+}
+
+static void ride_drop(Cpu *c, int i) {
+    RideModel *model = &mounts[i];
+    pthread_mutex_lock(&render_lock);
+    uint64_t skin = model->skin, request = model->request, ready = model->ready;
+    bool current = model->level == g_level;
+    model->skin = model->ready = model->request = model->ticket = model->type = 0;
+    model->glow = 0;
+    model->summon = false;
+    pthread_mutex_unlock(&render_lock);
+    if (!current) return;
+    if (partner_alive(skin, model->serial)) release_rc_obj(c, skin);
+    if (ready) release_rc_obj(c, ready);
+    if (request) release_rc_obj(c, request);
+}
+
+static bool partner_fx_ready(uint64_t fx);
+static uint64_t character_emitter(uint64_t owner);
+static void partner_post(Cpu *c, uint64_t emitter, const char *event);
+
+// The five native ride loaders resolve the same field resource before
+// the play call at 0x70025350e0. Bind our copy to the detached ride,
+// never to the receiver's own ride controller or the parked trainer.
+static void ride_summon(Cpu *c, RideModel *model, uint64_t trainer, const float at[3]) {
+    if (!model->summon) return;
+    if (!model->glow) {
+        uint64_t *io = ride_mem + 16;
+        io[0] = 0xd5c964d358df1941ull;
+        io[1] = model->skin;
+        io[2] = 0;
+        gcall(c, 0x70025b7758ull, (uintptr_t)io, (uintptr_t)(io+1), 1, (uintptr_t)(io+2));
+        if (!in_heap(io[2])) { model->summon = false; return; }
+        model->glow = io[2];
+        gcall(c, 0x7002b90b3cull, model->glow, 0, 0, 0);
+        release_rc_obj(c, model->glow);
+    }
+    // A component can exist before its effect resource is resolved.
+    // The guest play function unconditionally dereferences both objects.
+    if (!partner_fx_ready(model->glow)) return;
+    model->summon = false;
+    gcall(c, 0x7002b90b50ull, model->glow, 1, 0, 0);
+    if (ENV("LARECOMP_WORLD_TEST")) LOG("[ride] summon %u\n", model->type);
+    if (!world_audible(g_me, at, 32)) return;
+    static const char *const cries[] = {NULL, "PLAY_PV_RD_899_00", "PLAY_PV_RD_902_00",
+        "PLAY_PV_RD_901_00", "PLAY_PV_RD_628_00", "PLAY_PV_RD_903_00"};
+    uint64_t emitter = character_emitter(model->skin);
+    if (!emitter) emitter = character_emitter(trainer);
+    if (emitter) partner_post(c, emitter, cries[model->type]);
+}
+
+static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
+    int i = (int)(p-g_peers);
+    RideModel *model = &mounts[i];
+    Playback *play = &p->play;
+    const RidePose *a = &play->snap[play->ride_a].ride, *b = &play->snap[play->ride_b].ride;
+    if (model->type && (model->type != a->type || model->level != g_level ||
+        (model->skin && !partner_alive(model->skin, model->serial)))) ride_drop(c, i);
+    if (!a->type) return;
+    if (!model->skin) {
+        pthread_mutex_lock(&render_lock);
+        uint64_t ready = model->ready;
+        model->ready = 0;
+        pthread_mutex_unlock(&render_lock);
+        if (!ready) {
+            if (model->type && ms >= model->retry) ride_drop(c, i);
+            if (!model->type) ride_request(c, model, a->type, ms);
+            return;
+        }
+        model->serial = *(const uint64_t *)(ready+0x60);
+        model->skin = ready;
+        model->summon = true;
+        if (ENV("LARECOMP_WORLD_TEST"))
+            LOG("[ride] peer %d mounted type=%u joints=%u\n", i, a->type, a->count);
+
+    }
+    uint64_t skin = model->skin;
+    float srt[11] = {1,1,1}, t = play->ride_blend;
+    ride_rotation(srt+4, play, 1);
+    for (int j = 0; j < 3; ++j)
+        srt[8+j] = play->tgt[j] + (a->offset[j] + (b->offset[j]-a->offset[j])*t)/4096;
+    memcpy((void *)(skin+0xb0), srt, sizeof srt);
+    *(uint8_t *)(skin+0xe0) = 1;
+    unfreeze(skin);
+    ride_summon(c, model, g_own[p->own].owner, srt+8);
+    RigState rig = {.count = a->count};
+    for (int k = 0; k < a->count; ++k) {
+        ride_rotation(rig.q[k], play, k+2);
+        rig.animated[k] = RIG_ROTATION;
+        if (k >= RIDE_ROOTS) continue;
+        rig.animated[k] |= RIG_POSITION;
+        for (int j = 0; j < 3; ++j)
+            rig.xyz[k][j] = (a->roots[k][j] + (b->roots[k][j]-a->roots[k][j])*t)/4096;
+    }
+    pthread_mutex_lock(&render_lock);
+    model->pose = rig;
+    pthread_mutex_unlock(&render_lock);
+}
+
 static int partner_factory_hook(Cpu *c, uint64_t addr) {
     if (g_game_is_la) return 0;
     // Only the party preload path. Wild encounters also use this builder.
@@ -1741,6 +2032,7 @@ static void partner_fx_init(Cpu *c, PartnerModel *model) {
 
 static bool partner_fx_ready(uint64_t fx) {
     return in_heap(fx) && *(const uint64_t *)fx == 0x7004194fa8ull &&
+           in_heap(*(const uint64_t *)(fx + 0x278)) &&
            in_heap(*(const uint64_t *)(fx + 0x2e8));
 }
 
@@ -1769,6 +2061,8 @@ static void partner_fx(Cpu *c, PartnerModel *model, float scale) {
 // separate from the field root and the trainer. Use local event names
 // only. The game copies the descriptor during PostEvent.
 static void partner_post(Cpu *c, uint64_t emitter, const char *event) {
+    if (!partner_mem) partner_mem = hle_alloc(0x190);
+    if (!partner_mem) return;
     uint64_t *desc = partner_mem + 38;
     char *name = (char *)(partner_mem + 42);
     size_t len = strlen(event);
@@ -1796,6 +2090,10 @@ static uint64_t character_emitter(uint64_t owner) {
 
 static void partner_sound(Cpu *c, PartnerModel *model, const PartnerRender *r, uint64_t trainer) {
     if (!model->pending_audio) return;
+    if (!world_audible(g_me, model->mon.at, 36)) {
+        model->pending_audio = 0;
+        return;
+    }
     uint64_t skin = r->skin;
     if (!in_heap(skin) || *(const uint64_t *)(skin + 0x270) != r->parent) return;
     uint64_t emitter = character_emitter(skin);
@@ -2143,6 +2441,7 @@ static void partner_update(Cpu *c, Peer *p, int i, unsigned visible) {
 
 static void throw_peer_release(Cpu *c, int peer_idx) {
     Peer *p = &g_peers[peer_idx];
+    ride_drop(c, peer_idx);
     throw_show(c, p, false);
     if (p->spawn_wrapper) throw_drop_wrapper(c, p);
     p->held_item = p->spawn_item = 0;
@@ -2177,7 +2476,7 @@ static void throw_reset(void) {
 // A partner uses the ordinary projectile for flight only. Its appearance,
 // cry and recall have separate emitters. Match the weak handle and generation
 // so an empty ball reusing the same storage keeps its normal audio.
-static void mute_partner_projectile(uint64_t obj) {
+static void bind_projectile_audio(uint64_t obj, bool partner) {
     if (!in_heap(obj)) return;
     uint64_t ref = *(const uint64_t *)(obj + 0x380);
     if (!in_heap(ref)) return;
@@ -2187,7 +2486,8 @@ static void mute_partner_projectile(uint64_t obj) {
     pthread_mutex_lock(&throw_lock);
     ThrowObject *o = throw_find_locked(obj);
     if (o) {
-        o->silent_emitter = emitter;
+        o->remote_emitter = emitter;
+        o->silent = partner;
         o->emitter_serial = *(const uint64_t *)(emitter + 0x60);
     }
     pthread_mutex_unlock(&throw_lock);
@@ -2201,8 +2501,10 @@ static int ready_sound_hook(Cpu *c, uint64_t addr) {
         pthread_mutex_lock(&throw_lock);
         for (int i = 0; i < 64; ++i) {
             const ThrowObject *o = &g_throw_objmap[i];
-            if (o->silent_emitter == c->x[0] && o->emitter_serial == *(const uint64_t *)(c->x[0]+0x60)) {
-                silent = true;
+            if (o->remote_emitter == c->x[0] && o->emitter_serial == *(const uint64_t *)(c->x[0]+0x60)) {
+                silent = o->silent;
+                if (!silent && in_heap(o->owner) && *(const uint64_t *)o->owner == MODEL_OBJ_VTABLE)
+                    silent = !world_audible(throw_listener, (const float *)(o->owner+0xa0), 32);
                 break;
             }
         }
@@ -2213,12 +2515,27 @@ static int ready_sound_hook(Cpu *c, uint64_t addr) {
         if (desc[2] < 5 || !guest_ptr(desc[1]) || desc[1] > GUEST_HI-5 ||
             memcmp((const void *)desc[1], "PLAY_", 5)) return 0;
         if (ENV("LARECOMP_WORLD_TEST"))
-            LOG("[throw] suppressed partner projectile sound %llx\n", *(const uint64_t *)c->x[1]);
+            LOG("[throw] suppressed remote projectile sound %llx\n", *(const uint64_t *)c->x[1]);
         c->x[0] = 0;
         return 1;
     }
     if (!g_connected || !in_heap(c->x[0]) || !guest_ptr(c->x[1]) ||
         *(const uint64_t *)c->x[0] != 0x7004175588ull) return 0;
+    const uint64_t *name = (const uint64_t *)c->x[1];
+    if (name[2] >= 5 && guest_ptr(name[1]) && name[1] <= GUEST_HI-5 &&
+        !memcmp((const void *)name[1], "PLAY_", 5)) {
+        uint64_t ref = *(const uint64_t *)(c->x[0]+0x1a8);
+        for (int i = 0; i < NOWN; ++i) {
+            RenderBinding *r = &g_render[i];
+            uint64_t owner = r->owner;
+            if (!owner || !in_heap(ref) || *(const uint64_t *)(ref+0x18) != owner+0x50) continue;
+            pthread_mutex_lock(&render_lock);
+            bool far = r->owner == owner && !world_audible(r->listener, r->draw, 32);
+            pthread_mutex_unlock(&render_lock);
+            if (far) { c->x[0] = 0; return 1; }
+            break;
+        }
+    }
     // Only collapse an identical rapid retrigger from the same character.
     uint64_t event = *(const uint64_t *)c->x[1];
     if (event != 0x9672a902a5265005ull && event != 0xa93ae1b37a2ba3e3ull &&
@@ -2556,6 +2873,9 @@ static bool partner_rebound(Peer *p) {
 
 static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
     PartnerContact list[MAX_CONTACTS];
+    pthread_mutex_lock(&throw_lock);
+    memcpy(throw_listener, g_me, sizeof throw_listener);
+    pthread_mutex_unlock(&throw_lock);
     throw_send(mode, area, ms);
     int count = partner_send(mode, area, ms, list);
     if (!party_interval) sending_partners = false;
@@ -2570,7 +2890,7 @@ static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
         if (g_own[p->own].state != 3) continue;
         // A warped NPC controller can miss a physics step during re-entry.
         // Always sweep against the same feet position that we draw.
-        if (g_own[p->own].draw_valid)
+        if (g_own[p->own].draw_valid && !p->play.snap[p->play.ride_a].ride.type)
             list[count++] = trainer_contact(p->play.tgt);
         partner_update(c, p, i, visible[i]);
         for (int k = 0; k < WORLD_PARTNERS; ++k) {
@@ -2592,7 +2912,7 @@ static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
                 // the projectile and changes to its natural in-flight scale.
                 throw_show(c, p, true);
                 throw_clear_held_binding(p);
-                if (p->launches[0].partner) mute_partner_projectile(p->spawn_obj);
+                bind_projectile_audio(p->spawn_obj, p->launches[0].partner);
                 bool launched = throw_launch_obj(c, p->spawn_obj, p->launches[0].traj);
                 if (!launched) throw_show(c, p, false);
                 else if (ENV("LARECOMP_WORLD_TEST")) {
@@ -2653,6 +2973,7 @@ static int job_hook(Cpu *c, uint64_t addr) {
 // desc (shared body) instead of the senior's, so they can wear the player's items.
 static int create_hook(Cpu *c, uint64_t addr) {
     (void)addr;
+    if (c->x[30] == 0x70025d8494ull && !g_game_is_la) ride_template(c);
     if (c->x[30] != NPC_MODEL_LR) return 0;
     uint64_t d = c->x[3];
     if (!guest_ptr(d)) return 0;
@@ -2815,14 +3136,26 @@ static void lod_show(Own *o) {
 // Keep the job running only for live, dressed peer owners. Ordinary
 // NPCs and retired slots keep the game's visibility decision.
 static int trainer_sleep_hook(Cpu *c, uint64_t addr) {
-    (void)addr;
-    if (!g_connected || c->x[30] != 0x7001d10ec0ull || !in_heap(c->x[0])) return 0;
+    bool disable = addr == 0x700299d180ull;
+    if (!g_connected || !in_heap(c->x[0]) ||
+        (disable ? (c->x[1] & 1) != 0 : c->x[30] != 0x7001d10ec0ull)) return 0;
     uint64_t ref = *(const uint64_t *)(c->x[0] + 0x1a8);
     if (!in_heap(ref)) return 0;
     for (int i = 0; i < NOWN; ++i) {
         uint64_t owner = g_render[i].owner;
         if (owner && *(const uint64_t *)(owner + 0x58) == ref &&
             *(const uint64_t *)(ref + 0x18) == owner + 0x50) {
+            // Reject a late LOD disable between the camera and mesh jobs.
+            // Explicit hiding (basket, fade, release) still uses material alpha.
+            if (disable) { c->x[1] = 1; return 0; }
+            c->x[0] = 0;
+            return 1;
+        }
+    }
+    if (disable) return 0;
+    for (int i = 0; i < MAXPEER; ++i) {
+        uint64_t skin = mounts[i].skin;
+        if (skin && *(const uint64_t *)(ref+0x18) == skin+0x50 && *(const uint64_t *)(skin+0x58) == ref) {
             c->x[0] = 0;
             return 1;
         }
@@ -2962,6 +3295,8 @@ static void record_state(int k, char type, uint32_t value) {
     if (g_my_type[k] != type || g_my_state[k] != value) {
         g_my_state[k] = value;
         g_my_type[k] = type;
+        if (k == 5 || k == 6)
+            active_ride = g_my_state[5] && g_my_state[6] <= RIDE_TYPES ? g_my_state[6] : 0;
         g_my_state_seq++;
     }
     pthread_mutex_unlock(&mirror_lock);
@@ -3034,19 +3369,27 @@ static void put_axes(float *m, const float *at, float yaw) {  // (axes turned to
     m[8] = sn * sz, m[9] = 0, m[10] = cy * sz;
     m[12] = at[0], m[13] = at[1], m[14] = at[2];
 }
+static void compose_joint(float *m, const float *parent, const float *scale,
+                          const float *q, const float *t);
 static int matrix_hook(Cpu *c, uint64_t addr) {
     uint64_t owner = c->x[0];
     if (!owner || owner == g_player_owner) return 0;
     float draw[4], hand[16], scale[3];
-    bool matched_body = false, matched_hand = false;
+    bool matched_body = false, matched_hand = false, mounted = false;
+    float saddle[4];
     for (int i = 0; i < NOWN; i++) {
         RenderBinding *r = &g_render[i];
         if (r->owner == owner) {
             pthread_mutex_lock(&render_lock);
             if (r->owner == owner) {
                 memcpy(draw, r->draw, sizeof draw);
-                if (c->x[30] == 0x700299d070ull) memcpy(draw, r->bounds, sizeof r->bounds);
+                // A stationary camera can cache a failed visibility test.
+                // Keep only the update proxy at the camera target. The mesh,
+                // bones and spatial audio always use the remote transform.
+                if (c->x[30] == 0x700299d070ull) memcpy(draw, r->listener, sizeof r->listener);
                 matched_body = true;
+                mounted = r->mounted;
+                if (mounted) memcpy(saddle, r->saddle, sizeof saddle);
             }
             pthread_mutex_unlock(&render_lock);
             break;
@@ -3073,10 +3416,11 @@ static int matrix_hook(Cpu *c, uint64_t addr) {
     if (!matched_body && !matched_hand) return 0;
     // The mesh pass (2997e0c) fetches its own transform for each dressed
     // part. It must agree with the skeleton even when physics is parked.
-    // The bounding sphere (299d070) must follow the visible trainer
-    // instead of testing the controller beneath the camera.
-    if (matched_body && c->x[30] != 0x700299d070ull && c->x[30] != 0x7002997e0cull && c->x[30] != 0x70029abef4ull &&
+    // 280d370 supplies the positional sound component. Using its native
+    // controller matrix here put distant footsteps under the listener.
+    if (matched_body && c->x[30] != 0x700280d370ull && c->x[30] != 0x700299d070ull && c->x[30] != 0x7002997e0cull && c->x[30] != 0x70029abef4ull &&
         c->x[30] != 0x70029abfccull && c->x[30] != 0x70029ac084ull) return 0;
+    if (matched_body && c->x[30] != 0x700280d370ull) unfreeze(owner);
     if (matched_hand) {
         // The last wrist sample is relative to the trainer. A culled
         // skin can skip updates while P2 keeps moving and turning.
@@ -3105,7 +3449,10 @@ static int matrix_hook(Cpu *c, uint64_t addr) {
     rt_call_original(c, addr);
     float m[16];
     memcpy(m, c->v, sizeof m);
-    put_axes(m, draw, draw[3]);
+    if (mounted) {
+        static const float identity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        compose_joint(m, identity, (float[]){1,1,1}, saddle, draw);
+    } else put_axes(m, draw, draw[3]);
     memcpy(c->v, m, sizeof m);
     return 1;
 }
@@ -3132,7 +3479,7 @@ static void state_heard(Peer *p, uint32_t ms, int n, const uint8_t *idx, const c
     }
 }
 static void mirror_apply_one(Cpu *c, Own *o, int k, char type, uint32_t val) {
-    if (k >= 5 && k <= 9) return;  // Mount state is recorded for future ride support.
+    if (k >= 5 && k <= 9) return;  // The detached ride and trainer palettes already carry these actions.
     uint64_t fn = type == 'I' ? ANIM_SET_INT : type == 'B' ? ANIM_SET_BOOL : ANIM_SET_TRIGGER;
     if (getenv("LARECOMP_WORLD_TEST")) LOG("[world] test mirror %d %c %u\n", k, type, val);
     anim_set(c, o->actl, fn, g_mirror_hash[k], 0, val);
@@ -3171,7 +3518,8 @@ static void person_draw_update(Cpu *c, Peer *p) {
         *(const uint64_t *)(uintptr_t)o->actl != ANIM_VTABLE) return;
     const float *target = p->play.tgt;
     uint64_t ms = plat_now_ns() / 1000000ull;
-    float mf = p->play.tgt_gait;
+    float mf = world_native_gait(p->play.tgt_gait, p->play.snap[p->play.ride_a].ride.type != 0, g_me, target);
+    ride_update(c, p, ms);
     publish_pose(o, &p->play);
     if (!o->stopped) {
         guest_call_saved(c, NAV_STOP, o->nav, 0, 0, 0, 0);
@@ -3184,7 +3532,7 @@ static void person_draw_update(Cpu *c, Peer *p) {
         *(uint8_t *)(uintptr_t)(o->owner + 0xe0) = 1;
         float x = g_me[0]-target[0], y = g_me[1]-target[1], z = g_me[2]-target[2];
         float radius = o->detached ? CONTACT_IN : CONTACT_OUT;
-        if (x*x + y*y + z*z > radius*radius) {
+        if (p->play.snap[p->play.ride_a].ride.type || x*x + y*y + z*z > radius*radius) {
             float px = g_me[0]-o->parked[0], pz = g_me[2]-o->parked[2];
             if (!o->detached || px*px + pz*pz > 4 || fabsf(g_me[1]-o->parked[1]) > 1.5f)
                 park_controller(c, o);
@@ -3212,7 +3560,8 @@ static void person_draw_update(Cpu *c, Peer *p) {
     // Initial overlap is handled before spawning. Once solid, walking
     // up to another player must not restart their arrival fade.
     if (o->fade_elapsed < WORLD_FADE_MS) o->fade_elapsed += dt > 50 ? 50 : dt;
-    float alpha = world_fade(o->fade_elapsed);
+    // Sneasler carries the player inside the basket.
+    float alpha = p->play.snap[p->play.ride_a].ride.type == 5 ? 0 : world_fade(o->fade_elapsed);
     // Native culling can restore the material independently of this cache.
     if (alpha != o->opacity || g_frame % 30 == 0) set_opacity(c, o, alpha);
 }
@@ -3235,7 +3584,10 @@ RT_ON_RESET(pla_world_reset) {
     memset(&g_sent_held, 0, sizeof g_sent_held);
     g_throw_serial = g_throw_comp = 0;
     g_throw_scratch = NULL;
-    partner_mem = NULL;
+    partner_mem = ride_mem = NULL;
+    ride_manager = 0;
+    memset(mounts, 0, sizeof mounts);
+    memset(ride_assets, 0, sizeof ride_assets);
     sending_partners = false;
     partner_turn = 0;
     last_partners_ms = 0;
@@ -3281,11 +3633,57 @@ static void compose_joint(float *m, const float *parent, const float *scale,
 
 static __thread uint64_t t_skeleton, t_pose_owner;
 static __thread int t_partner;
+enum { RIDE_OWNER = MAXPEER * WORLD_PARTNERS + 1 };
+
+// The flyer and climber use two extra attachment nodes. Follow only
+// validated parent links, never a nearest-model or species match.
+static int ride_owner(uint64_t owner) {
+    for (int i = 0; i < MAXPEER; ++i) if (mounts[i].skin == owner) return RIDE_OWNER+i;
+    unsigned type = active_ride;
+    if (!type || ride_assets[type].level != g_level) return 0;
+    uint64_t ref = ride_assets[type].parent;
+    for (int depth = 0; depth < 3 && in_heap(owner); ++depth) {
+        if (*(const uint64_t *)owner != MODEL_OBJ_VTABLE) break;
+        uint64_t parent = *(const uint64_t *)(owner+0x270);
+        if (!in_heap(parent)) break;
+        if (parent == ref) return -RIDE_OWNER-(int)type;
+        owner = *(const uint64_t *)(parent+0x18)-0x50;
+        if (!in_heap(owner) || *(const uint64_t *)(owner+0x58) != parent) break;
+    }
+    return 0;
+}
+
+static void ride_capture(unsigned type, int count, const float (*locals)[12]) {
+    const float *m = (const float *)(t_skeleton+0x410);
+    if (count < RIDE_ROOTS || count > RIDE_JOINTS) return;
+    RidePose pose = {.type = type, .count = count};
+    if (!ride_orientation(pose.q[1], m)) return;
+    for (int i = 0; i < count; ++i)
+        if (!ride_pack_q(pose.q[i+2], locals[i]+4)) return;
+    for (int i = 0; i < RIDE_ROOTS; ++i) for (int j = 0; j < 3; ++j) {
+        float x = locals[i][8+j];
+        if (!(fabsf(x) < 7.999f)) return;
+        pose.roots[i][j] = (int16_t)lroundf(x*4096);
+    }
+    for (int j = 0; j < 3; ++j) if (!(fabsf(m[12+j]) < 1e5f)) return;
+    pthread_mutex_lock(&render_lock);
+    local_ride.pose = pose;
+    local_ride.frame = g_frame;
+    memcpy(local_ride.at, m+12, 12);
+    local_ride.at[3] = atan2f(m[8], m[10]);
+
+    pthread_mutex_unlock(&render_lock);
+}
+
 static int partner_palette(Cpu *c, int count, const float (*locals)[12],
                            const int16_t *parents) {
     _Static_assert(PARTNER_JOINTS == MAX_BONES, "partner protocol must cover the full skeleton");
     int n = count;
     uint64_t parent = *(const uint64_t *)(t_pose_owner + 0x270);
+    if (t_partner < -RIDE_OWNER) {
+        ride_capture(-t_partner-RIDE_OWNER, count, locals);
+        return 0;
+    }
     if (t_partner < 0) {
         int k = -1 - t_partner;
         RigState pose = {0};
@@ -3298,13 +3696,22 @@ static int partner_palette(Cpu *c, int count, const float (*locals)[12],
         pthread_mutex_unlock(&throw_lock);
         return 0;
     }
-    int index = t_partner - 1;
-    PartnerRender *r = &partner_render[index/WORLD_PARTNERS][index%WORLD_PARTNERS];
+    RigState pose;
+    bool bound;
     pthread_mutex_lock(&render_lock);
-    RigState pose = r->pose;
-    bool bound = r->parent == parent;
+    if (t_partner >= RIDE_OWNER) {
+        RideModel *model = &mounts[t_partner-RIDE_OWNER];
+        pose = model->pose;
+        bound = model->skin == t_pose_owner;
+    } else {
+        int index = t_partner - 1;
+        PartnerRender *r = &partner_render[index/WORLD_PARTNERS][index%WORLD_PARTNERS];
+        pose = r->pose;
+        bound = r->parent == parent;
+    }
     pthread_mutex_unlock(&render_lock);
-    if (!bound || (pose.count != n && !(n > LEGACY_JOINTS && pose.count == LEGACY_JOINTS))) return 0;
+    if (!bound || (pose.count != n && !(t_partner < RIDE_OWNER && n > LEGACY_JOINTS &&
+                                         pose.count == LEGACY_JOINTS))) return 0;
     // The detached model also uses this joint vector for bounds and
     // shadows. A private upload leaves the native ground adjustment
     // (sometimes tens of metres below the field) in those passes.
@@ -3341,7 +3748,8 @@ static int pose_hook(Cpu *c, uint64_t addr) {
         int i = 0;
         while (i < NOWN && g_render[i].owner != owner) ++i;
         if (i == NOWN) {
-            partner = partner_draw(owner);
+            partner = ride_owner(owner);
+            if (!partner) partner = partner_draw(owner);
             if (!partner) return 0;
         }
     }
@@ -3377,6 +3785,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
         LocalSample sample = {.owner = owner, .frame = g_frame, .at = {m[12], m[13], m[14], atan2f(m[8], m[10])}};
         for (int i = 0; i < 4; ++i) if (!isfinite(sample.at[i])) return 0;
         sample.valid = pose_pack(&sample.pose, locals, slots, count);
+        if (!ride_orientation(sample.orientation, m)) sample.orientation[3] = 32767;
         pthread_mutex_lock(&render_lock);
         if (sample.valid) local_sample = sample;
         pthread_mutex_unlock(&render_lock);
@@ -3402,7 +3811,10 @@ static int palette_hook(Cpu *c, uint64_t addr) {
             const float *t = s == HIP_SLOT ? pose.hip : locals[j]+8;
             compose_joint(out[j], p < 0 ? identity : out[p], locals[j], q, t);
             if (s == HAND_SLOT) hand_j = j;
-            if (s >= 0 && s < BODY_JOINTS) top = fmaxf(top, out[j][13]);
+            if (s >= 0 && s < BODY_JOINTS) {
+                const float *world = (const float *)(sk + 0x410);
+                top = fmaxf(top, world[1]*out[j][12] + world[5]*out[j][13] + world[9]*out[j][14]);
+            }
         }
         if (hand_j >= 0) {
             const float *world = (const float *)(uintptr_t)(sk + 0x410);
@@ -3413,7 +3825,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
                     const float *axis = world + 4*j;
                     r->hand_scale[j] = sqrtf(axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2]);
                 }
-                r->tag_height = top * r->hand_scale[1];
+                r->tag_height = top;
                 r->hand_valid = true;
             }
             pthread_mutex_unlock(&render_lock);
@@ -3426,6 +3838,7 @@ static int palette_hook(Cpu *c, uint64_t addr) {
 }
 __attribute__((constructor)) static void pla_world_init(void) {
     rt_register_fnhook_at(0x700299d20cull, trainer_sleep_hook);
+    rt_register_fnhook_at(0x700299d180ull, trainer_sleep_hook);
     rt_register_fnhook_at(0x7002a6ba60ull, pose_hook);
     rt_register_fnhook_at(SKIN_PALETTE, palette_hook);
     rt_register_fnhook_at(CAM_FN, cam_hook_full);
@@ -3442,6 +3855,9 @@ __attribute__((constructor)) static void pla_world_init(void) {
     rt_register_fnhook_at(SET_NAVIGATOR, setnav_hook);
     rt_register_fnhook_at(NAV_OUT_OF_TOL, tol_hook);
     rt_register_fnhook_at(NPC_MODEL_JOB, job_hook);
+    rt_register_fnhook_at(0x7002952414ull, ride_root_destroy);
+    rt_register_fnhook_at(LOAD_MODEL, ride_job);
+    rt_register_fnhook_at(RIDE_CALLBACK, ride_job);
     rt_register_fnhook_at(CREATE_MODEL, create_hook);
     rt_register_fnhook_at(NPC_ENTITY_CB, entity_hook);
     mirror_hashes_init();

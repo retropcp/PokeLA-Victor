@@ -3,6 +3,51 @@ PLA in-field multiplayer — current implementation on dev-main-exp
 PLA 1.1.1, main AEE8F150DDA1B5A8. The original probe diary follows this
 section. Its position-search attempts and stage numbers are historical.
 
+Field rides on PLA 1.1.1
+-------------------------
+* Ride IDs from set_ride_bool and ride_type_int select Wyrdeer (1),
+  Basculegion (2), Ursaluna (3), Braviary (4) or Sneasler (5).
+  Party Pokémon have different skeletons. For example, Wyrdeer has 71
+  joints as a party member and 48 in its ride model.
+* At the field preload call to CREATE_MODEL (return 0x70025d8494), save
+  a native descriptor copy with the parent unset. Match the local skin
+  through its field parent, including the two helper nodes used by
+  Braviary and Sneasler. Release the copy with the original field root.
+* Queue a detached model via 0x7001252900 only for a visible mounted peer.
+  A per-load ticket keeps a late completion from replacing a newer model.
+  This gives each rider independent bones, harness and placement without
+  issuing commands to the receiving player's ride controller. Mounted
+  trainers use player visibility settings and no walking contact shape.
+* P4 sends one timed pose with the mount. The walking body can stay on
+  the ground during flight. Use the rider skin's world position and full
+  saddle orientation, the mount offset, orientation, root translations
+  and joint rotations. Sneasler hides the trainer inside its basket.
+  On a ride change, stop blending across the two different skeletons.
+  The first accepted walking sample clears the ride. No extra host path.
+* Single-instance check using LARECOMP_WORLD_TEST=2 at Heights Camp,
+  with the peer offset beside the rider. PLUS and repeated RIGHT inputs
+  exercised Wyrdeer, Braviary, Sneasler and Ursaluna, then PLUS returned
+  to walking. Separate runs covered a jump, turn, long flight, Sneasler
+  climbing, then Braviary over the river and a dismount to Basculegion.
+  Both riders were visible on the water and during a jump. Observed joint
+  counts in ride ID order were 48, 67, 68, 86 and 83. The replay sends
+  pose and movement. On a new mount the receiver resolves native effect
+  key D5C964D358DF1941 via 0x70025b7758 against the detached ride skin.
+  Wait for both +278 and +2e8 before 0x7002b90b50. The generic party
+  loader could leave +278 null and crash on play. A scripted replay
+  showed gold particles during mount and switches.
+* AFK receiver test at Heights Camp. With the camera stationary, the
+  synthetic trainer travelled about 49 m away and back twice. The trainer
+  was visible on both returns. The tag uses the playback position and
+  can update even if the mesh job sleeps. Keep the update bounds query
+  (return 0x700299d070) near the local avatar, reject late draw disables
+  on live trainer bindings and use the actual remote transform for skin,
+  clothing and audio (0x700280d370). Preserve basket hiding, explicit
+  range settings, area changes and cleanup. This intermittent failure
+  still needs a two-client retest with the receiving camera untouched.
+  This replay checks pose encoding and local rendering. Independent
+  clients, network loss during switches and field reloads need live QA.
+
 Multiplayer display and playback update
 ---------------------------------------
 * Video > Multiplayer sets player range (30/60/100/200 m), remote party
@@ -437,7 +482,9 @@ Field Pokémon (PLA 1.1.1)
 Randomized Windows test sessions
 --------------------------------
 * build/PLA-test/play-world.cmd uses worldsave/WorldSave.exe to make a
-  private world-sessions/run-*/save_0 from camp-save for every launch.
+  private world-sessions/run-*/save_0 for every launch. It reads the
+  completed Heights Camp save from save/save_0/main. Fallbacks are
+  saves/save_0/main and then the older camp-save/save_0/main.
   Session folders are retained. The generator checks the template, writes
   a fresh test party, gender, outfit, hair, eyes, eyebrows and item pouch,
   then checks the save and party again. It never writes the template.
@@ -464,7 +511,7 @@ Verification and remaining work
     build/test_pla_world_udp.exe
   Passed playback, wrapping, jitter, gap, outfit and fade checks. The UDP
   fixture sent encrypted position, maximum-size outfit and animation bursts
-  plus H1, T1, both B1 sizes, P2/B2, C1, P3 and B4 over localhost.
+  plus H1, T1, both B1 sizes, P2/B2, C1, P3, B4, C3 and P4 over localhost.
   Four UDP endpoints exercised direct-first and relay-first arrival,
   corrupted direct packets, receipt replay, one-way routing, missing
   endpoints and expiry. Mode 2 replayed two Oran Berry throws and an

@@ -126,8 +126,58 @@ static void world_hand_matrix(float hand[16], const float at[4], const float sca
     hand[15] = 1;
 }
 
+// P4 carries the saddle, rider and mount as one timed sample. A regular
+// P2/P3 sample clears it, including when a ring-buffer slot is reused.
+enum { RIDE_TYPES = 5, RIDE_JOINTS = 96, RIDE_ROOTS = 4 };
+typedef struct {
+    uint8_t type, count;
+    int16_t offset[3], roots[RIDE_ROOTS][3];
+    int16_t q[2 + RIDE_JOINTS][4]; // rider, mount, then local joint rotations
+} RidePose;
+
+static bool ride_pack_q(int16_t out[4], const float q[4]) {
+    float norm = 0;
+    for (int j = 0; j < 4; ++j) norm += q[j]*q[j];
+    if (!(norm > .9f && norm < 1.1f)) return false;
+    float k = 32767 / sqrtf(norm);
+    for (int j = 0; j < 4; ++j) out[j] = (int16_t)lroundf(q[j]*k);
+    return true;
+}
+
+// The trainer's saddle socket can tip by 90 degrees. Choose the largest
+// quaternion component to avoid a singularity at half turns and verticals.
+static bool ride_orientation(int16_t out[4], const float m[16]) {
+    float a[3][3];
+    for (int i = 0; i < 3; ++i) {
+        const float *v = m + 4*i;
+        float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        if (!(len > .001f && len < 10)) return false;
+        for (int j = 0; j < 3; ++j) a[i][j] = v[j]/len;
+    }
+    float q[4], trace = a[0][0] + a[1][1] + a[2][2];
+    if (trace > 0) {
+        float s = 2*sqrtf(trace+1);
+        q[3] = s/4;
+        for (int i = 0; i < 3; ++i) {
+            int j = (i+1)%3, k = (i+2)%3;
+            q[i] = (a[j][k]-a[k][j])/s;
+        }
+    } else {
+        int i = a[1][1] > a[0][0];
+        if (a[2][2] > a[i][i]) i = 2;
+        int j = (i+1)%3, k = (i+2)%3;
+        float s = 2*sqrtf(1+a[i][i]-a[j][j]-a[k][k]);
+        q[i] = s/4;
+        q[j] = (a[i][j]+a[j][i])/s;
+        q[k] = (a[i][k]+a[k][i])/s;
+        q[3] = (a[j][k]-a[k][j])/s;
+    }
+    return ride_pack_q(out, q);
+}
+
 typedef struct {
     int64_t ms;
+    RidePose ride;
     PackedPose pose;
     bool has_pose;
     float p[3], yaw, gait;
@@ -141,7 +191,21 @@ typedef struct {
     float tgt[4], tgt_gait;
     bool started;
     BodyPose body;
+    int ride_a, ride_b;
+    float ride_blend;
 } Playback;
+
+static void ride_rotation(float q[4], const Playback *p, int index) {
+    const int16_t *a = p->snap[p->ride_a].ride.q[index], *b = p->snap[p->ride_b].ride.q[index];
+    float dot = 0, norm = 0, t = p->ride_blend;
+    for (int j = 0; j < 4; ++j) dot += (float)a[j]*b[j];
+    for (int j = 0; j < 4; ++j) {
+        q[j] = (1-t)*a[j] + (dot < 0 ? -t : t)*b[j];
+        norm += q[j]*q[j];
+    }
+    float inv = 1/sqrtf(norm);
+    for (int j = 0; j < 4; ++j) q[j] *= inv;
+}
 
 static bool world_pose_near_body(const float body[3], const float pose[3]) {
     float dx = body[0]-pose[0], dy = body[1]-pose[1], dz = body[2]-pose[2];
@@ -245,16 +309,19 @@ typedef struct {
 } PartnerContact;
 
 #define TRAINER_RADIUS 0.28f
-// Keep the culling proxy on the bearing of the visible trainer while
-// staying inside the native NPC update range. Never move the mesh here.
-static void trainer_bounds(float out[3], const float local[3], const float remote[3]) {
-    float length2 = 0;
-    for (int i = 0; i < 3; ++i) {
-        float d = remote[i] - local[i];
-        length2 += d*d;
+// Distances are world metres. A parked controller is always close to the
+// listener, so measure the displayed source, including altitude, instead.
+static bool world_audible(const float local[3], const float source[3], float radius) {
+    float d2 = 0;
+    for (int j = 0; j < 3; ++j) {
+        float d = local[j]-source[j];
+        d2 += d*d;
     }
-    float scale = length2 > 100 ? 10.f/sqrtf(length2) : 1.f;
-    for (int i = 0; i < 3; ++i) out[i] = local[i] + (remote[i]-local[i])*scale;
+    return d2 <= radius*radius;
+}
+
+static float world_native_gait(float gait, bool mounted, const float local[3], const float source[3]) {
+    return mounted || !world_audible(local, source, 16) ? 0 : gait;
 }
 
 static PartnerContact trainer_contact(const float at[3]) {
@@ -701,6 +768,7 @@ static int playback_push(Playback *p, int64_t now, uint32_t ms, const float v[5]
     Snap *s = &p->snap[p->n_snap++];
     s->ms = stamp;
     s->has_pose = false;
+    s->ride.type = s->ride.count = 0;
     memcpy(s->p, v, sizeof s->p);
     s->yaw = v[3];
     s->gait = v[4];
@@ -736,6 +804,9 @@ static void playback_draw(Playback *p, int64_t now) {
     for (int j = 0; j < 3; j++) p->tgt[j] = a->p[j] + (b->p[j] - a->p[j]) * k;
     p->tgt[3] = a->yaw + remainderf(b->yaw - a->yaw, 6.2831853f) * k;
     p->tgt_gait = a->gait + (b->gait - a->gait) * k;
+    p->ride_a = i;
+    p->ride_b = b != a && a->ride.type == b->ride.type && a->ride.count == b->ride.count ? i+1 : i;
+    p->ride_blend = k;
     p->body.valid = false;
     if (now - p->off_min - last->ms > delay + 100) p->tgt_gait = 0;
     // A culled player can still send physics-only snapshots during aim.
@@ -746,7 +817,9 @@ static void playback_draw(Playback *p, int64_t now) {
     // apart. Interpolate that pair. Only expire genuinely missing poses.
     if (!pose->has_pose || now - p->off_min - last->ms > delay + 350 ||
         (!b->has_pose && t - pose->ms > 350)) return;
-    if (b->has_pose && b != pose) {
+    // A ride switch changes the trainer's reference frame. Interpolating
+    // a foot-space pose on the previous saddle would tip the body sideways.
+    if (b->has_pose && b != pose && b->ride.type == pose->ride.type) {
         float t_pose = t <= pose->ms ? 0 : (float)(t - pose->ms) / (float)(b->ms - pose->ms);
         pose_blend(&p->body, &pose->pose, &b->pose, t_pose);
     } else {

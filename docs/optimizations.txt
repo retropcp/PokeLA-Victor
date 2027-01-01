@@ -8,6 +8,17 @@ still plays, manages membership and provides a fallback when a peer cannot
 reach another peer directly. Wild spawns and boss fights remain future work
 in sections 1 and 3 of coop-gameplay-todo.txt.
 
+Local presentation
+------------------
+* Ride changes trigger a local gold effect and nearby mount cry from
+  the existing ride state. No extra effect, sound or asset payload.
+* Use 3D listener distance. Suppress synthetic NPC gait on mounts and
+  beyond 16 m. Gate remote character and ordinary projectile play events
+  at 32 m and party send-out/recall events at 36 m. Preserve stop events.
+  The controller parked below the player is not the sound source.
+* Direct delivery receipts also recognize mounted P4 packets, so the
+  host can stop relaying pose duplicates when peers only travel mounted.
+
 Delivery
 --------
 * Use the existing UDP endpoints published by the lobby. A guest sends one
@@ -46,6 +57,18 @@ Motion and animation
   three components in 13, 13 and 12 bits. Reconstruct the unit quaternion
   before playback. Translation, facing, timestamps, hand and action data
   retain their original bytes. Each pose decodes without an earlier packet.
+* C3 advertises mounted movement. When everyone supports it, P4 adds
+  42 bytes plus five per mount joint to the same P3 packet. The trainer
+  and mount share the sequence number, interpolation clock and per-peer
+  delivery path. At 96 joints with all action fields the packet occupies
+  1,061 of 1,144 available bytes. Each packet stands alone. Mixed rooms
+  keep the older movement format and cannot display the ride.
+* Cap nearby mounted transmission at one update per 33 ms. At 30 Hz,
+  Wyrdeer (48 joints) uses 700 payload bytes per typical movement update
+  with H2. Braviary (86 joints) uses 890. Including 56 bytes of lobby
+  framing and 28 of IPv4/UDP this is roughly 188 and 234 kbit/s per
+  destination, respectively, excluding extra actions and party data.
+  Distant riders keep the existing slower update bands.
 * B4 uses the same rotation encoding for each transmitted partner joint.
   A six-bit mask identifies occupied slots. Omitted slots mean recalled.
   Include complete descriptors and collision dimensions for occupied slots

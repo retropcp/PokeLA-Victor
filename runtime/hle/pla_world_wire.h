@@ -86,6 +86,41 @@ static int world_transcode_pose(uint8_t *out, int cap, const uint8_t *in, int n,
     return size + (n-base);
 }
 
+// P4 is P3 with a bounded ride suffix. Put its size discriminator at
+// the end so the optional H2/S1 data can stay byte-for-byte unchanged.
+#define RIDE_FIXED (2 + 6 + 6 * RIDE_ROOTS + 2 * 5)
+static int world_append_ride(uint8_t *buf, int cap, int n, const RidePose *ride) {
+    if (n < WORLD_POSE3_BYTES || !ride->type || ride->type > RIDE_TYPES ||
+        ride->count < RIDE_ROOTS || ride->count > RIDE_JOINTS ||
+        cap - n < RIDE_FIXED + 5 * ride->count) return 0;
+    buf[1] = '4';
+    memcpy(buf+n, ride->offset, 6);
+    n += 6;
+    memcpy(buf+n, ride->roots, sizeof ride->roots);
+    n += sizeof ride->roots;
+    for (int j = 0; j < 2 + ride->count; ++j, n += 5)
+        world_pack_rotation(buf+n, (const uint8_t *)ride->q[j]);
+    buf[n++] = ride->type;
+    buf[n++] = ride->count;
+    return n;
+}
+
+static int world_read_ride(RidePose *ride, const uint8_t *buf, int n) {
+    if (n < WORLD_POSE3_BYTES + RIDE_FIXED) return 0;
+    int count = buf[n-1], type = buf[n-2];
+    int base = n - RIDE_FIXED - 5 * count;
+    if (!type || type > RIDE_TYPES || count < RIDE_ROOTS || count > RIDE_JOINTS ||
+        base < WORLD_POSE3_BYTES || base > WORLD_POSE3_BYTES + WORLD_HAND_BYTES + WORLD_STATE_BYTES) return 0;
+    memcpy(ride->offset, buf+base, 6);
+    memcpy(ride->roots, buf+base+6, sizeof ride->roots);
+    const uint8_t *q = buf+base+6+sizeof ride->roots;
+    for (int j = 0; j < 2 + count; ++j, q += 5)
+        if (!world_unpack_rotation((uint8_t *)ride->q[j], q)) return 0;
+    ride->type = type;
+    ride->count = count;
+    return base;
+}
+
 // B4 has a six-bit presence mask followed by complete occupied slots,
 // each with its collision size. Empty slots still explicitly mean recall.
 // C2 peers can budget joints at packed cost and expand into larger scratch storage.
