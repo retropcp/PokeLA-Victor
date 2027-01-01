@@ -31,6 +31,8 @@
 #include "pla_world_tags.h"
 #include "../rt.h"
 #include "pla_world_wire.h"
+#include "pla_wild_sync.h"
+_Static_assert(WILD_MAX_BYTES <= NET_WORLD_MAX, "one datagram per view");
 
 void rt_register_fnhook_at(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
 void rt_call_original(Cpu *c, uint64_t addr);
@@ -137,6 +139,9 @@ typedef struct {
     float draw[4], listener[3], move_front;
     BodyPose body;
     bool mounted;
+    unsigned ride_type;
+    int64_t mount_at;
+    float mount_y;
     float saddle[4];
     float (*matrices)[16];
     float hand_mat[16], hand_scale[3], tag_height;
@@ -150,17 +155,33 @@ static void publish_pose(Own *o, const Playback *play) {
     RenderBinding *r = &g_render[o - g_own];
     pthread_mutex_lock(&render_lock);
     if (play) {
+        unsigned ride = play->snap[play->ride_a].ride.type;
+        if (ride != r->ride_type || r->owner != o->owner) {
+            r->mount_at = ride && r->owner == o->owner ? play->draw_t : 0;
+            r->mount_y = r->draw[1];
+            r->ride_type = ride;
+        }
         memcpy(r->draw, play->tgt, sizeof r->draw);
+        // Smooth only the rider's vertical handoff. Keep horizontal
+        // travel, the saddle itself and the physics target authoritative.
+        if (ride && r->mount_at)
+            r->draw[1] = world_mount_rise(r->mount_y, play->tgt[1], play->draw_t-r->mount_at);
         memcpy(r->listener, g_me, sizeof r->listener);
         // Physics-only samples must not toggle between the native NPC
         // idle and an established peer rig. Releases clear the binding,
         // so a new occupant can still use the legacy gait-only fallback.
-        if (play->body.valid || r->owner != o->owner)
-            r->body = play->body;
+        // The first mount palette can still contain a sideways bind pose.
+        // Keep the previous skeleton and its basis paired for the first
+        // few frames of the lift. Movement and the gold effect continue.
+        bool lifting = ride && r->mount_at && play->draw_t-r->mount_at < 75 &&
+                       r->body.valid && r->owner == o->owner;
+        if (!lifting) {
+            if (play->body.valid || r->owner != o->owner) r->body = play->body;
+            r->mounted = ride != 0;
+            if (r->mounted) ride_rotation(r->saddle, play, 0);
+        }
         if (r->body.valid && !r->matrices) r->matrices = hle_alloc(MAX_BONES * sizeof *r->matrices);
-        r->mounted = play->snap[play->ride_a].ride.type != 0;
-        r->move_front = world_native_gait(play->tgt_gait, r->mounted, g_me, play->tgt);
-        if (r->mounted) ride_rotation(r->saddle, play, 0);
+        r->move_front = world_native_gait(play->tgt_gait, ride != 0, g_me, play->tgt);
     }
     if (!play || r->owner != o->owner || !r->body.valid) {
         r->hand_valid = false;
@@ -792,8 +813,28 @@ typedef struct {
 // Keep the render binding alive throughout the area.
 #define CONTACT_IN  5.0f
 #define CONTACT_OUT 7.0f
+
+// The mixer belongs to a peer. Keep separate Wwise objects for panning
+// and separate stop events, including overlapping flights and cries.
+typedef struct {
+    uint64_t emitter, serial, object;
+    float gain;
+} PeerSource;
+typedef struct {
+    PeerSource trainer, mount, party[WORLD_PARTNERS];
+    struct {
+        PeerSource source;
+        uint64_t owner, serial;
+        bool released;
+    } projectiles[8];
+    unsigned next;
+    float gain;
+} PeerAudio;
 typedef struct {
     uint64_t id, heard_ns, retry_ns, compact_ns, wide_ns, ride_ns;
+    PeerAudio audio;
+    unsigned displayed_ride, flash_elapsed;
+    uint64_t rider_flash;
     int gender, own;
     bool have, has_seq, has_outfit;
     bool area_ok;
@@ -832,10 +873,93 @@ typedef struct {
     int64_t rig_time[WORLD_PARTNERS], last_rig_tick;
     int n_party;
     int64_t party_at, next_model;
+    WildView view;
+    WildSender wild;
     WorldPartner party[WORLD_PARTNERS];
     PartnerSize sizes[WORLD_PARTNERS];
 } Peer;
 static Peer g_peers[MAXPEER];
+
+// The renderer owns the scene camera. Publish just one complete frame
+// independently of the name tag UI (including when tags are disabled).
+static pthread_mutex_t wild_camera_lock = PTHREAD_MUTEX_INITIALIZER;
+static float wild_camera_vp[16];
+static uint64_t wild_camera_ms;
+static _Atomic bool want_wild_camera, record_wild_actions;
+void pla_world_camera(const float vp[16]) {
+    if (!want_wild_camera) return;
+    pthread_mutex_lock(&wild_camera_lock);
+    memcpy(wild_camera_vp, vp, sizeof wild_camera_vp);
+    wild_camera_ms = plat_now_ns()/1000000ull;
+    pthread_mutex_unlock(&wild_camera_lock);
+}
+
+static struct {
+    uint64_t host, advertised, next_view, next_scan;
+    uint32_t area;
+    bool authority, guest, managed;
+    WildReceiver rx;
+} field;
+
+// Native spawn jobs can run on worker threads. Never hand those jobs a
+// pointer to Peer or to a receive buffer which the camera thread recycles.
+static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+static WildCatalog approved;
+static WildQueue spawn_queue;
+static uint64_t approved_level;
+static bool host_spawns;
+static void field_publish(const WildReceiver *rx) {
+    pthread_mutex_lock(&spawn_lock);
+    host_spawns = rx != NULL;
+    approved_level = g_level;
+    if (rx) wild_remember(&approved, &rx->current, rx->stamp, rx->received);
+    else {
+        memset(&approved, 0, sizeof approved);
+        spawn_queue = (WildQueue){0};
+    }
+    pthread_mutex_unlock(&spawn_lock);
+}
+static void field_reset(Cpu *c);
+static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok);
+
+static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
+    if (!field.area) return;
+    if (field.authority) {
+        if (b[0] != 'V') return;
+        for (int i = 0; i < MAXPEER; ++i) {
+            Peer *p = &g_peers[i];
+            if (p->have && p->id == from && p->area_ok && p->area == field.area) {
+                bool resumed = ms-p->view.received > 1100;
+                if (wild_view_read(&p->view, b, n, field.area, ms) && resumed)
+                    p->wild = (WildSender){0};
+            }
+        }
+    } else if (field.guest && b[0] == 'W') {
+        // The lobby verifies both the host endpoint and roster entry.
+        if (n == 3 && !memcmp(b, "W03", 3)) {
+            if (field.host && field.host != from) {
+                field_publish(NULL);
+                field.rx = (WildReceiver){0};
+                field.next_view = 0;
+                field.managed = false;
+            }
+            field.host = from;
+            field.advertised = ms;
+        } else if (from == field.host) {
+            if (n >= WILD_HEADER && b[1] == '3') {
+                WildReceiver batch = {0};
+                if (wild_decode_packet(&batch, b, n, field.area, ms, true)) {
+                    field.managed = true;
+                    field_publish(&batch);
+                }
+            } else if (wild_decode(&field.rx, b, n, field.area, ms)) {
+                field.managed = true;
+                field_publish(&field.rx);
+            }
+        }
+    }
+}
+
 
 // Only the camera thread touches Peer and Own. UI joins this small snapshot
 // to the existing roster by UID, including after a map change or rebind.
@@ -862,8 +986,8 @@ static void publish_tags(void) {
         WorldTag *tag = &tags[tag_count++];
         tag->uid = p->id;
         tag->opacity = ride == 5 ? world_fade(o->fade_elapsed) : o->opacity;
-        memcpy(tag->head, p->play.tgt, sizeof tag->head);
         pthread_mutex_lock(&render_lock);
+        memcpy(tag->head, g_render[p->own].draw, sizeof tag->head);
         float height = g_render[p->own].tag_height;
         pthread_mutex_unlock(&render_lock);
         // Keep the tag above Braviary's harness and Sneasler's basket.
@@ -908,6 +1032,7 @@ static void peer_let_go(Cpu *c, Peer *p, const char *why) {
 
 static void world_disconnect(Cpu *c) {
     if (!g_connected) return;
+    field_reset(c);
     throw_reset();
     publish_contacts(NULL, 0);
     for (int i = 0; i < MAXPEER; i++)
@@ -970,6 +1095,10 @@ static void receive_state(uint64_t from, const uint8_t *b, int n, uint64_t now) 
 
 static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64_t now, uint32_t area) {
     uint64_t ms = now / 1000000ull;
+    if (n && (b[0] == 'V' || b[0] == 'W')) {
+        field_receive(from, b, n, ms);
+        return;
+    }
     if (n == 2 && b[0] == 'C' && b[1] >= '1' && b[1] <= '3') {
         Peer *p = peer_for(from, now);
         if (p) p->compact_ns = now;
@@ -1026,6 +1155,10 @@ static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64
     if (!area || tag != area) {
         p->area_ok = false;
         p->area = tag;
+        if (p->view.received) {
+            p->view = (WildView){0};
+            p->wild = (WildSender){0};
+        }
         peer_let_go(c, p, "different map");
         memset(&p->play, 0, sizeof p->play);
         p->nsq = 0;
@@ -1209,6 +1342,15 @@ static void world_net_tick(Cpu *c) {
         if (renderer_present_count() < 650) return;
     }
     uint32_t area = pla_world_area_tag();
+    bool authority = in_lobby && net_lobby_is_host();
+    if (field.area != area || field.authority != authority) {
+        field_reset(c);
+        field.area = area;
+        field.authority = authority;
+        field.guest = !authority && (in_lobby || (mode == 2 && ENV("LARECOMP_WILD_TEST")));
+        want_wild_camera = field.guest && area;
+        record_wild_actions = area && (field.authority || (mode == 2 && field.guest));
+    }
     pthread_mutex_lock(&render_lock);
     LocalSample sample = local_sample;
     RidePose ride;
@@ -1283,6 +1425,7 @@ static void world_net_tick(Cpu *c) {
         net_lobby_send_world(2, wide, sizeof wide);
         static const uint8_t rides[] = {'C','3'};
         net_lobby_send_world(2, rides, sizeof rides);
+        if (field.authority) net_lobby_send_world(2, (const uint8_t *)"W03", 3);
         capability_ms = ms;
     }
     send_compact = mode ? mode == 2 : room_supports_compact(now);
@@ -1320,11 +1463,16 @@ static void world_net_tick(Cpu *c) {
             // datagrams used to compete with P2 and B3 for the lobby's
             // 100 packets/s budget and miss short-lived transitions.
             static uint32_t sent_seq;
+            static uint64_t repeat_ms;
             uint8_t ki[NMIRROR];
             char kt[NMIRROR];
             uint32_t kv[NMIRROR], sq;
             int ns = pla_world_my_state(ki, kt, kv, NMIRROR, &sq);
-            if (ns && (!st_ms || sq != sent_seq || ms - st_ms >= 500)) {
+            // Repeat a fresh edge once for UDP loss. The receiver
+            // deduplicates the counter. No extra datagram is needed.
+            if (ns && (!st_ms || sq != sent_seq || ms - st_ms >= 500 ||
+                       (repeat_ms && ms >= repeat_ms))) {
+                repeat_ms = sq != sent_seq && memchr(kt, 'T', ns) ? ms + 55 : 0;
                 uint8_t *o = b + len;
                 o[0] = 'S'; o[1] = '1';
                 memcpy(o+2, &m32, 4);
@@ -1411,6 +1559,7 @@ static void world_net_tick(Cpu *c) {
             state_apply(c, p);
         }
     }
+    field_tick(c, ms, mode, me_ok);
     throw_tick(c, mode, area, ms);
     publish_tags();
 }
@@ -1707,7 +1856,68 @@ typedef struct {
     RigState pose;
 } PartnerRender;
 static PartnerRender partner_render[MAXPEER][WORLD_PARTNERS];
-static __thread bool t_buddy_job;
+static __thread bool t_buddy_job, t_field_job;
+static struct {
+    PartnerSource source;
+    uint32_t id;
+    uint64_t slot, seed;
+    uint8_t level;
+    uint8_t move, action, played;
+    bool negative_turn;
+    uint64_t fired;
+} field_roots[FIELD_ROOTS];
+
+#define WILD_ANIM 0x7004147c18ull
+#define WILD_MOVE_HASH 0xd5eb2f99669eefd4ull
+#define WILD_TURN_HASH 0x4c11a2e6098d711aull
+#define WILD_STOP_TRIGGER 0x9b1d549e1d27ef2aull
+#define WILD_TURN_TRIGGER 0xc3cae0886d818461ull
+static __thread bool applying_wild;
+static void wild_play(Cpu *c, uint64_t anim, uint8_t move, unsigned action);
+static uint32_t field_next_id;
+static __thread uint64_t wild_params;
+
+// PLA 1.1.1 roaming field job. At stage zero the game has selected its
+// local placement, but has not yet created the individual, controller or
+// model. A zero result asks the native job scheduler to retry next tick.
+// Never use the party builder, a synthetic collision proxy or save edits.
+static int wild_start_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    uint64_t job = c->x[0];
+    if (g_game_is_la || !g_connected || c->x[30] != 0x7000ace34cull ||
+        !in_heap(job) || *(const uint32_t *)(job+0x880)) return 0;
+    uint64_t arg = *(const uint64_t *)(job+0x820);
+    if (!in_heap(arg) || *(const uint64_t *)arg != 0x70041518a0ull ||
+        *(const uint32_t *)(arg+0x178) != 0x8000) return 0;
+    uint64_t slot = *(const uint64_t *)(arg+0xa8);
+    if (!slot || slot != *(const uint64_t *)(arg+0x170)) return 0;
+    pthread_mutex_lock(&spawn_lock);
+    bool controlled = host_spawns && approved_level == g_level;
+    uint64_t ms = plat_now_ns()/1000000ull;
+    const WildEntry *match = controlled ? wild_placement(&approved, slot, ms) : NULL;
+    WildEntry entry = match ? *match : (WildEntry){0};
+    // Stage zero is a serial queue. Never strand a whole field behind
+    // a missing host cell. Allow two host scans for a new placement.
+    bool defer = controlled && wild_wait(&spawn_queue, job, slot, match != NULL, ms);
+    pthread_mutex_unlock(&spawn_lock);
+    if (!entry.id) {
+        if (!defer) return 0;
+        c->x[0] = 0;
+        return 1;
+    }
+    // The native slot still determines the terrain, region and encounter
+    // class. Reject implausible coordinates and unsupported form changes.
+    float *pos = (float *)(arg+0x70);
+    if (!(wild_distance(entry.mon.at, pos) <= 60*60) ||
+        entry.mon.form != *(const uint16_t *)(arg+0xe4)) return 0;
+    memcpy((void *)(arg+0xb8), &entry.seed, 8);
+    memcpy((void *)(arg+0xe0), &entry.mon.species, 2);
+    *(uint8_t *)(arg+0xe8) = entry.level;
+    memcpy(pos, entry.mon.at, 12);
+    float q[4] = {0, sinf(entry.mon.at[3]*.5f), 0, cosf(entry.mon.at[3]*.5f)};
+    memcpy((void *)(arg+0x80), q, sizeof q);
+    return 0;
+}
 static uint64_t *partner_mem;
 
 // Match the generation as well as the address. PLA recycles the selected
@@ -1733,6 +1943,9 @@ static RideAsset ride_assets[RIDE_TYPES+1];
 typedef struct {
     uint64_t ticket, request, level, serial, retry, ready, glow;
     bool summon;
+    uint64_t glow_start, wake, splash;
+    WaterRide water;
+    bool double_jump;
     _Atomic uint64_t skin;
     unsigned type;
     RigState pose;
@@ -1827,7 +2040,7 @@ static void ride_request(Cpu *c, RideModel *model, unsigned type, uint64_t ms) {
     const uint64_t *slot = *(const uint64_t *const *)0x700427a788ull;
     if (!in_heap((uintptr_t)slot) || !in_heap(*slot)) return;
     uint64_t service = *slot;
-    if (!ride_mem) ride_mem = hle_alloc(0x100);
+    if (!ride_mem) ride_mem = hle_alloc(0x340);
     uint64_t *mem = ride_mem;
     if (!mem) return;
     memset(mem, 0, 0x100);
@@ -1859,17 +2072,85 @@ static void ride_request(Cpu *c, RideModel *model, unsigned type, uint64_t ms) {
     release_rc_obj(c, mem[2]);
 }
 
+// Native ride_change writes OverrideRimColor and OverrideRimPower via
+// 0x70009e6804. Resolve the receiver's dressed model for both setters.
+static uint64_t *ride_rim_args;
+// A detached ride has the model component directly, without an NPC
+// alpha wrapper. Follow the same two material setters as 0x70009e6804.
+static void mount_rim(Cpu *c, uint64_t model, uint64_t *mem) {
+    int count = *(const int *)(model+0x270);
+    if (count < 1 || count > 128) return;
+    uint64_t *key = mem, *empty = mem+4;
+    empty[0] = EMPTY_HASH;
+    empty[1] = 0x7003896322ull;
+    empty[2] = empty[3] = key[3] = 0;
+    key[2] = 31;
+    for (int i = 0; i < count; ++i) {
+        uint64_t label = gcall(c, 0x700299b354ull, model, i, 0, 0);
+        if (!guest_ptr(label)) continue;
+        uint64_t handle = gcall(c, 0x700299b144ull, model, label, 0, 0);
+        if (!guest_ptr(handle)) continue;
+        uint64_t material = *(const uint64_t *)handle;
+        if (!in_heap(material)) continue;
+        key[0] = 0x1eb774d1eef8fbe2ull;
+        key[1] = 0x70039835a8ull;
+        gcall4(c, 0x7002a39cb4ull, material, (uintptr_t)key, (uintptr_t)(mem+64), (uintptr_t)empty, 0);
+        key[0] = 0xc48fa98e41e54f54ull;
+        key[1] = 0x70039835c8ull;
+        gcall4(c, 0x7002a39e1cull, material, (uintptr_t)key, (uintptr_t)(mem+66), (uintptr_t)empty, 0);
+    }
+}
+
+static void ride_rim(Cpu *c, uint64_t owner, float intensity) {
+    if (!in_heap(owner) || *(const uint64_t *)owner != MODEL_OBJ_VTABLE) return;
+    const uint64_t *b = *(const uint64_t **)(owner+0x1d8);
+    const uint64_t *e = *(const uint64_t **)(owner+0x1e0);
+    if (!in_heap((uintptr_t)b) || e < b || e-b > 256) return;
+    for (; b != e; ++b) {
+        uint64_t cp = *b-0x48;
+        if (!in_heap(cp)) continue;
+        uint64_t vt = *(const uint64_t *)cp;
+        if (vt != 0x7004145c70ull && vt != 0x70041805e8ull) continue;
+        uint64_t ref = *(const uint64_t *)(cp+0x58);
+        if (!in_heap(ref) || *(const uint64_t *)(ref+0x18) != cp+0x50) continue;
+        if (!ride_rim_args) ride_rim_args = hle_alloc(0x220);
+        if (!ride_rim_args) return;
+        // The trainer's alpha component references the dressed model.
+        // Resolve it directly, just as ApplyAlpha does, instead of passing
+        // the alpha handle where ride_change expects its own wrapper.
+        if (vt == 0x7004145c70ull) {
+            uint64_t model_ref = *(const uint64_t *)(cp+0x1f0);
+            if (!in_heap(model_ref)) continue;
+            cp = *(const uint64_t *)(model_ref+0x18)-0x50;
+            if (!in_heap(cp) || *(const uint64_t *)(cp+0x58) != model_ref) continue;
+            if (*(const uint64_t *)cp != 0x70041805e8ull) continue;
+        }
+        float values[8] = {3*intensity, 3*intensity, 2*intensity, intensity, 1.5f-.8f*intensity};
+        memcpy(ride_rim_args+64, values, sizeof values);
+        mount_rim(c, cp, ride_rim_args);
+        return;
+    }
+}
+
 static void ride_drop(Cpu *c, int i) {
     RideModel *model = &mounts[i];
     pthread_mutex_lock(&render_lock);
     uint64_t skin = model->skin, request = model->request, ready = model->ready;
+    model->glow_start = 0;
     bool current = model->level == g_level;
     model->skin = model->ready = model->request = model->ticket = model->type = 0;
-    model->glow = 0;
+    uint64_t wake = model->wake, splash = model->splash;
+    model->glow = model->wake = model->splash = 0;
+    model->water = (WaterRide){0};
+    model->double_jump = false;
     model->summon = false;
     pthread_mutex_unlock(&render_lock);
     if (!current) return;
-    if (partner_alive(skin, model->serial)) release_rc_obj(c, skin);
+    if (partner_alive(skin, model->serial)) {
+        if (wake) gcall(c, 0x7002b91f14ull, wake, 0, 0, 0);
+        if (splash) gcall(c, 0x7002b91f14ull, splash, 0, 0, 0);
+        release_rc_obj(c, skin);
+    }
     if (ready) release_rc_obj(c, ready);
     if (request) release_rc_obj(c, request);
 }
@@ -1881,19 +2162,96 @@ static void partner_post(Cpu *c, uint64_t emitter, const char *event);
 // The five native ride loaders resolve the same field resource before
 // the play call at 0x70025350e0. Bind our copy to the detached ride,
 // never to the receiver's own ride controller or the parked trainer.
+static uint64_t ride_effect(Cpu *c, uint64_t skin, uint64_t key) {
+    uint64_t *io = ride_mem + 16;
+    io[0] = key;
+    io[1] = skin;
+    io[2] = 0;
+    gcall(c, 0x70025b7758ull, (uintptr_t)io, (uintptr_t)(io+1), 1, (uintptr_t)(io+2));
+    uint64_t fx = io[2];
+    if (!in_heap(fx)) return 0;
+    gcall(c, 0x7002b90b3cull, fx, 0, 0, 0);
+    release_rc_obj(c, fx); // the detached skin owns the component
+    return fx;
+}
+
+// 1.1.1 AudioEmitter output volume passes s0 and the registered object
+// at +430 to Wwise, listener = -1. Never change the global game mix.
+static void peer_volume(Cpu *c, PeerSource *s, uint64_t emitter, float gain) {
+    if (!in_heap(emitter)) return;
+    uint64_t vt = *(const uint64_t *)emitter;
+    if (vt != 0x7004175588ull && vt != 0x7004174fc8ull) return;
+    uint64_t serial = *(const uint64_t *)(emitter+0x60);
+    uint64_t object = *(const uint64_t *)(emitter+0x430);
+    if (s->emitter == emitter && s->serial == serial && s->object == object && s->gain == gain) return;
+    if (*(const uint8_t *)(emitter+0x32c)) return;
+    uint64_t fn = 0x700280ceb8ull, arg = emitter;
+    if (!dispatch_lookup(fn)) {
+        fn = 0x7002d76cd0ull;
+        if (!dispatch_lookup(fn) || !object || object == UINT64_MAX) return;
+        arg = object;
+    }
+    __uint128_t saved = c->v[0];
+    memcpy(&c->v[0], &gain, sizeof gain);
+    bool applied = gcall(c, fn, arg, UINT64_MAX, 0, 0) != 0;
+    c->v[0] = saved;
+    if (applied) {
+        object = *(const uint64_t *)(emitter+0x430);
+        *s = (PeerSource){emitter, serial, object, gain};
+    }
+}
+
+static float peer_gain_at(const float at[3]) {
+    return roundf(world_audio_gain(g_me, at)*255)/255;
+}
+
+static void projectile_gain(Cpu *c, PeerAudio *mix, int k) {
+    PeerSource *s = &mix->projectiles[k].source;
+    if (!s->emitter) return;
+    uint64_t owner = mix->projectiles[k].owner;
+    if (!partner_alive(owner, mix->projectiles[k].serial) ||
+        *(const uint64_t *)(s->emitter+0x60) != s->serial ||
+        *(const uint64_t *)(s->emitter+0x430) != s->object) {
+        *s = (PeerSource){0};
+        return;
+    }
+    float gain = mix->gain;
+    // Held props can have a parked physical transform. Only use their
+    // own location once the native launch has taken over.
+    if (mix->projectiles[k].released)
+        gain = fminf(gain, peer_gain_at((const float *)(owner+0xa0)));
+    peer_volume(c, s, s->emitter, gain);
+}
+
+static void peer_audio_tick(Cpu *c, Peer *p, uint64_t trainer) {
+    PeerAudio *mix = &p->audio;
+    mix->gain = peer_gain_at(p->play.tgt);
+    uint64_t emitter = character_emitter(trainer);
+    if (mix->trainer.emitter != emitter) mix->trainer = (PeerSource){0};
+    peer_volume(c, &mix->trainer, emitter, mix->gain);
+    for (int k = 0; k < 8; ++k) projectile_gain(c, mix, k);
+}
+
+static void water_effects(Cpu *c, RideModel *m, const float at[3], uint64_t ms) {
+    int actions = water_motion(&m->water, at, ms);
+    if ((actions & WAKE_OFF) && m->wake) gcall(c, 0x7002b91f14ull, m->wake, 0, 0, 0);
+    if ((actions & WAKE_ON) && partner_fx_ready(m->wake))
+        gcall(c, 0x7002b90b50ull, m->wake, 1, 0, 0);
+    if ((m->double_jump || (actions & WATER_JUMP)) && partner_fx_ready(m->splash)) {
+        // Both native jump functions read only the +318 weak handle.
+        // They choose the correct attachment and perform descriptor cleanup.
+        ride_mem[0x318/8] = *(const uint64_t *)(m->splash+0x58);
+        gcall(c, m->double_jump ? 0x70025314b8ull : 0x7002531354ull, (uintptr_t)ride_mem, 0, 0, 0);
+    }
+    if ((actions || m->double_jump) && ENV("LARECOMP_WORLD_TEST"))
+        LOG("[ride] water actions=%u second=%d ready=%d/%d\n", actions, m->double_jump,
+            partner_fx_ready(m->wake), partner_fx_ready(m->splash));
+    m->double_jump = false;
+}
+
 static void ride_summon(Cpu *c, RideModel *model, uint64_t trainer, const float at[3]) {
     if (!model->summon) return;
-    if (!model->glow) {
-        uint64_t *io = ride_mem + 16;
-        io[0] = 0xd5c964d358df1941ull;
-        io[1] = model->skin;
-        io[2] = 0;
-        gcall(c, 0x70025b7758ull, (uintptr_t)io, (uintptr_t)(io+1), 1, (uintptr_t)(io+2));
-        if (!in_heap(io[2])) { model->summon = false; return; }
-        model->glow = io[2];
-        gcall(c, 0x7002b90b3cull, model->glow, 0, 0, 0);
-        release_rc_obj(c, model->glow);
-    }
+    if (!model->glow) { model->summon = false; return; }
     // A component can exist before its effect resource is resolved.
     // The guest play function unconditionally dereferences both objects.
     if (!partner_fx_ready(model->glow)) return;
@@ -1915,6 +2273,28 @@ static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
     const RidePose *a = &play->snap[play->ride_a].ride, *b = &play->snap[play->ride_b].ride;
     if (model->type && (model->type != a->type || model->level != g_level ||
         (model->skin && !partner_alive(model->skin, model->serial)))) ride_drop(c, i);
+    uint64_t trainer = g_own[p->own].owner;
+    if (p->displayed_ride != a->type) {
+        p->displayed_ride = a->type;
+        p->rider_flash = ms;
+        p->flash_elapsed = 0;
+        if (a->type && p->audio.gain > 0 && p->audio.trainer.emitter)
+            partner_post(c, p->audio.trainer.emitter, "PLAY_SE_HA_SYS_FUE_RIDE");
+    }
+    if (world_ride_pending(play)) {
+        p->rider_flash = ms;
+        p->flash_elapsed = 0;
+    }
+    if (p->rider_flash) {
+        // Asset loading can take longer than the entire flash. Count
+        // displayed time and keep the peak until the mount is ready.
+        uint64_t dt = ms-p->rider_flash;
+        p->rider_flash = ms;
+        p->flash_elapsed += dt > 40 ? 40 : (unsigned)dt;
+        float light = world_rider_glow(p->flash_elapsed, a->type && !model->skin);
+        ride_rim(c, trainer, light);
+        if (!light) p->rider_flash = 0;
+    }
     if (!a->type) return;
     if (!model->skin) {
         pthread_mutex_lock(&render_lock);
@@ -1929,6 +2309,16 @@ static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
         model->serial = *(const uint64_t *)(ready+0x60);
         model->skin = ready;
         model->summon = true;
+        model->glow_start = ms;
+        // Restart the hold when the new saddle actually becomes visible.
+        p->rider_flash = ms;
+        p->flash_elapsed = 0;
+        ride_rim(c, trainer, 1);
+        model->glow = ride_effect(c, ready, 0xd5c964d358df1941ull);
+        if (model->type == 2) {
+            model->wake = ride_effect(c, ready, 0x6094e38737dd67eeull);
+            model->splash = ride_effect(c, ready, 0x8fc556a45e747da3ull);
+        }
         if (ENV("LARECOMP_WORLD_TEST"))
             LOG("[ride] peer %d mounted type=%u joints=%u\n", i, a->type, a->count);
 
@@ -1941,7 +2331,15 @@ static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
     memcpy((void *)(skin+0xb0), srt, sizeof srt);
     *(uint8_t *)(skin+0xe0) = 1;
     unfreeze(skin);
-    ride_summon(c, model, g_own[p->own].owner, srt+8);
+    peer_volume(c, &p->audio.mount, character_emitter(skin), p->audio.gain);
+    ride_summon(c, model, trainer, srt+8);
+    if (model->type == 2) water_effects(c, model, srt+8, ms);
+    if (model->glow_start) {
+        float t = fminf(1, (float)(ms-model->glow_start)/500);
+        float light = (1-t)*(1-t);
+        ride_rim(c, skin, light);
+        if (t >= 1) model->glow_start = 0;
+    }
     RigState rig = {.count = a->count};
     for (int k = 0; k < a->count; ++k) {
         ride_rotation(rig.q[k], play, k+2);
@@ -1958,12 +2356,18 @@ static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
 
 static int partner_factory_hook(Cpu *c, uint64_t addr) {
     if (g_game_is_la) return 0;
-    // Only the party preload path. Wild encounters also use this builder.
+    // The shared model builder also handles scripted and static actors.
+    // Keep the two verified callers separate, including nested jobs.
     if (addr == 0x7001c92924ull) {
-        bool prior = t_buddy_job;
+        bool prior = t_buddy_job, prior_field = t_field_job;
+        uint64_t previous_params = wild_params;
+        t_field_job = c->x[30] == 0x7001cf1cecull;
+        wild_params = t_field_job && in_heap(c->x[0]) ? *(const uint64_t *)(c->x[0]+0x820) : 0;
         t_buddy_job = c->x[30] == 0x7001ba1920ull;
         rt_call_original(c, addr);
         t_buddy_job = prior;
+        t_field_job = prior_field;
+        wild_params = previous_params;
         return 1;
     }
     if (addr == FIELD_OBJECT) {
@@ -1975,7 +2379,7 @@ static int partner_factory_hook(Cpu *c, uint64_t addr) {
         }
         return 0;
     }
-    if (!t_buddy_job || c->x[30] != PARTNER_MODEL_LR || !in_heap(c->x[0]) || !guest_ptr(c->x[2])) return 0;
+    if ((!t_buddy_job && !t_field_job) || c->x[30] != PARTNER_MODEL_LR || !in_heap(c->x[0]) || !guest_ptr(c->x[2])) return 0;
     const uint64_t *args = (const uint64_t *)c->x[2];
     if (args[1] != c->x[0] || !guest_ptr(args[23])) return 0;
     const uint8_t *desc = (const uint8_t *)args[23], *flags = (const uint8_t *)(args + 24);
@@ -1986,6 +2390,34 @@ static int partner_factory_hook(Cpu *c, uint64_t addr) {
         .alpha = flags[0], .special = flags[1]};
     memcpy(&src.mon.height, flags + 8, 4);
     pthread_mutex_lock(&throw_lock);
+    if (t_field_job) {
+        uint64_t arg = wild_params;
+        if (!in_heap(arg) || *(const uint64_t *)arg != 0x70041518a0ull ||
+            *(const uint32_t *)(arg+0x178) != 0x8000 ||
+            *(const uint16_t *)(arg+0xe0) != src.mon.species ||
+            *(const uint64_t *)(arg+0xa8) != *(const uint64_t *)(arg+0x170)) {
+            pthread_mutex_unlock(&throw_lock);
+            return 0;
+        }
+        uint64_t key = *(const uint64_t *)(arg+0xa8);
+        int slot = -1;
+        for (int i = 0; i < FIELD_ROOTS; ++i) {
+            const PartnerSource *old = &field_roots[i].source;
+            if (old->level == g_level && (old->root == src.root || field_roots[i].slot == key)) { slot = i; break; }
+            if (slot < 0 && (old->level != g_level || !partner_alive(old->root, old->serial))) slot = i;
+        }
+        if (slot >= 0) {
+            if (++field_next_id == 0) ++field_next_id;
+            memset(&field_roots[slot], 0, sizeof field_roots[slot]);
+            field_roots[slot].id = field_next_id;
+            field_roots[slot].source = src;
+            field_roots[slot].slot = key;
+            field_roots[slot].seed = *(const uint64_t *)(arg+0xb8);
+            field_roots[slot].level = *(const uint8_t *)(arg+0xe8);
+        }
+        pthread_mutex_unlock(&throw_lock);
+        return 0;
+    }
     partners.alloc = c->x[1];
     partners.template_level = g_level;
     memcpy(partners.params, args, sizeof partners.params);
@@ -2088,16 +2520,15 @@ static uint64_t character_emitter(uint64_t owner) {
     return 0;
 }
 
-static void partner_sound(Cpu *c, PartnerModel *model, const PartnerRender *r, uint64_t trainer) {
-    if (!model->pending_audio) return;
-    if (!world_audible(g_me, model->mon.at, 36)) {
-        model->pending_audio = 0;
-        return;
-    }
+static void partner_sound(Cpu *c, Peer *p, int slot, PartnerModel *model, const PartnerRender *r) {
+    float gain = fminf(p->audio.gain, peer_gain_at(model->mon.at));
+    if (!gain) model->pending_audio = 0;
     uint64_t skin = r->skin;
     if (!in_heap(skin) || *(const uint64_t *)(skin + 0x270) != r->parent) return;
     uint64_t emitter = character_emitter(skin);
     if (!emitter) return;
+    peer_volume(c, &p->audio.party[slot], emitter, gain);
+    if (!model->pending_audio) return;
     unsigned events = model->pending_audio;
     model->pending_audio = 0;
     if (events & 1) partner_post(c, emitter, "PLAY_BA_SYS_POKE_APPERANCE");
@@ -2108,7 +2539,7 @@ static void partner_sound(Cpu *c, PartnerModel *model, const PartnerRender *r, u
         partner_post(c, emitter, model->mon.alpha ? "PLAY_PM_FX_APPEAR_LL" : "PLAY_PM_FX_APPEAR_S");
     }
     if (events & 4) {
-        uint64_t player = character_emitter(trainer);
+        uint64_t player = p->audio.trainer.emitter;
         if (player) partner_post(c, player, "PLAY_PL_CP_CALL_INTO_BAG");
         partner_post(c, emitter, "PLAY_BA_SYS_POKE_BALL");
     }
@@ -2175,6 +2606,209 @@ static bool partner_make(Cpu *c, PartnerModel *model, const WorldPartner *mon) {
     return true;
 }
 
+// Capture only verified field graph controls. Several other actors use
+// the same animation class, so match the live owner of the weak reference.
+static void wild_record(Cpu *c, char type) {
+    uint64_t a = c->x[0];
+    if (!record_wild_actions || applying_wild || !in_heap(a) || *(const uint64_t *)a != WILD_ANIM ||
+        !guest_ptr(c->x[1])) return;
+    uint64_t key = *(const uint64_t *)c->x[1];
+    float value;
+    memcpy(&value, c->v, sizeof value);
+    if (type == 'F') {
+        if ((key != WILD_MOVE_HASH && key != WILD_TURN_HASH) || !isfinite(value)) return;
+    } else if (type != 'T' || !c->x[2] || (key != WILD_STOP_TRIGGER && key != WILD_TURN_TRIGGER)) return;
+    uint64_t ref = *(const uint64_t *)(a+0x1a8);
+    if (!in_heap(ref)) return;
+    uint64_t root = *(const uint64_t *)(ref+0x18)-0x50;
+    pthread_mutex_lock(&throw_lock);
+    for (int i = 0; i < FIELD_ROOTS; ++i) {
+        const PartnerSource *s = &field_roots[i].source;
+        if (s->root != root || s->level != g_level || !partner_alive(root, s->serial)) continue;
+        if (key == WILD_MOVE_HASH)
+            field_roots[i].move = (uint8_t)lroundf(fminf(255, fmaxf(0, value*32)));
+        else if (key == WILD_TURN_HASH)
+            field_roots[i].negative_turn = value < 0;
+        else {
+            unsigned code = key == WILD_STOP_TRIGGER ? WILD_STOP :
+                field_roots[i].negative_turn ? WILD_LEFT : WILD_RIGHT;
+            field_roots[i].action = wild_next_action(field_roots[i].action, code);
+            field_roots[i].fired = plat_now_ns()/1000000ull;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&throw_lock);
+}
+
+static int field_pool(WildEntry pool[FIELD_ROOTS], uint64_t ms) {
+    int count = 0;
+    pthread_mutex_lock(&throw_lock);
+    for (int i = 0; i < FIELD_ROOTS; ++i) {
+        const PartnerSource *s = &field_roots[i].source;
+        if (s->level != g_level || !partner_alive(s->root, s->serial)) continue;
+        uint64_t ref = *(const uint64_t *)(s->root+0x58);
+        if (!in_heap(ref) || *(const uint64_t *)(ref+0x18) != s->root+0x50) continue;
+        const float *m = (const float *)(s->root+0x70);
+        if (!m[12] && !m[14]) continue;
+        WorldPartner mon = s->mon;
+        memcpy(mon.at, m+12, 12);
+        mon.at[3] = atan2f(m[8], m[10]);
+        mon.scale = sqrtf(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+        WildEntry e = {field_roots[i].id, mon, field_roots[i].slot, field_roots[i].seed,
+            field_roots[i].level, field_roots[i].move, 0};
+        if (ms < field_roots[i].fired+600) e.action = field_roots[i].action;
+        if (wild_spawn_valid(&e)) pool[count++] = e;
+    }
+    pthread_mutex_unlock(&throw_lock);
+    return count;
+}
+
+static void field_reset(Cpu *c) {
+    want_wild_camera = record_wild_actions = false;
+    pthread_mutex_lock(&wild_camera_lock);
+    wild_camera_ms = 0;
+    pthread_mutex_unlock(&wild_camera_lock);
+    (void)c;
+    field_publish(NULL);
+    memset(&field, 0, sizeof field);
+    for (int i = 0; i < MAXPEER; ++i) {
+        g_peers[i].view = (WildView){0};
+        g_peers[i].wild = (WildSender){0};
+    }
+}
+
+// Reconcile the native actor itself. A detached render-only model has
+// neither the encounter handle nor the contact shape used by a thrown ball.
+static void field_follow(Cpu *c, uint64_t ms) {
+    const WildReceiver *rx = &field.rx;
+    if (!rx->received || ms-rx->received > 1100) return;
+    PartnerSource sources[WILD_MAX] = {0};
+    int indices[WILD_MAX] = {0};
+    pthread_mutex_lock(&throw_lock);
+    for (int i = 0; i < rx->current.count; ++i) {
+        const WildEntry *e = &rx->current.entries[i];
+        for (int j = 0; j < FIELD_ROOTS; ++j) {
+            const PartnerSource *s = &field_roots[j].source;
+            if (field_roots[j].slot == e->slot && field_roots[j].seed == e->seed &&
+                s->level == g_level && s->mon.species == e->mon.species && s->mon.form == e->mon.form) {
+                sources[i] = *s;
+                indices[i] = j;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&throw_lock);
+    for (int i = 0; i < rx->current.count; ++i) {
+        uint64_t root = sources[i].root;
+        if (!partner_alive(root, sources[i].serial)) continue;
+        uint64_t ref = *(const uint64_t *)(root+0x58);
+        if (!in_heap(ref) || *(const uint64_t *)(ref+0x18) != root+0x50) continue;
+        WorldPartner mon = wild_sample(rx, i, ms);
+        const float *m = (const float *)(root+0x70);
+        float d2 = wild_distance(m+12, mon.at);
+        float turn = remainderf(mon.at[3]-atan2f(m[8], m[10]), 6.2831853f);
+        // Leave loading, recalls and discontinuities alone. The next
+        // generation must go through the field job again.
+        if (!(d2 < 60*60) || !isfinite(turn) ||
+            !(m[0]*m[0]+m[1]*m[1]+m[2]*m[2] > .8f)) continue;
+        const uint64_t *b = *(const uint64_t **)(root+0x1d8);
+        const uint64_t *end = *(const uint64_t **)(root+0x1e0);
+        if (!in_heap((uintptr_t)b) || end < b || end-b > 256) continue;
+        uint64_t anim = 0, cc = 0;
+        for (; b < end; ++b) {
+            uint64_t cp = *b-0x48;
+            if (!in_heap(cp)) continue;
+            uint64_t vt = *(const uint64_t *)cp;
+            if ((vt != WILD_ANIM && vt != 0x700413ef88ull) || *(const uint64_t *)(cp+0x1a8) != ref) continue;
+            if (vt == WILD_ANIM) anim = cp;
+            else cc = cp;
+        }
+        if (!cc) continue;
+        if (d2 >= .0025f || fabsf(turn) >= .07f) cc_warp(c, cc, mon.at, mon.at[3]);
+        if (anim) {
+            const WildEntry *e = &rx->current.entries[i];
+            unsigned action = 0;
+            if (e->action && ms-rx->received < WILD_STEP) {
+                int j = indices[i];
+                pthread_mutex_lock(&throw_lock);
+                if (field_roots[j].source.root == root && field_roots[j].source.serial == sources[i].serial &&
+                    field_roots[j].played != e->action) {
+                    field_roots[j].played = e->action;
+                    action = e->action & 3;
+                }
+                pthread_mutex_unlock(&throw_lock);
+            }
+            wild_play(c, anim, e->move, action);
+        }
+    }
+}
+
+static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok) {
+    if (!field.area) return;
+    bool replay = mode == 2 && field.guest;
+    bool same_host = false;
+    if (field.guest && field.host && ms-field.advertised < 6000) {
+        for (int i = 0; i < MAXPEER; ++i) {
+            const Peer *p = &g_peers[i];
+            if (p->have && p->id == field.host && p->area_ok && p->area == field.area) {
+                same_host = true;
+                break;
+            }
+        }
+    }
+    if (me_ok && (replay || same_host) && ms >= field.next_view) {
+        uint8_t b[WILD_VIEW_BYTES];
+        pthread_mutex_lock(&wild_camera_lock);
+        bool fresh = wild_camera_ms && wild_camera_ms+500 >= ms;
+        if (fresh) wild_view_write(b, field.area, (uint32_t)ms, wild_camera_vp);
+        pthread_mutex_unlock(&wild_camera_lock);
+        field.next_view = ms+250;
+        if (fresh) {
+            if (replay) wild_view_read(&g_peers[0].view, b, sizeof b, field.area, ms);
+            else if (net_lobby_send_field(0, b, sizeof b) && !field.managed) {
+                // The first job can arrive before the first host response.
+                // Start its bounded grace period once a view is requested.
+                field.managed = true;
+                field_publish(&field.rx);
+            }
+        }
+    }
+    if ((field.authority || replay) && ms >= field.next_scan) {
+        field.next_scan = ms + WILD_STEP;
+        WildEntry pool[FIELD_ROOTS];
+        int count = -1;
+        for (int i = 0; i < MAXPEER; ++i) {
+            Peer *p = &g_peers[i];
+            if (!p->have || !p->area_ok || p->area != field.area || !p->play.n_snap ||
+                p->view.area != field.area || ms-p->view.received > 6000) continue;
+            if (count < 0) count = field_pool(pool, ms);
+            const float *eye = replay ? g_me : p->play.snap[p->play.n_snap-1].p;
+            uint8_t b[WILD_MAX_BYTES];
+            int size = wild_bootstrap(b, &p->wild, pool, count, eye, field.area, ms);
+            if (size && !replay) net_lobby_send_field(p->id, b, size);
+            if (ms-p->view.received > 1100) continue;
+            WildSet set = wild_select(&p->view, eye, pool, count);
+            int n = wild_encode(b, &p->wild, &set, field.area, ms);
+            if (!n) continue;
+            if (replay) {
+                if (wild_decode(&field.rx, b, n, field.area, ms))
+                    LOG("[wild] pool=%d visible=%d bytes=%d\n", count, field.rx.current.count, n);
+            } else net_lobby_send_field(p->id, b, n);
+        }
+    }
+    if (field.managed) {
+        // Motion and placement lifetimes are independent.
+        if (!same_host) {
+            field.managed = false;
+            field.rx = (WildReceiver){0};
+            field_publish(NULL);
+        } else if (field.rx.received && ms-field.rx.received > 2400) {
+            field.rx = (WildReceiver){0};
+        }
+    }
+    if (field.guest && me_ok) field_follow(c, ms);
+}
+
 // The model owner stores the parent's weak reference at +0x270.
 // A detached model has no field actor to enable its render passes.
 static int partner_draw(uint64_t owner) {
@@ -2183,22 +2817,28 @@ static int partner_draw(uint64_t owner) {
     if (!parent) return 0;
     for (int k = 0; k < WORLD_PARTNERS; ++k)
         if (source_parents[k] == parent) return -1-k;
-    for (int i = 0; i < MAXPEER; ++i) for (int k = 0; k < WORLD_PARTNERS; ++k) {
-        if (partner_render[i][k].parent != parent) continue;
-        const uint64_t *b = *(const uint64_t **)(owner + 0x1d8);
-        const uint64_t *e = *(const uint64_t **)(owner + 0x1e0);
-        if (!in_heap((uintptr_t)b) || e < b || e-b > 256) return 0;
-        for (; b != e; ++b) {
-            uint64_t cp = *b - 0x48;
-            if (!in_heap(cp) || *(const uint64_t *)cp != 0x70041801a0ull) continue;
-            uint64_t lod = *(const uint64_t *)(cp + 0x1f0);
-            if (!in_heap(lod)) continue;
-            *(uint8_t *)(lod + 0x180) = 1;
+    PartnerRender *match = NULL;
+    int index = 0;
+    for (int i = 0; i < MAXPEER && !match; ++i) for (int k = 0; k < WORLD_PARTNERS; ++k) {
+        if (partner_render[i][k].parent == parent) {
+            match = &partner_render[i][k];
+            index = 1 + i*WORLD_PARTNERS + k;
+            break;
         }
-        partner_render[i][k].skin = owner;
-        return 1 + i*WORLD_PARTNERS + k;
     }
-    return 0;
+    if (!match) return 0;
+    const uint64_t *b = *(const uint64_t **)(owner + 0x1d8);
+    const uint64_t *e = *(const uint64_t **)(owner + 0x1e0);
+    if (!in_heap((uintptr_t)b) || e < b || e-b > 256) return 0;
+    for (; b != e; ++b) {
+        uint64_t cp = *b - 0x48;
+        if (!in_heap(cp) || *(const uint64_t *)cp != 0x70041801a0ull) continue;
+        uint64_t lod = *(const uint64_t *)(cp + 0x1f0);
+        if (!in_heap(lod)) continue;
+        *(uint8_t *)(lod + 0x180) = 1;
+    }
+    match->skin = owner;
+    return index;
 }
 
 // Partner character controller on the source field root. The parameter
@@ -2434,13 +3074,16 @@ static void partner_update(Cpu *c, Peer *p, int i, unsigned visible) {
             pthread_mutex_unlock(&render_lock);
             uint64_t skin = r->skin;
             if (in_heap(skin) && *(const uint64_t *)(skin + 0x270) == r->parent) unfreeze(skin);
-            partner_sound(c, model, r, g_own[p->own].owner);
+            partner_sound(c, p, k, model, r);
         }
     }
 }
 
 static void throw_peer_release(Cpu *c, int peer_idx) {
     Peer *p = &g_peers[peer_idx];
+    if (p->rider_flash && p->own >= 0) ride_rim(c, g_own[p->own].owner, 0);
+    p->rider_flash = p->displayed_ride = 0;
+    p->audio = (PeerAudio){0};
     ride_drop(c, peer_idx);
     throw_show(c, p, false);
     if (p->spawn_wrapper) throw_drop_wrapper(c, p);
@@ -2476,13 +3119,22 @@ static void throw_reset(void) {
 // A partner uses the ordinary projectile for flight only. Its appearance,
 // cry and recall have separate emitters. Match the weak handle and generation
 // so an empty ball reusing the same storage keeps its normal audio.
-static void bind_projectile_audio(uint64_t obj, bool partner) {
+static void bind_projectile_audio(Cpu *c, Peer *p, bool released, bool partner) {
+    uint64_t obj = p->spawn_obj;
     if (!in_heap(obj)) return;
     uint64_t ref = *(const uint64_t *)(obj + 0x380);
     if (!in_heap(ref)) return;
     uint64_t emitter = *(const uint64_t *)(ref + 0x18) - 0x50;
     if (!in_heap(emitter) || *(const uint64_t *)emitter != 0x7004174fc8ull ||
         *(const uint64_t *)(emitter + 0x58) != ref) return;
+    PeerAudio *mix = &p->audio;
+    int k = 0;
+    while (k < 8 && mix->projectiles[k].source.emitter != emitter) ++k;
+    if (k == 8) k = mix->next++ % 8;
+    mix->projectiles[k].owner = p->spawn_owner;
+    mix->projectiles[k].serial = in_heap(p->spawn_owner) ? *(const uint64_t *)(p->spawn_owner+0x60) : 0;
+    mix->projectiles[k].released = released;
+    peer_volume(c, &mix->projectiles[k].source, emitter, mix->gain);
     pthread_mutex_lock(&throw_lock);
     ThrowObject *o = throw_find_locked(obj);
     if (o) {
@@ -2832,6 +3484,7 @@ static bool throw_prepare(Cpu *c, Peer *p, uint16_t item) {
         p->spawn_obj = found.obj;
         p->spawn_vt = found.vt;
         p->spawn_owner = found.owner;
+        bind_projectile_audio(c, p, false, false);
         return true;
     }
     if (g_frame - p->spawn_frame > THROW_TIMEOUT_FRAMES) throw_drop_wrapper(c, p);
@@ -2912,7 +3565,7 @@ static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
                 // the projectile and changes to its natural in-flight scale.
                 throw_show(c, p, true);
                 throw_clear_held_binding(p);
-                bind_projectile_audio(p->spawn_obj, p->launches[0].partner);
+                bind_projectile_audio(c, p, true, p->launches[0].partner);
                 bool launched = throw_launch_obj(c, p->spawn_obj, p->launches[0].traj);
                 if (!launched) throw_show(c, p, false);
                 else if (ENV("LARECOMP_WORLD_TEST")) {
@@ -3204,7 +3857,7 @@ static uint64_t *g_hash_slot;
 static void anim_set(Cpu *c, uint64_t actl, uint64_t fn, uint64_t hash, float f, uint32_t i) {
     if (!in_heap(actl)) return;
     uint64_t av = *(const uint64_t *)(uintptr_t)actl;
-    if (av != ANIM_VTABLE) return;
+    if (av != ANIM_VTABLE && !(applying_wild && av == WILD_ANIM)) return;
     if (!g_hash_slot) g_hash_slot = hle_alloc(16);
     g_hash_slot[0] = hash;
     uint64_t sx[32], snzcv = c->nzcv;
@@ -3280,6 +3933,7 @@ static void mirror_hashes_init(void) {
 }
 static pthread_mutex_t mirror_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_my_state[NMIRROR], g_my_state_seq;
+static uint64_t g_trigger_ms[NMIRROR];
 static char g_my_type[NMIRROR];
 static int mirror_index(uint64_t h) {
     mirror_hashes_init();
@@ -3290,7 +3944,10 @@ static int mirror_index(uint64_t h) {
 static void record_state(int k, char type, uint32_t value) {
     if (k < 0) return;
     pthread_mutex_lock(&mirror_lock);
-    if (type == 'T') value = g_my_state[k] + 1;
+    if (type == 'T') {
+        value = g_my_state[k] + 1;
+        g_trigger_ms[k] = plat_now_ns()/1000000ull;
+    }
     if (type == 'B') value &= 1;
     if (g_my_type[k] != type || g_my_state[k] != value) {
         g_my_state[k] = value;
@@ -3301,7 +3958,22 @@ static void record_state(int k, char type, uint32_t value) {
     }
     pthread_mutex_unlock(&mirror_lock);
 }
+static void wild_play(Cpu *c, uint64_t anim, uint8_t move, unsigned action) {
+    if (!in_heap(anim) || *(const uint64_t *)anim != WILD_ANIM) return;
+    applying_wild = true;
+    anim_set(c, anim, ANIM_SET_FLOAT, WILD_MOVE_HASH, move/32.0f, 0);
+    if (action == WILD_STOP)
+        anim_set(c, anim, ANIM_SET_TRIGGER, WILD_STOP_TRIGGER, 0, 1);
+    else if (action == WILD_LEFT || action == WILD_RIGHT) {
+        anim_set(c, anim, ANIM_SET_FLOAT, WILD_TURN_HASH, action == WILD_LEFT ? -1 : 1, 0);
+        anim_set(c, anim, ANIM_SET_TRIGGER, WILD_TURN_TRIGGER, 0, 1);
+    }
+    applying_wild = false;
+    if (action && ENV("LARECOMP_WILD_TEST")) LOG("[wild] native action=%u move=%u\n", action, move);
+}
+
 static void my_set(Cpu *c, char type) {
+    if (type == 'T') wild_record(c, type);
     uint64_t a = c->x[0];
     if (!in_heap(a) || *(const uint64_t *)(uintptr_t)a != PLAYER_ANIM_VTABLE || !in_heap(c->x[1])) return;
     record_state(mirror_index(*(const uint64_t *)(uintptr_t)c->x[1]), type, (uint32_t)c->x[2]);
@@ -3323,6 +3995,7 @@ static int swim_hook(Cpu *c, uint64_t addr) {
 }
 static int myset_f(Cpu *c, uint64_t addr) {
     (void)addr;
+    wild_record(c, 'F');
     // NPC AI must not turn the gait back to idle between the camera and pose jobs.
     if (in_heap(c->x[1]) && *(const uint64_t *)(uintptr_t)c->x[1] == MOVE_FRONT) {
         if (in_heap(c->x[0]) && *(const uint64_t *)(uintptr_t)c->x[0] == PLAYER_ANIM_VTABLE) {
@@ -3349,8 +4022,13 @@ static int myset_t(Cpu *c, uint64_t addr) { (void)addr; my_set(c, 'T'); return 0
 int pla_world_my_state(uint8_t *idx, char *type, uint32_t *val, int max, uint32_t *seq) {
     int n = 0;
     pthread_mutex_lock(&mirror_lock);
-    for (int k = 0; k < NMIRROR && n < max; k++)
-        if (g_my_type[k]) idx[n] = (uint8_t)k, type[n] = g_my_type[k], val[n] = g_my_state[k], n++;
+    uint64_t now = plat_now_ns()/1000000ull;
+    for (int k = 0; k < NMIRROR && n < max; k++) {
+        if (!g_my_type[k] || !world_action_live(g_my_type[k], g_trigger_ms[k], now)) continue;
+        idx[n] = (uint8_t)k;
+        type[n] = g_my_type[k];
+        val[n++] = g_my_state[k];
+    }
     if (seq) *seq = g_my_state_seq;
     pthread_mutex_unlock(&mirror_lock);
     return n;
@@ -3420,7 +4098,12 @@ static int matrix_hook(Cpu *c, uint64_t addr) {
     // controller matrix here put distant footsteps under the listener.
     if (matched_body && c->x[30] != 0x700280d370ull && c->x[30] != 0x700299d070ull && c->x[30] != 0x7002997e0cull && c->x[30] != 0x70029abef4ull &&
         c->x[30] != 0x70029abfccull && c->x[30] != 0x70029ac084ull) return 0;
-    if (matched_body && c->x[30] != 0x700280d370ull) unfreeze(owner);
+    // Both character and projectile sound components resolve their
+    // emitter through this matrix getter. Place the trainer source at
+    // chest height, including on a moving saddle. Attached item sounds
+    // already follow the wrist, released items follow their own object.
+    if (matched_body && c->x[30] == 0x700280d370ull) draw[1] += mounted ? .55f : 1.05f;
+    else if (matched_body) unfreeze(owner);
     if (matched_hand) {
         // The last wrist sample is relative to the trainer. A culled
         // skin can skip updates while P2 keeps moving and turning.
@@ -3495,7 +4178,11 @@ static void state_apply(Cpu *c, Peer *p) {
         char type = p->sq[j].type;
         uint32_t value = p->sq[j].val;
         p->due_type[k] = type, p->due_val[k] = value;
-        if (p->bound && (type != 'T' || age < 300)) {
+        if (k == 18 && type == 'T' && mounts[p-g_peers].type == 2) {
+            if (p->bound && age < 200) mounts[p-g_peers].double_jump = true;
+            continue;
+        }
+        if (p->bound && (type != 'T' || (age < 200 && world_audible(g_me, p->play.tgt, 28)))) {
             mirror_apply_one(c, o, k, type, value);
             o->active_type[k] = type;
         }
@@ -3519,8 +4206,17 @@ static void person_draw_update(Cpu *c, Peer *p) {
     const float *target = p->play.tgt;
     uint64_t ms = plat_now_ns() / 1000000ull;
     float mf = world_native_gait(p->play.tgt_gait, p->play.snap[p->play.ride_a].ride.type != 0, g_me, target);
-    ride_update(c, p, ms);
     publish_pose(o, &p->play);
+    peer_audio_tick(c, p, o->owner);
+    // Native PostEvent also calls this update. Refresh between events
+    // while the hidden movement controller is parked or asleep, so
+    // sustained sounds keep following the visual actor as it travels.
+    if ((o->detached || mounts[p-g_peers].type) && (g_frame & 1) == 0) {
+        uint64_t emitter = character_emitter(o->owner);
+        if (emitter && *(const uint64_t *)(emitter+0x1a8) == *(const uint64_t *)(o->owner+0x58))
+            gcall(c, 0x700280d21cull, emitter, 0, 0, 0);
+    }
+    ride_update(c, p, ms);
     if (!o->stopped) {
         guest_call_saved(c, NAV_STOP, o->nav, 0, 0, 0, 0);
         o->stopped = true;
@@ -3578,13 +4274,14 @@ RT_ON_RESET(pla_world_reset) {
     memset(g_peers, 0, sizeof g_peers);
     publish_tags();
     memset(g_my_type, 0, sizeof g_my_type);
+    memset(g_trigger_ms, 0, sizeof g_trigger_ms);
     memset(g_my_state, 0, sizeof g_my_state);
     memset(g_throw_objmap, 0, sizeof g_throw_objmap);
     memset(&g_local_throw, 0, sizeof g_local_throw);
     memset(&g_sent_held, 0, sizeof g_sent_held);
     g_throw_serial = g_throw_comp = 0;
     g_throw_scratch = NULL;
-    partner_mem = ride_mem = NULL;
+    partner_mem = ride_mem = ride_rim_args = NULL;
     ride_manager = 0;
     memset(mounts, 0, sizeof mounts);
     memset(ride_assets, 0, sizeof ride_assets);
@@ -3592,6 +4289,13 @@ RT_ON_RESET(pla_world_reset) {
     partner_turn = 0;
     last_partners_ms = 0;
     memset(&partners, 0, sizeof partners);
+    memset(field_roots, 0, sizeof field_roots);
+    memset(&field, 0, sizeof field);
+    field_publish(NULL);
+    want_wild_camera = record_wild_actions = false;
+    pthread_mutex_lock(&wild_camera_lock);
+    wild_camera_ms = 0;
+    pthread_mutex_unlock(&wild_camera_lock);
     publish_contacts(NULL, 0);
     memset(partner_render, 0, sizeof partner_render);
     memset(source_parents, 0, sizeof source_parents);
@@ -3875,6 +4579,7 @@ __attribute__((constructor)) static void pla_world_init(void) {
     rt_register_fnhook_at(THROW_VIS, throw_vis_hook);
     rt_register_fnhook_at(THROW_LAUNCH_BASE, throw_launch_hook);
     rt_register_fnhook_at(THROW_LAUNCH_BALL, throw_launch_hook);
+    rt_register_fnhook_at(0x7001cf1c08ull, wild_start_hook);
     rt_register_fnhook_at(0x7001c92924ull, partner_factory_hook);
     rt_register_fnhook_at(PARTNER_MODEL, partner_factory_hook);
     rt_register_fnhook_at(FIELD_OBJECT, partner_factory_hook);

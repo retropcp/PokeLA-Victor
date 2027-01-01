@@ -5,9 +5,9 @@ encrypted world transport (`runtime/net_lobby.c`, `runtime/hle/pla_world.c`,
 `runtime/hle/pla_world_sync.h`) while keeping bandwidth low and avoiding
 full-world lockstep.
 
-These systems are NOT implemented yet. Current live milestone is player
-movement/joints/outfits/animations (`P2`/`O1`/`S1`) plus held-item and
-thrown-projectile sync (`H1`/`T1`).
+Trainer, projectile, ride and party sync are in place. Ordinary roaming
+encounters have partial support. The checklist below tracks remaining
+authority, battle and persistence work.
 
 --------------------------------------------------------------------------
 1. POKEMON SPAWNS & FIELD AI (HOST-AUTHORITATIVE, LOW-BANDWIDTH DELTAS)
@@ -39,9 +39,28 @@ Instead, use a hybrid host-as-source-of-truth delta model:
     sound natively; host only arbitrates who aggros, damage/capture outcome,
     and authoritative existence (no duplicate catches or phantom shinies).
 
+Native field progress (see pla-world-probe-findings.txt)
+[x] Distinguish observed roaming model loads from party preloads and
+    give each loaded generation a temporary host ID.
+[x] Route V2 view reports only to the host and W2 snapshots only to the
+    intended guest. Check area, camera frustum, 60 m radius and freshness.
+[x] Route matching ordinary roaming jobs through native encounter
+    generation using host placement, seed, species, position and level.
+[x] Interpolate motion and facing on matching live controllers.
+[x] Sample native walking speed and stop/turn events in W2. Additional
+    AI decisions and battle actions still need separate mapping.
+[ ] Test catching and battling on independent clients, including two
+    players targeting the same encounter and a peer joining late.
+[ ] Identify persistent spawn slots across unload, respawn and battles.
+    Resolve cells where only a guest is present. Keep removal from view
+    separate from permanent outcomes.
+[ ] Capture authoritative AI events, target changes, native clip timing
+    and battle actor mapping. Existing encounters loaded before the first
+    snapshot can still differ between sessions.
+
 TODO:
-[ ] Reverse-engineer PLA 1.1.1 wild spawner creation, seed/parameter struct,
-    and despawn/capture hooks.
+[ ] Extend the ordinary roaming job mapping to special encounter types
+    and identify authoritative despawn and capture hooks.
 [ ] Design compact reliable/idempotent spawn delta messages (`SPWN`, `PSTA`,
     `PEVT`) keyed by host-assigned `uint32_t entity_id` and `area` tag.
 [ ] Add per-area spawn snapshot sync for players entering an area later.

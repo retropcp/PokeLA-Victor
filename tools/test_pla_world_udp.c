@@ -120,6 +120,35 @@ static void direct_routes(net_sock_t host, net_sock_t guest) {
     g.players[1].is_self = true;
     uint8_t pos[41] = {'P','2'}, buf[NET_MAX_PKT], relay[NET_MAX_PKT];
     struct sockaddr_in src, via;
+    // These datagrams must leave both unrelated sockets empty. The
+    // position tests below also check their next datagram and source.
+    uint8_t view[58] = {'V','2'}, wild[15+42*24] = {'W','2'};
+    for (size_t i = 2; i < sizeof wild; ++i) wild[i] = (uint8_t)i;
+    select_side(false, guest);
+    assert(!net_lobby_send_field(3, wild, sizeof wild));
+    assert(net_lobby_send_field(0, view, sizeof view));
+    select_side(true, host);
+    recv_loop(host, false);
+    assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof view && buf[0] == 'V');
+    assert(!net_lobby_send_field(88, wild, sizeof wild));
+    assert(net_lobby_send_field(2, wild, sizeof wild));
+    select_side(false, guest);
+    recv_loop(guest, false);
+    assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof wild && !memcmp(buf, wild, sizeof wild));
+    wild[1] = '3'; // Full off-camera placement batch uses the same private route.
+    select_side(true, host);
+    assert(net_lobby_send_field(2, wild, sizeof wild));
+    select_side(false, guest);
+    recv_loop(guest, false);
+    assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof wild && !memcmp(buf, wild, sizeof wild));
+    // A guest sending placement data over the broadcast path has no authority.
+    assert(net_lobby_send_world(3, wild, sizeof wild));
+    select_side(true, host);
+    recv_loop(host, false);
+    select_side(false, direct);
+    g.instance_id = 3;
+    recv_loop(direct, false);
+    assert(!net_lobby_recv_world(NULL, buf, sizeof buf));
     for (int step = 0; step < 3; ++step) {
         select_side(false, guest);
         pos[2] = step;

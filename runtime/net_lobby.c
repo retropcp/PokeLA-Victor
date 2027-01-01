@@ -2722,7 +2722,11 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) != 0) return;  // verify BEFORE relay/queue
             replay_add(hp->world_rx_ring, 128, &hp->world_rx_idx, wrh);
             hp->last_seen_ms = t;
+            // Only the host publishes wild state. Camera reports are private
+            // to this connection and must never enter the peer relay.
+            if (plain[0] == 'W') return;
             if (!net_lobby_is_blocked(src_uid)) world_queue_push(src_uid, plain, (uint16_t)ct_len);
+            if (plain[0] == 'V') return;
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {  // (relay verified bytes to the other peers)
                 if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
                 if (g.peers[i].direct_from[slot].uid == src_uid &&
@@ -3174,6 +3178,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             uint8_t plain[NET_WORLD_MAX];
             size_t ct_len = len - 48;
             if (crypto_aead_unlock(plain, p + 32, g.room_key, p + 8, ad, sizeof ad, p + 48, ct_len) == 0) {
+                if (plain[0] == 'V' || (plain[0] == 'W' && (!from_host || !g.players[wi].is_host))) return;
                 if (report && ct_len >= 33 && plain[0] == 'P' && (plain[1] == '2' || plain[1] == '3' || plain[1] == '4')) {
                     uint8_t receipt[16];
                     put_u64(receipt, g.instance_id);
@@ -4170,7 +4175,7 @@ void net_lobby_send_voice(const uint8_t *opus_data, uint16_t len) {
 // In-field world sync (hle/pla_world.c): kind 0 = position, 1 = outfit, 2 = animation state, 3 = throw/held item/field party.
 // Guests send direct to STATE-published peer endpoints when known, and always to the host
 // as a player. The host forwards to recipients without a fresh direct receipt.
-bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
+static bool send_world_packet(int kind, const uint8_t *data, int len, uint64_t recipient, bool field) {
     if ((unsigned)kind > 3 || !data || len <= 0 || len > NET_WORLD_MAX) return false;
     if ((g.state != NET_STATE_HOSTING && g.state != NET_STATE_JOINED) || g.active.type == 2) return false;
     uint8_t type = (uint8_t)(MSG_WORLD_POS + kind);  // (0 'P2', 1 'O1', 2 'S1', 3 'T1'/'H1'/'B1')
@@ -4183,6 +4188,17 @@ bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
     random_bytes(pkt + 8, 24);
     crypto_aead_lock(pkt + 48, pkt + 32, g.room_key, pkt + 8, ad, sizeof ad, data, len);
     uint16_t plen = (uint16_t)(48 + len);
+    if (field) {
+        if (g.state == NET_STATE_JOINED && !recipient && data[0] == 'V') {
+            send_pkt(g.direct_sock, &g.host_addr, type, pkt, plen);
+            return true;
+        }
+        if (g.state != NET_STATE_HOSTING || !recipient || data[0] != 'W') return false;
+        int slot = find_peer_by_uid(recipient);
+        if (slot < 0) return false;
+        send_pkt(g.direct_sock, &g.peers[slot].addr, type, pkt, plen);
+        return true;
+    }
     if (g.state == NET_STATE_HOSTING) {
         for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
             if (!g.peers[i].active || !g.peers[i].authed) continue;
@@ -4197,6 +4213,14 @@ bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
         send_pkt(g.direct_sock, &g.host_addr, type, pkt, plen);
     }
     return true;
+}
+
+bool net_lobby_send_world(int kind, const uint8_t *data, int len) {
+    return send_world_packet(kind, data, len, 0, false);
+}
+
+bool net_lobby_send_field(uint64_t recipient, const uint8_t *data, int len) {
+    return send_world_packet(3, data, len, recipient, true);
 }
 
 int net_lobby_self_gender(void) { return g.self_gender; }

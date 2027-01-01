@@ -11,6 +11,7 @@ typedef struct {
 #ifdef __cplusplus
 extern "C" {
 #endif
+void pla_world_camera(const float vp[16]);
 bool pla_tag_camera(float vp[16], float *aspect);
 int pla_world_tags(WorldTag out[PLA_WORLD_TAGS]);
 #ifdef __cplusplus

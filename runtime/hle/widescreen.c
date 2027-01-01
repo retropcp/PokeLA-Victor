@@ -329,6 +329,7 @@ void widescreen_scene_ubo(const float *u, uint64_t size) {
         float fw = u[44]*u[44]+u[45]*u[45]+u[46]*u[46];
         if (!(fw > .99f && fw < 1.01f)) return;
         memcpy(g_vp, u+32, sizeof g_vp);
+        pla_world_camera(g_vp);
         g_vp_frame = f;
         return;
     }

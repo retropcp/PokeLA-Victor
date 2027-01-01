@@ -5,17 +5,59 @@ Scope
 -----
 Each player supplies their own trainer, items and deployed party. The host
 still plays, manages membership and provides a fallback when a peer cannot
-reach another peer directly. Wild spawns and boss fights remain future work
-in sections 1 and 3 of coop-gameplay-todo.txt.
+reach another peer directly. Native field spawn synchronization is described
+below. Full spawn authority, co-op battles and boss fights remain open.
+
+Native field synchronization
+----------------------------
+* W03 advertises host capability every two seconds. A compatible guest
+  sends a V2 camera report, up to four per second directly to the host.
+  A report uses 58 bytes including area, clock and clip X, Y, W rows.
+  The host samples its pool of up to 128 field roots once per scan.
+  W2 motion covers the nearest 24 within each guest's view and 60 m
+  radius. It stops after 1.1 s without a fresh view.
+* W3 sends nearby spawn records within 110 m, including behind the
+  camera. A batch holds up to 24 records. Each record refreshes every
+  three seconds. A view older than six seconds stops these updates.
+* W2 goes to one guest. Each snapshot uses 15 bytes plus 42 per full
+  spawn or 22 per previously known actor. Two bytes encode gait and
+  a sequenced stop or turn. The complete ID list updates membership.
+  New IDs, seed changes and periodic refreshes (1.8 s) send full
+  records. Unknown motion waits for a refresh. A returning view gets
+  a full snapshot after a gap longer than 1.1 s.
+  Absolute positions withstand a missing packet. A guest interpolates
+  for 300 ms, snaps across jumps of 8 m or more and expires stale state
+  after 2.4 s. Idle sets can skip two of three scans.
+* For 20 continuously moving actors at one scan every 300 ms, five
+  455-byte packets and one 855-byte refresh total 3130 bytes per 1.8 s.
+  Including the 56-byte world envelope and 28-byte IPv4/UDP headers
+  gives about 2.02 kB/s for motion. One W3 batch of 20 actors every
+  three seconds adds 0.31 kB/s. That gives an estimated 2.33 kB/s down
+  and 0.57 kB/s up per guest for this example. Extra off-screen actors,
+  separate batches and new arrivals increase placement traffic. The
+  largest full set is 1023 bytes before envelopes. No wild joints,
+  camera images or audio samples are transmitted.
+* tools/test_pla_world.c covers clipping, nearest selection, clock wrap,
+  truncation, duplicate IDs, invalid species, packet loss, late join,
+  interpolation and empty membership. tools/test_pla_world_udp.c checks
+  targeted delivery and rejection of guest-authored wild state.
 
 Local presentation
 ------------------
-* Ride changes trigger a local gold effect and nearby mount cry from
-  the existing ride state. No extra effect, sound or asset payload.
-* Use 3D listener distance. Suppress synthetic NPC gait on mounts and
-  beyond 16 m. Gate remote character and ordinary projectile play events
-  at 32 m and party send-out/recall events at 36 m. Preserve stop events.
-  The controller parked below the player is not the sound source.
+* Ride changes trigger the local flute, gold effect and nearby mount cry
+  from the existing ride state. The trainer flashes on dismount too.
+* One local mix per peer controls the native trainer, mount, projectile
+  and party emitters. The gain curve uses 3D distance, with full gain
+  through 1 m, half at 6 m and silence at 32 m. Suppress synthetic NPC
+  gait on mounts and beyond 16 m. Preserve stop events.
+  The trainer sound source follows the rendered chest or saddle.
+  Only resend one-shot animation counters for 150 ms. A heartbeat
+  after a long trip no longer presents a previously unsent roll as new.
+* The rider, saddle and name tag share one playback clock. A short
+  vertical handoff and gold rim use local time and the existing ride
+  type. Basculegion wake, jump and second splash need no separate
+  packet. Motion comes from the mount and the second jump uses the
+  existing double_jump_trigger.
 * Direct delivery receipts also recognize mounted P4 packets, so the
   host can stop relaying pose duplicates when peers only travel mounted.
 

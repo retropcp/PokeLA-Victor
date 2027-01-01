@@ -144,6 +144,8 @@ int  net_lobby_get_dm_chat(uint64_t peer_uid, NetChatMsg *out, int cap);
 #define NET_WORLD_MAX 1144  // 1200-byte UDP payload including 8-byte header and 48-byte envelope
 // Field sync kinds: 0 position, 1 outfit, 2 action/capability, 3 throw/party.
 // Peers send directly to published endpoints. Relay until direct delivery is confirmed.
+// V2 camera to host (recipient 0), W2 motion and W3 placements to one authenticated guest.
+bool net_lobby_send_field(uint64_t recipient, const uint8_t *data, int len);
 bool net_lobby_send_world(int kind, const uint8_t *data, int len);
 int  net_lobby_self_gender(void);  // (-1 unknown, else 0/1 from KMyStatus in the last snapshot build)
 int  net_lobby_recv_world(uint64_t *from, uint8_t *buf, int cap);

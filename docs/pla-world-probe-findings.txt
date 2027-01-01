@@ -3,6 +3,139 @@ PLA in-field multiplayer — current implementation on dev-main-exp
 PLA 1.1.1, main AEE8F150DDA1B5A8. The original probe diary follows this
 section. Its position-search attempts and stage numbers are historical.
 
+Native roaming encounters (PLA 1.1.1)
+--------------------------------------
+* Both peers need the same W03-capable build. Start normally. The old
+  --wild-preview switch and detached copies are gone. The native roaming
+  job is 0x7001cf1c08, called from 0x7000ace34c. Stage +880 equal to
+  zero runs before the model and individual exist. Returning zero yields
+  this job to the scheduler. Do not block the camera or network thread.
+* Job +820 contains the placement argument. Verify its vtable
+  0x70041518a0, its size class (0x320 bytes observed) and the ordinary
+  roaming flag 0x8000 at +178. The following offsets are hexadecimal.
+  +70 and +80 are initial translation and rotation. +A8 and +170 are
+  matching placement keys. +B8 is the 64-bit generation seed. Species
+  is at +E0 and level at +E8. The group at +1A0 can have multiple
+  adjacent placements, so using it as an individual ID is incorrect.
+  Do not transmit local pointers, handles or an entire argument block.
+* In the Heights Camp flight, the same slot kept its key and seed across
+  loads despite positional changes. Replacing the first Starly slot's
+  seed, species and level with the observed level 9 Geodude values before
+  stage zero produced Geodude with the same gender and normalized height
+  (-0.5137). A second test delayed that slot by 300 ms, encoded/decoded
+  the replacement through W2 and verified the resulting field root and
+  0x700413ef88 controller. The controller followed a changing target
+  while active. Native updates can sleep outside simulation range.
+* Job 0x7001c92924 reached from 0x7001cf1cec supplies the placement
+  metadata to model builder 0x7001c39894 via return 0x7001c94470.
+  Keep the party path (0x7001ba1920) separate. The native field root
+  stores the matrix at +70 and a generation at +60. Match its live
+  weak reference through +58 and the controller's +1A8 before correcting
+  a position. Corrections use the native movement controller, never a
+  second model or an independent capture target.
+* V2 is a private view report. W2 carries per-view generations and
+  absolute positions/yaw, with slot, seed, species, form and level on
+  first sight and refresh. Two more bytes per actor encode the native
+  move parameter in steps of 1/32 and a six-bit event counter with a
+  two-bit stop or signed turn. Events expire after 600 ms and repeats
+  are consumed once per local generation. On graph 0x7004147c18 the
+  observed keys are move D5EB2F99669EEFD4, move_stop_trigger
+  9B1D549E1D27EF2A, turn 4C11A2E6098D711A and turn_trigger
+  C3CAE0886D818461. A single-instance replay through W2 exercised
+  gait changes, stop and turn setters on live native actors.
+* The game runs ordinary placement jobs in sequence. With camera-only
+  approvals, a single off-screen placement at b41c3eb938a1c908 stalled
+  the queue. The guest created 10 of the host's 15 actors on a recorded
+  Heights Camp flight. W3 sends nearby placement records independently
+  of W2 motion. Store by slot for 6.5 s, refresh every 3 s and reject
+  older records. A camera turn or empty view preserves these records.
+* A compatible same-area guest begins waiting on its first camera
+  request. Each job waits up to 700 ms for host data. Without a matching
+  record the original game handles that slot to keep the queue moving.
+  Release the cache on disconnect, area change or host timeout.
+* Replaying host packets in a separate process produced the same 15
+  slot, species and seed combinations. Two extra slots outside the
+  recorded host stream followed the native fallback. This is a known
+  limit of synchronizing only locations the host has loaded. A guest
+  cannot force the host to load a distant cell.
+* In a placement-only replay the first W3 arrived six frames after the
+  guest asked for its Starly slot. Starting the wait at the first view
+  request let the host substitute Geodude with seed F11CC77526B319E1
+  without any W2 motion data. Starting it at first receipt was too late.
+* Scope is ordinary roaming jobs on compatible slots. Existing encounters
+  loaded before synchronization are not retroactively replaced. A view
+  exit stops corrections. It is not a capture or faint. Special spawns,
+  outbreaks, variant forms, alpha and shiny overrides, game time,
+  battle ownership, capture results and cross-save consistency still need
+  independent tests. Neither a shared battle nor a shared catch has been
+  verified. Separate clients still simulate their local AI.
+
+Battle work to carry forward
+----------------------------
+* Trainer poses and deployed party joint samples can depict parts of a
+  fight. These messages contain no move decision, target, style, order,
+  damage or outcome. With native roaming jobs, confirm whether the
+  field root persists or is replaced when a battle camera takes over.
+* Leads in the supplied main image (relative offsets, strings only)
+  include cmn_battle_start_wild at 0x385f864, the _with_oybn variant at
+  0x37ca776, UpdateBattleStartCoroutine at 0x38a5525, WazaIdKey at
+  0x37c0ba1 and FieldWazaTerminateById at 0x37c0bab. None is a verified
+  function or packet schema. Compare normal, alpha, missed attack, flee,
+  capture and faint traces. Distinguish overworld moves from turn moves.
+* Next map the field generation to a stable encounter ID and to the
+  battle actor slot. Keep it until an explicit terminal event. Spectator
+  playback needs a host battle ID, monotonic action number, actor and
+  target IDs, move, style, phase and start tick. Deduplicate actions and
+  use the native presentation path only. A late join needs current HP,
+  statuses and the action in progress. Never run a second damage roll.
+* For later co-op, validate joining parties, assign targets and settle
+  actions on the host. Scale once per participant change at a turn
+  boundary, using saved base stats. Preserve the HP fraction of living
+  opponents and keep zero HP at zero. Spectators and camera changes
+  must not affect scaling. Verify stat ownership, action order and
+  capture arbitration before enabling this. No HP offsets, battle RNG streams,
+  scaling coefficients or battle dispatch hooks have been verified.
+
+Sound and ride presentation
+---------------------------
+* S1 used to give a previously omitted rolling_triger a new timestamp
+  on entering close range. Expire triggers after 150 ms at the source.
+  Repeat once while fresh. Consume distant and late triggers silently.
+  The 0x700280d21c emitter update gets the trainer's displayed position
+  from the matrix returned to 0x700280d370. Use chest height, refresh
+  during detached travel and let projectile and party emitters stay on
+  their actual objects. A replay traced the native position cache
+  at emitter +380 to the remote transform during rolls and rides.
+  Only local game audio is played.
+* Use the native emitter output volume at 0x700280ceb8, which passes
+  object +430, listener -1 and gain in s0 to 0x7002d76cd0. Each peer
+  shares a distance curve across trainer, ride, party and item emitters.
+  Match serials and Wwise IDs before changing a released projectile.
+  Gains are full at 1 m, half at 6 m and zero at 32 m.
+* A ride type change to a nonzero ID posts PLAY_SE_HA_SYS_FUE_RIDE
+  on the remote trainer. Two ride changes returned two playing IDs.
+  Dismount keeps the gold flash. The trainer alpha component's +1F0
+  weak reference leads to the dressed model. Update its materials
+  independently of the mount lifetime. Limit elapsed time per update
+  so a slow shader compilation cannot consume the entire glow.
+  Look ahead 80 ms for a ride change. Hold the trainer at full gold
+  through loading and 260 ms after the saddle appears, then ease out
+  over 300 ms. Only the actual type change starts the flute.
+* Native ride_change at 0x7002534828 uses the alpha component through
+  0x70009e6804. Observed RGBA (3,3,2,1) with rim power 0.7 easing to
+  (0,0,0,0) and power 1.5 in about half a second. The detached mount
+  lacks the trainer wrapper. Apply OverrideRimColor and OverrideRimPower
+  on its own materials. Use 210 ms of smooth vertical handoff for
+  nearby height changes. Do not smooth across teleports.
+* Water ride keys 6094E38737DD67EE and 8FC556A45E747DA3 are the wake
+  and jump emitter. Native jump helpers 0x7002531354 and 0x70025314b8
+  select different attachment descriptors through +318. Start and stop
+  the wake with horizontal travel and water contact. A river replay
+  showed a wake on both mounts and a splash as they lifted off.
+  A second replay confirmed the purple second jump on both mounts.
+  The native double_jump_trigger arrived once. Preserve the original
+  waterline over short rendering stalls while airborne.
+
 Field rides on PLA 1.1.1
 -------------------------
 * Ride IDs from set_ride_bool and ride_type_int select Wyrdeer (1),

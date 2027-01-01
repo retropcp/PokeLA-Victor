@@ -320,6 +320,82 @@ static bool world_audible(const float local[3], const float source[3], float rad
     return d2 <= radius*radius;
 }
 
+// Linear Wwise output gain. Full volume inside arm's reach, half at
+// six metres and silent at 32 m. Use the same curve for every peer bus.
+static float world_audio_gain(const float listener[3], const float source[3]) {
+    float x = listener[0]-source[0], y = listener[1]-source[1], z = listener[2]-source[2];
+    float d = sqrtf(x*x + y*y + z*z);
+    if (!(d < 32)) return 0;
+    if (d <= 1) return 1;
+    return (32-d) / (31 + 4.2f*(d-1));
+}
+
+typedef struct {
+    float last[3], surface;
+    uint64_t sampled, moved;
+    bool swimming, airborne;
+} WaterRide;
+
+enum { WAKE_ON = 1, WAKE_OFF = 2, WATER_JUMP = 4 };
+
+static int water_motion(WaterRide *s, const float at[3], uint64_t ms) {
+    bool before = s->swimming;
+    int changes = 0;
+    float dx = at[0]-s->last[0], dz = at[2]-s->last[2];
+    float d2 = dx*dx+dz*dz;
+    // A shader stall during a leap must not promote the apex to a new
+    // waterline. Keep the takeoff surface until landing or a real cut.
+    uint64_t gap = ms-s->sampled;
+    bool cut = s->airborne ? (gap > 1500 || d2 > 144 || fabsf(at[1]-s->last[1]) > 8)
+                           : (gap > 400 || d2 > 16 || fabsf(at[1]-s->last[1]) > 5);
+    if (!s->sampled || cut) {
+        *s = (WaterRide){.surface = at[1]};
+    } else {
+        if (d2 > .000025f) s->moved = ms;
+        if (!s->airborne && at[1] > s->surface+.12f) {
+            changes |= WATER_JUMP;
+            s->airborne = true;
+        } else if (at[1] < s->surface+.06f) {
+            s->airborne = false;
+            if (at[1] < s->surface) s->surface = at[1];
+        }
+        s->swimming = !s->airborne && s->moved && ms-s->moved < 200;
+    }
+    memcpy(s->last, at, sizeof s->last);
+    s->sampled = ms;
+    return changes | (s->swimming == before ? 0 : s->swimming ? WAKE_ON : WAKE_OFF);
+}
+
+// Playback can blend the rider toward the next seat before its mount
+// type becomes current. Cover that interval without firing audio early.
+static bool world_ride_pending(const Playback *p) {
+    for (int i = p->ride_a+1; i < p->n_snap; ++i) {
+        if (p->snap[i].ms-p->draw_t > 80) break;
+        if (p->snap[i].ride.type != p->snap[p->ride_a].ride.type) return true;
+    }
+    return false;
+}
+
+static float world_rider_glow(unsigned elapsed, bool loading) {
+    // Keep the silhouette solid through the entire 210 ms seat change.
+    // A failed load must eventually release the material override.
+    unsigned hold = loading ? 3000 : 260;
+    if (elapsed <= hold) return 1;
+    float t = fminf(1, (elapsed-hold)/300.0f);
+    return 1-t*t*(3-2*t);
+}
+
+static float world_mount_rise(float origin, float target, int64_t age) {
+    if (age < 0 || age >= 210 || fabsf(target-origin) > 3.5f) return target;
+    float t = (float)age/210;
+    return origin + (target-origin)*t*t*(3-2*t);
+}
+
+// Only repeat a trigger within its original short send window.
+static bool world_action_live(char type, uint64_t fired, uint64_t now) {
+    return type != 'T' || (fired && now >= fired && now-fired < 150);
+}
+
 static float world_native_gait(float gait, bool mounted, const float local[3], const float source[3]) {
     return mounted || !world_audible(local, source, 16) ? 0 : gait;
 }

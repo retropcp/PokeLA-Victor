@@ -3,7 +3,126 @@
 #include <stdio.h>
 #include "../runtime/hle/pla_world_wire.h"
 
+#include "../runtime/hle/pla_wild_sync.h"
+
+static void test_wild(void) {
+    uint8_t b[WILD_MAX_BYTES];
+    const float vp[16] = {[0]=1, [5]=1, [14]=1};
+    const float eye[3] = {0};
+    WildView view = {0};
+    wild_view_write(b, 123, 1, vp);
+    assert(!wild_view_read(&view, b, sizeof b, 123, 1000));
+    assert(!wild_view_read(&view, b, WILD_VIEW_BYTES, 124, 1000));
+    assert(wild_view_read(&view, b, WILD_VIEW_BYTES, 123, 1000));
+    assert(!wild_view_read(&view, b, WILD_VIEW_BYTES, 123, 1100));
+    wild_view_write(b, 123, 2, vp);
+    memset(b+42, 0xff, 4);
+    assert(!wild_view_read(&view, b, WILD_VIEW_BYTES, 123, 1200));
+    WildEntry pool[40];
+    for (int i = 0; i < 40; ++i)
+        pool[i] = (WildEntry){i+1, {.species=396, .at={0,0,40-i,3.1f}, .scale=1}, 1000+i, UINT64_MAX-i, 8, 0, 0};
+    pool[0].mon.at[0] = 44; // off the side
+    pool[1].mon.at[1] = 45; // above
+    pool[2].mon.at[2] = -1; // behind
+    pool[3].mon.at[2] = 61; // outside interest range
+    assert(!wild_select(&view, eye, pool, 4).count);
+    // The first job can be behind the camera. Motion membership must
+    // never erase its host seed, even after an empty view or reordering.
+    WildQueue queue = {0};
+    assert(wild_wait(&queue, 1, 10, false, 1000));
+    assert(wild_wait(&queue, 2, 20, false, 1200));
+    assert(wild_wait(&queue, 1, 10, false, 1500));
+    assert(!wild_wait(&queue, 2, 20, true, 1550));
+    assert(!wild_wait(&queue, 1, 10, false, 1700));
+    WildSender boot = {0};
+    WildReceiver page = {0};
+    WildCatalog approved = {0};
+    int bytes = wild_bootstrap(b, &boot, pool, 40, eye, 123, 1000);
+    assert(bytes == WILD_MAX_BYTES && !wild_decode(&page, b, bytes, 123, 1000));
+    assert(!wild_decode_packet(&page, b, bytes, 124, 1000, true));
+    assert(!wild_decode_packet(&page, b, bytes-1, 123, 1000, true));
+    assert(wild_decode_packet(&page, b, bytes, 123, 1000, true));
+    wild_remember(&approved, &page.current, page.stamp, 1000);
+    assert(wild_placement(&approved, 1002, 1001)->id == 3);
+    bytes = wild_bootstrap(b, &boot, pool, 40, eye, 123, 1300);
+    assert(bytes == WILD_HEADER + 16*WILD_FULL);
+    assert(wild_decode_packet(&page, b, bytes, 123, 1300, true));
+    wild_remember(&approved, &page.current, page.stamp, 1300);
+    assert(!wild_bootstrap(b, &boot, pool, 40, eye, 123, 1600));
+    wild_remember(&approved, &(WildSet){0}, 1600, 1600);
+    for (int i = 0; i < 40; ++i) {
+        const WildEntry *e = wild_placement(&approved, pool[i].slot, 2000);
+        assert(e && e->seed == pool[i].seed);
+    }
+    WildSet change = {.count = 1, .entries = {pool[2]}};
+    change.entries[0].seed = 123456;
+    wild_remember(&approved, &change, 2000, 2000);
+    change.entries[0].seed = 1;
+    wild_remember(&approved, &change, 1700, 2100);
+    assert(wild_placement(&approved, 1002, 2300)->seed == 123456);
+    assert(!wild_placement(&approved, 1002, 2001+WILD_BOOT_TTL));
+    assert(wild_bootstrap(b, &boot, pool, 40, eye, 123, 4000) == WILD_MAX_BYTES);
+    assert(!wild_bootstrap(b, &boot, pool, 40, (float[]){500,0,0}, 123, 8000));
+    WildSet set = wild_select(&view, eye, pool, 40);
+    assert(set.count == WILD_MAX && set.entries[0].id == 40 && set.entries[23].id == 17);
+    WildSender tx = {0};
+    WildReceiver rx = {0}, late = {0};
+    int n = wild_encode(b, &tx, &set, 123, 1000);
+    assert(n == WILD_MAX_BYTES && n <= 1144);
+    assert(!wild_decode(&rx, b, n, 124, 1000));
+    for (int i = 0; i < n; ++i) assert(!wild_decode(&rx, b, i, 123, 1000));
+    assert(!rx.received && wild_decode(&rx, b, n, 123, 1000));
+    const WildEntry *first = wild_slot(&rx.current, 1039);
+    assert(first && first->seed == UINT64_MAX-39 && first->mon.species == 396 && first->level == 8);
+    assert(rx.current.count == WILD_MAX && !wild_decode(&rx, b, n, 123, 1010));
+    assert(!wild_encode(b, &tx, &set, 123, 1300)); // idle
+    set.entries[0].mon.at[0] = 1;
+    set.entries[0].mon.at[3] = -3.1f;
+    n = wild_encode(b, &tx, &set, 123, 1600);
+    assert(n == WILD_HEADER + WILD_MOTION*WILD_MAX && wild_decode(&rx, b, n, 123, 1600));
+    assert(wild_decode(&late, b, n, 123, 1600) && !late.current.count);
+    WorldPartner p = wild_sample(&rx, 0, 1750);
+    assert(fabsf(p.at[0]-.5f) < .001f && fabsf(fabsf(p.at[3])-3.141593f) < .001f);
+    // A graph change with unchanged coordinates still needs a sample.
+    set.entries[0].move = 48;
+    set.entries[0].action = wild_next_action(252, WILD_RIGHT);
+    n = wild_encode(b, &tx, &set, 123, 1900);
+    assert(n == WILD_HEADER + WILD_MOTION*WILD_MAX && wild_decode(&rx, b, n, 123, 1900));
+    assert(rx.current.entries[0].move == 48 && rx.current.entries[0].action == WILD_RIGHT);
+    assert(!wild_encode(b, &tx, &set, 123, 2200));
+    set.count = 2;
+    n = wild_encode(b, &tx, &set, 123, 2800);
+    assert(wild_decode(&late, b, n, 123, 2800) && late.current.count == 2);
+    memcpy(b+WILD_HEADER+WILD_FULL, b+WILD_HEADER, 4);
+    assert(!wild_decode(&rx, b, n, 123, 2800) && rx.current.count == WILD_MAX);
+    memset(b+WILD_HEADER+20, 0xff, 2); // invalid species
+    memcpy(b+WILD_HEADER+WILD_FULL, &set.entries[1].id, 4);
+    assert(!wild_decode(&rx, b, n, 123, 2800) && rx.current.count == WILD_MAX);
+    // A malformed native spawn must not change the previously accepted set.
+    assert(!wild_spawn_valid(&(WildEntry){.mon=first->mon, .slot=1, .level=0}));
+    assert(!wild_spawn_valid(&(WildEntry){.mon=first->mon, .slot=1, .level=101}));
+    assert(!wild_spawn_valid(&(WildEntry){.mon=first->mon, .slot=0, .level=1}));
+    set.count = 0;
+    n = wild_encode(b, &tx, &set, 123, 3100);
+    assert(n == WILD_HEADER && wild_decode(&rx, b, n, 123, 3100) && !rx.current.count);
+    assert(wild_newer(1, UINT32_MAX, 100));
+}
+
 static void test_rides(void) {
+    Playback swap = {.n_snap=2, .draw_t=100};
+    swap.snap[0].ride.type = 1;
+    swap.snap[1].ride.type = 4;
+    swap.snap[1].ms = 181;
+    assert(!world_ride_pending(&swap));
+    swap.draw_t++;
+    assert(world_ride_pending(&swap));
+    swap.ride_a = 1;
+    assert(!world_ride_pending(&swap));
+    assert(world_rider_glow(1750, true) == 1);
+    assert(world_rider_glow(3300, true) == 0);
+    assert(world_rider_glow(210, false) == 1);
+    assert(world_rider_glow(410, false) == .5f);
+    assert(world_rider_glow(560, false) == 0);
     uint8_t base_pose[1144] = {'P','2'}, b[1144], expanded[1144];
     base_pose[37] = 1;
     int16_t one = 32767;
@@ -415,9 +534,39 @@ static void test_held_turn(void) {
 
 static void test_partner_contact(void) {
     float origin[3] = {10, 5, 7};
+    WaterRide water = {0};
+    assert(!water_motion(&water, (float[]){0, 25, 0}, 1000));
+    assert(water_motion(&water, (float[]){1, 25, 0}, 1100) == WAKE_ON);
+    assert(water_motion(&water, (float[]){2, 25.4f, 0}, 1200) == (WAKE_OFF | WATER_JUMP));
+    assert(!water_motion(&water, (float[]){3, 26, 0}, 1300));
+    assert(!water_motion(&water, (float[]){8, 30.5f, 0}, 1750));
+    assert(!water_motion(&water, (float[]){9, 29, 0}, 1850));
+    assert(water.airborne && water.surface == 25);
+    assert(water_motion(&water, (float[]){10, 25, 0}, 2050) == WAKE_ON);
+    assert(!water_motion(&water, (float[]){10, 25, 0}, 2200));
+    assert(water_motion(&water, (float[]){10, 25, 0}, 2300) == WAKE_OFF);
+    assert(world_mount_rise(1, 3, 0) == 1);
+    assert(world_mount_rise(1, 3, 105) == 2);
+    assert(world_mount_rise(1, 3, 210) == 3);
+    assert(world_mount_rise(1, 30, 5) == 30);
+    assert(world_action_live('T', 1000, 1060));
+    assert(!world_action_live('T', 1000, 1150));
+    assert(!world_action_live('T', 1000, 4500));
+    assert(!world_action_live('T', 0, 25));
+    assert(world_action_live('B', 0, 4500));
     assert(world_native_gait(.7f, false, origin, origin) == .7f);
     assert(!world_native_gait(1, true, origin, origin));
     assert(!world_native_gait(1, false, origin, (float[]){10,22,7}));
+    assert(world_audio_gain(origin, origin) == 1);
+    assert(world_audio_gain(origin, (float[]){10,6,7}) == 1);
+    assert(world_audio_gain(origin, (float[]){10,11,7}) == .5f);
+    assert(world_audio_gain(origin, (float[]){10,38,7}) == 0);
+    float prev = 1;
+    for (int d = 2; d <= 32; ++d) {
+        float gain = world_audio_gain(origin, (float[]){10,5,7+d});
+        assert(gain >= 0 && gain < prev);
+        prev = gain;
+    }
     assert(world_audible(origin, (float[]){42,5,7}, 32));
     assert(!world_audible(origin, (float[]){42,6,7}, 32));
     WorldPartner local = {.species=453, .scale=1, .at={4,0,3,0}};
@@ -682,6 +831,7 @@ static void test_party_playback(void) {
 }
 
 int main(void) {
+    test_wild();
     test_party_playback();
     test_rides();
     test_compact();
