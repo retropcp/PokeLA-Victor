@@ -5,6 +5,7 @@ set "LARECOMP_DATA_ROOT=%CD%"
 set "LARECOMP_SAVE_DIR=%CD%\world-sessions\run-%RANDOM%-%RANDOM%-%RANDOM%"
 set "LARECOMP_DISCORD=0"
 set "LARECOMP_WORLD=1"
+set "LARECOMP_WORLD_TILES=1"
 set "LARECOMP_LAUNCHER_AUTOPLAY=1"
 rem WorldSave only reads the template. The game receives a unique session copy.
 set "TEMPLATE=%CD%\save"

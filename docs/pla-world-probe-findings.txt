@@ -5,7 +5,7 @@ section. Its position-search attempts and stage numbers are historical.
 
 Native roaming encounters (PLA 1.1.1)
 --------------------------------------
-* Both peers need the same W03-capable build. Start normally. The old
+* Both peers need the same W04-capable build. Start normally. The old
   --wild-preview switch and detached copies are gone. The native roaming
   job is 0x7001cf1c08, called from 0x7000ace34c. Stage +880 equal to
   zero runs before the model and individual exist. Returning zero yields
@@ -49,15 +49,27 @@ Native roaming encounters (PLA 1.1.1)
   Heights Camp flight. W3 sends nearby placement records independently
   of W2 motion. Store by slot for 6.5 s, refresh every 3 s and reject
   older records. A camera turn or empty view preserves these records.
-* A compatible same-area guest begins waiting on its first camera
-  request. Each job waits up to 700 ms for host data. Without a matching
-  record the original game handles that slot to keep the queue moving.
-  Release the cache on disconnect, area change or host timeout.
-* Replaying host packets in a separate process produced the same 15
-  slot, species and seed combinations. Two extra slots outside the
-  recorded host stream followed the native fallback. This is a known
-  limit of synchronizing only locations the host has loaded. A guest
-  cannot force the host to load a distant cell.
+* With W04, a guest on the same map asks the host to reserve missing
+  ordinary slots using V4. The job yields until W3 approval and retries
+  every 250 ms. The old 700 ms local fallback could generate a different
+  individual on each machine. Leaving the area, disconnecting or losing
+  the host advertisement releases the wait.
+* The host keeps up to 1024 slots for the current area. It retains native
+  generations loaded first. For an unloaded slot it checks proximity,
+  accepts the first compatible guest placement candidate and assigns the
+  seed and ID. A later host load uses the same record. Distant cells
+  still depend on guest placement discovery and local AI simulation.
+  This is partial authority. A request outside validation limits may
+  stall a placement while the host remains connected.
+* V5 observations refer to a slot and generation seed. The host checks
+  map, distance and freshness and selects one source. A live battle
+  outranks a notice, which outranks roaming. Native host movement takes
+  priority over guest roaming when the host has the actor loaded. W5
+  sends accepted battles and notices to observers within 90 m. Battle
+  claims expire after 1200 ms without refresh, other claims after 800 ms.
+* The dots approximate attention from a native stop or turn facing the
+  trainer within 14 m. The overlay lasts about 900 ms. This is a heuristic,
+  not a verified read of the internal detection state.
 * In a placement-only replay the first W3 arrived six frames after the
   guest asked for its Starly slot. Starting the wait at the first view
   request let the host substitute Geodude with seed F11CC77526B319E1
@@ -72,10 +84,32 @@ Native roaming encounters (PLA 1.1.1)
 
 Battle work to carry forward
 ----------------------------
-* Trainer poses and deployed party joint samples can depict parts of a
-  fight. These messages contain no move decision, target, style, order,
-  damage or outcome. With native roaming jobs, confirm whether the
-  field root persists or is replaced when a battle camera takes over.
+* A local encounter changes the mixer to SET_STATE_MIXER_BATTLE. On
+  the Shinx field root, component 0x70041585b0 had byte +3F0 equal to
+  one and 0x700413c288 had words +238 and +2B0 equal to two and four.
+  Check both components during battle. A thrown ball alone is ambiguous.
+  The replay sampled 83 joints. Up to 384 bytes of rotating B3 channels
+  travel with a battle report every 90 ms and on cue changes. The
+  spectator interpolates them on the matching live root and generation.
+* Wwise post 0x7002837678 exposed PLAY_EW0416_01 through _05 for Giga
+  Impact, followed by PLAY_BA_SYS_HIT_M. SET_STATE_MIXER_AMBIENT ended
+  the encounter. At 0x7002b90b50 from 0x70009d2ad0, +278 refers to the
+  effect asset, with its path hash at +70. The two bytes of the event
+  counter track audio and particles independently to avoid double posts.
+* Resolve only installed bin/effect/battle/particle/ew*.ptcl files.
+  Build a component at 0x70016d3d24, load at 0x70009d3ac4 and start it
+  when ready at 0x7002b90b50. A simulated spectator report exercised
+  Rollout particles on a live wild root. Attachment is currently to that
+  root. Exact attacker, target and multi-target attachments are open.
+* A spectator draws a red X over a claimed actor and filters new ZR
+  presses under the reticle. If ZR was already down and the player
+  releases a held ball over the target, hold ZR and B for five frames
+  to request the game's cancel action. An injected observation cancelled
+  a held Leaden Ball, blocked a second attempt and allowed a normal hit
+  after expiry. This is a local targeting guard.
+  It cannot decide hits for airborne balls, prevent all AI reactions or
+  arbitrate simultaneous starts. Verify both inventories with two live
+  clients before treating capture exclusivity as complete.
 * Leads in the supplied main image (relative offsets, strings only)
   include cmn_battle_start_wild at 0x385f864, the _with_oybn variant at
   0x37ca776, UpdateBattleStartCoroutine at 0x38a5525, WazaIdKey at
@@ -112,6 +146,13 @@ Sound and ride presentation
   shares a distance curve across trainer, ride, party and item emitters.
   Match serials and Wwise IDs before changing a released projectile.
   Gains are full at 1 m, half at 6 m and zero at 32 m.
+* Wyrdeer uses PLAY_PM_RIDE_RUNNING_THROUGH_JUMP and
+  PLAY_PM_RIDE_RUNNING_THROUGH_LAND_SW. Suppress the trainer aerial
+  graph keys 10 through 12 on mounts to avoid the human landing cue.
+  For Basculegion, PLAY_PM_RIDE_SURFING_JUMP_RND and
+  PLAY_PM_RIDE_SURFING_2NDJUMP_RND correspond to different jumps.
+  These were observed in native replays. Use existing ride state and
+  the local distance-mixed emitter. No sound recordings travel over UDP.
 * A ride type change to a nonzero ID posts PLAY_SE_HA_SYS_FUE_RIDE
   on the remote trainer. Two ride changes returned two playing IDs.
   Dismount keeps the gold flash. The trainer alpha component's +1F0
@@ -195,13 +236,12 @@ Multiplayer display and playback update
   vertex slot 5. Look up the UID in the existing lobby roster each time
   a trainer is visible. No name fields in world packets or map rejoin RPC.
   Both lobby lists use the same Wi-Fi indicator as the overlay.
-* A T1 loaded ball still uses native flight. Before launch, record the
-  audio emitter from the object's weak reference at +0x380 and match the
-  generation at emitter+0x60. Suppress PLAY_ at LR 0x7001a77f64 for that
-  emitter only. Preserve cleanup events and the separate partner audio.
-  In a single-instance replay item 0x6ae suppressed the flyby, hit and
-  drop events when loaded. Empty 0x6ae did not trigger suppression.
-  Appearance, cry and emergence each returned a native playback ID.
+* The earlier T1 receiver launched an actual local capture projectile
+  even when byte 4 indicated a party ball. Silencing the emitter did
+  nothing to isolate inventory changes. Keep every visitor's party or
+  capture ball out of that launcher. An isolated replay exercised the
+  visual branch with both a loaded ball and an empty Leaden Ball. Native
+  empty-ball trails, spin and impact cues can differ on the spectator.
 * In a close throw replay the partner ended directly behind its trainer.
   Both B3 and B4 produced the same landing point and 60 joints. Changing
   the camera angle exposed both copies. A longer throw also showed both.
@@ -480,17 +520,12 @@ Held and thrown items (current implementation, PLA 1.1.1)
 Field Pokémon (PLA 1.1.1)
 -------------------------
 * The empty ball and the partner ball can both be 0x6ae. T1 byte 4
-  distinguishes the partner-ball launcher from ordinary projectiles.
-  Use the original native T1 launch for both. For loaded balls keep
-  the wrapper until impact and follow the sender's field root only
-  during the rebound toward the emergence point. Hide the ball at
-  growth. The root starts at scale 0.10 with identity
-  yaw, then turns toward the trainer on impact before growing. Limit
-  this check to newly appearing slots. Recall also uses scale 0.10.
-  A slow first throw can leave a gap over 160 ms between consecutive
-  samples. Allow up to 650 ms for the field track, with a total flight
-  limit of 3000 ms. Checked both loaded balls in flight and an empty
-  Jet Ball (0x6d3) still going through the ordinary launcher.
+  distinguishes a party launch. Either that flag or a capture item ID
+  (1710 to 1713 or 1746 to 1750) selects a display-only flight. Predict
+  from T1 position, world velocity and gravity until samples arrive.
+  Follow a newly appearing party slot at scale 0.10 through rebound and
+  hide at growth. Empty balls use 24-byte T2 corrections from +620 up
+  to once every 85 ms for 2.2 s. Bait keeps the native projectile path.
   The sender determines which Pokémon emerge and return. The receiver never
   selects a local party member, imports a PA8 or creates a gameplay actor.
 * Watch 0x7001c92924 from LR 0x7001ba1920 for the buddy path. Inside it

@@ -269,6 +269,75 @@ static bool world_throw_decode(uint8_t traj[WORLD_THROW_TRAJ_BYTES], uint16_t *i
     return true;
 }
 
+// A visitor's party ball and the nine throwable PLA capture balls
+// must never enter the spectator's native capture/inventory path.
+static inline bool world_visual_ball(uint16_t item, bool partner) {
+    return partner || (item >= 1710 && item <= 1713) || (item >= 1746 && item <= 1750);
+}
+
+#define WORLD_BALL_SAMPLE 24
+typedef struct {
+    uint16_t item;
+    int64_t start, previous, at;
+    float last[3], pos[3];
+} BallTrack;
+
+static inline bool world_ball_sample(BallTrack *s, const uint8_t *b, int n, uint32_t area, int64_t now) {
+    if (!s->item || n != WORLD_BALL_SAMPLE || memcmp(b,"T2",2) || memcmp(b+2,&area,4) ||
+        memcmp(b+6,&s->item,2)) return false;
+    uint32_t stamp;
+    memcpy(&stamp,b+8,4);
+    int64_t at = now + (int32_t)(stamp-(uint32_t)now);
+    if (at <= s->at || at > now+500 || at > s->start+2500) return false;
+    float pos[3], dist=0;
+    memcpy(pos,b+12,12);
+    for (int i=0; i<3; ++i) {
+        float d = pos[i]-s->pos[i];
+        dist += d*d;
+    }
+    if (!(dist < 35*35)) return false;
+    s->previous=s->at;
+    s->at=at;
+    memcpy(s->last,s->pos,12);
+    memcpy(s->pos,pos,12);
+    return true;
+}
+
+static inline bool world_ball_position(const BallTrack *s, int64_t t, float pos[3]) {
+    if (s->at <= s->previous || t > s->at+240) return false;
+    float f = fmaxf(0, fminf(1.25f,(float)(t-s->previous)/(s->at-s->previous)));
+    for (int i=0; i<3; ++i) pos[i] = s->last[i]+(s->pos[i]-s->last[i])*f;
+    return true;
+}
+
+// Launch uses translation at +00 and world velocity at +20. Predict
+// only until the first native partner or empty-ball sample arrives.
+static inline bool world_ball_predict(float out[3], const uint8_t *traj, int64_t age) {
+    float start[3], velocity[3], gravity;
+    memcpy(start, traj, 12);
+    memcpy(velocity, traj+0x20, 12);
+    memcpy(&gravity, traj+0x34, 4);
+    if (age < 0 || age > 950 || !(fabsf(gravity) < 200)) return false;
+    float t = age*.001f;
+    for (int i = 0; i < 3; ++i) {
+        if (!(fabsf(start[i]) < 10000 && fabsf(velocity[i]) < 200)) return false;
+        out[i] = start[i] + velocity[i]*t;
+    }
+    out[1] += .5f*gravity*t*t;
+    return true;
+}
+
+// An airborne edge is already present in S1. Consume even inaudible
+// edges once so a late bind or return to range cannot replay a landing.
+static inline const char *world_ride_air(unsigned ride, int32_t state, bool *airborne) {
+    bool was = *airborne;
+    *airborne = state != 0;
+    if (ride != 1) return NULL;
+    if (state == 1 && !was) return "PLAY_PM_RIDE_RUNNING_THROUGH_JUMP";
+    if (!state && was) return "PLAY_PM_RIDE_RUNNING_THROUGH_LAND_SW";
+    return NULL;
+}
+
 // 'H1': [0..1]='H','1', [2..3]=item u16 (0=none), [4]=visible (0/1), [5]=0, [6..9]=area u32.
 static bool world_held_decode(uint16_t *item, bool *visible, uint32_t *area,
                               const uint8_t *b, int len) {

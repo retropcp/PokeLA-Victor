@@ -6,11 +6,12 @@ Scope
 Each player supplies their own trainer, items and deployed party. The host
 still plays, manages membership and provides a fallback when a peer cannot
 reach another peer directly. Native field spawn synchronization is described
-below. Full spawn authority, co-op battles and boss fights remain open.
+below. The host assigns ordinary roaming generations. Native placement
+discovery still runs on guests. Co-op battles and boss fights remain open.
 
 Native field synchronization
 ----------------------------
-* W03 advertises host capability every two seconds. A compatible guest
+* W04 advertises host capability every two seconds. A compatible guest
   sends a V2 camera report, up to four per second directly to the host.
   A report uses 58 bytes including area, clock and clip X, Y, W rows.
   The host samples its pool of up to 128 field roots once per scan.
@@ -19,6 +20,27 @@ Native field synchronization
 * W3 sends nearby spawn records within 110 m, including behind the
   camera. A batch holds up to 24 records. Each record refreshes every
   three seconds. A view older than six seconds stops these updates.
+* A guest loading a missing ordinary slot sends V4 (34 bytes) directly to
+  the host. Retries wait 250 ms. One W3 reply costs 57 bytes. Approvals
+  are independent of camera visibility. An unloaded host cell costs a
+  registry entry rather than another simulated actor or a second camera.
+* V5 carries an observation to the host. W5 sends accepted reactions and
+  battle status to spectators within 90 m. The base costs 58 bytes. A
+  guest more than 55 m from the host's simulation can report its nearby
+  actor every 300 ms, around 0.47 kB/s per actor including IPv4 overhead.
+  The host chooses one reporter per remote slot. Its own loaded actors
+  take priority outside encounters. Ordinary movement still uses W2 for
+  the other observers. All traffic stops for an unobserved remote cell.
+* A battle can append up to 384 bytes of rotating joint channels to a
+  status update. At 90 ms intervals the upper estimate for that stream is
+  5.85 kB/s per battler per path, plus immediate changes during attacks.
+  The status includes the local move and particle IDs. Clients resolve
+  resources from the local game. No resource files or audio are sent.
+* Visiting capture balls use a display mesh only. A loaded ball follows
+  the existing partner samples. An empty ball gets T2 (24 bytes) at most
+  once per 85 ms during motion, up to 2.2 s, or 1.27 kB/s during flight
+  per destination. Ordinary bait and items retain the native launch.
+  These rates are additive to the W2/W3 example below.
 * W2 goes to one guest. Each snapshot uses 15 bytes plus 42 per full
   spawn or 22 per previously known actor. Two bytes encode gait and
   a sequenced stop or turn. The complete ID list updates membership.
@@ -35,12 +57,13 @@ Native field synchronization
   three seconds adds 0.31 kB/s. That gives an estimated 2.33 kB/s down
   and 0.57 kB/s up per guest for this example. Extra off-screen actors,
   separate batches and new arrivals increase placement traffic. The
-  largest full set is 1023 bytes before envelopes. No wild joints,
-  camera images or audio samples are transmitted.
+  largest full set is 1023 bytes before envelopes. W2 and W3 omit joint
+  samples. Only battle observations carry wild poses. No camera images
+  or audio samples are transmitted.
 * tools/test_pla_world.c covers clipping, nearest selection, clock wrap,
   truncation, duplicate IDs, invalid species, packet loss, late join,
   interpolation and empty membership. tools/test_pla_world_udp.c checks
-  targeted delivery and rejection of guest-authored wild state.
+  targeted V4, W3, V5 and W5 delivery and rejection of guest W broadcasts.
 
 Local presentation
 ------------------

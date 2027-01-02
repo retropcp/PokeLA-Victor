@@ -9,6 +9,9 @@ static void test_wild(void) {
     uint8_t b[WILD_MAX_BYTES];
     const float vp[16] = {[0]=1, [5]=1, [14]=1};
     const float eye[3] = {0};
+    assert(wild_under_reticle(vp,(float[]){0,0,8}));
+    assert(!wild_under_reticle(vp,(float[]){3,0,8}));
+    assert(!wild_under_reticle(vp,(float[]){0,0,-8}));
     WildView view = {0};
     wild_view_write(b, 123, 1, vp);
     assert(!wild_view_read(&view, b, sizeof b, 123, 1000));
@@ -29,11 +32,76 @@ static void test_wild(void) {
     // The first job can be behind the camera. Motion membership must
     // never erase its host seed, even after an empty view or reordering.
     WildQueue queue = {0};
-    assert(wild_wait(&queue, 1, 10, false, 1000));
-    assert(wild_wait(&queue, 2, 20, false, 1200));
-    assert(wild_wait(&queue, 1, 10, false, 1500));
-    assert(!wild_wait(&queue, 2, 20, true, 1550));
-    assert(!wild_wait(&queue, 1, 10, false, 1700));
+    wild_request(&queue, pool+2, false, 1000);
+    assert(wild_request_next(&queue, b, 123, 1000) == WILD_REQUEST_BYTES);
+    assert(!wild_request_next(&queue, b, 123, 1050));
+    wild_request(&queue, pool+2, false, 2200);
+    assert(wild_request_next(&queue, b, 123, 2200) == WILD_REQUEST_BYTES);
+    WildEntry hint;
+    assert(!wild_request_read(&hint,b,WILD_REQUEST_BYTES-1,123,eye));
+    assert(!wild_request_read(&hint,b,WILD_REQUEST_BYTES,124,eye));
+    assert(!wild_request_read(&hint,b,WILD_REQUEST_BYTES,123,(float[]){200,0,0}));
+    assert(wild_request_read(&hint,b,WILD_REQUEST_BYTES,123,eye) && !hint.seed);
+    static WildRegistry registry;
+    WildSlot *remote = wild_reserve(&registry, hint, 2200, false);
+    assert(remote && remote->entry.seed && remote->entry.seed != pool[2].seed);
+    uint64_t seed = remote->entry.seed;
+    assert(wild_reserve(&registry,pool[2],2400,true) == remote && seed == remote->entry.seed);
+    WildReceiver answer = {0};
+    int reply = wild_reply(b,&remote->entry,123,2400);
+    assert(wild_decode_packet(&answer,b,reply,123,2410,true));
+    assert(answer.current.entries[0].seed == seed);
+    wild_request(&queue, pool+2, true, 2420);
+    assert(!wild_request_next(&queue,b,123,2600));
+    WildEvent observation = {.slot=hint.slot,.seed=seed,.stamp=42,.phase=WILD_NOTICE};
+    memcpy(observation.at,hint.mon.at,16);
+    int size=wild_event_write(b,&observation,123,false);
+    WildEvent event;
+    assert(!wild_event_read(&event,b,size,123,true));
+    assert(!wild_event_read(&event,b,size-1,123,false));
+    assert(!wild_event_read(&event,b,size,124,false));
+    assert(wild_event_read(&event,b,size,123,false));
+    assert(wild_observe(remote,&event,11,eye,2700));
+    assert(!wild_observe(remote,&event,11,eye,2701));
+    event.phase=WILD_BATTLE;
+    event.move_id=416;
+    event.particle=0xaa132e173d49d11cull;
+    event.event=0x0114;
+    event.stage=5;
+    ++event.stamp;
+    assert(!wild_observe(remote,&event,22,(float[]){100,0,0},2705));
+    assert(wild_observe(remote,&event,22,eye,2710));
+    assert(!wild_observe(remote,&event,11,eye,2720));
+    assert(!wild_observe(remote,&event,0,eye,2730));
+    WildEvent update=wild_snapshot(remote,2730);
+    size=wild_event_write(b,&update,123,true);
+    assert(wild_event_read(&event,b,size,123,true));
+    assert(event.particle==update.particle && event.move_id==416 && event.event==0x0114);
+    assert(wild_next_cue(255)==1);
+    assert(wild_new_cues(0,&event)==(WILD_SOUND_START | WILD_EFFECT_START));
+    assert(!wild_new_cues(event.event,&event));
+    assert(wild_new_cues(0x0113,&event)==WILD_SOUND_START);
+    assert(wild_new_cues(0xff14,&event)==WILD_EFFECT_START);
+    assert(!wild_new_cues(event.event,&observation));
+    RigState battle = {.count=7}, received = {0};
+    RigCursor cursor={0};
+    for (int i=0;i<7;++i) battle.q[i][3]=1;
+    battle.xyz[0][1]=1.5f;
+    int bones=rig_encode(b+size,WILD_POSE_BYTES,0,&battle,&cursor,true,false);
+    assert(bones>0 && bones<=WILD_POSE_BYTES);
+    assert(wild_observation_read(&event,&received,b,size+bones,123,true));
+    assert(received.count==7 && received.xyz[0][1]==1.5f);
+    assert(!wild_observation_read(&event,&received,b,size+bones-1,123,true));
+    b[size]=1;
+    assert(!wild_observation_read(&event,&received,b,size+bones,123,true));
+    b[46]=WILD_ROAM;
+    assert(!wild_event_read(&event,b,size,123,true));
+    b[46]=WILD_BATTLE;
+    memset(b+26,0xff,4);
+    assert(!wild_event_read(&event,b,size,123,true));
+    assert(wild_observe(remote,&observation,11,eye,4000));
+    observation.seed++;
+    assert(!wild_observe(remote,&observation,11,eye,5200));
     WildSender boot = {0};
     WildReceiver page = {0};
     WildCatalog approved = {0};
@@ -293,6 +361,45 @@ static void test_pose(void) {
     p.snap[3].has_pose = true;
     playback_draw(&p, 1584);
     assert(p.body.valid);
+}
+
+static void test_remote_flight(void) {
+    // A party launch can never run through the local capture code, even
+    // if it uses an unknown ball ID. Empty balls share that restriction.
+    uint16_t balls[] = {1710,1711,1712,1713,1746,1747,1748,1749,1750};
+    for (unsigned i = 0; i < sizeof balls / sizeof *balls; ++i) {
+        assert(world_visual_ball(balls[i],true));
+        assert(world_visual_ball(balls[i],false));
+    }
+    assert(world_visual_ball(1,true));
+    assert(!world_visual_ball(155,false) && !world_visual_ball(1716,false));
+    float traj[20] = {1,2,3,[8]=3,[9]=4,[10]=-10,[13]=-10}, p[3];
+    assert(world_ball_predict(p,(const uint8_t *)traj,100));
+    assert(fabsf(p[0]-1.3f)<.001f && fabsf(p[1]-2.35f)<.001f && p[2]==2);
+    assert(!world_ball_predict(p,(const uint8_t *)traj,1000));
+    traj[8]=NAN;
+    assert(!world_ball_predict(p,(const uint8_t *)traj,10));
+    uint8_t b[WORLD_BALL_SAMPLE] = {'T','2'};
+    BallTrack track = {.item=1710,.start=1000,.at=1000};
+    uint32_t area=10, at=1100;
+    memcpy(b+2,&area,4);
+    memcpy(b+6,&track.item,2);
+    memcpy(b+8,&at,4);
+    memcpy(b+12,(float[]){1,2,3},12);
+    assert(!world_ball_sample(&track,b,sizeof b-1,area,1100));
+    assert(!world_ball_sample(&track,b,sizeof b,11,1100));
+    assert(world_ball_sample(&track,b,sizeof b,area,1100));
+    assert(!world_ball_sample(&track,b,sizeof b,area,1100));
+    assert(world_ball_position(&track,1050,p) && p[2]==1.5f);
+    assert(!world_ball_position(&track,1500,p));
+    bool air=false;
+    assert(!world_ride_air(1,0,&air));
+    assert(!strcmp(world_ride_air(1,1,&air),"PLAY_PM_RIDE_RUNNING_THROUGH_JUMP"));
+    assert(!world_ride_air(1,1,&air));
+    assert(!world_ride_air(1,-1,&air));
+    assert(!strcmp(world_ride_air(1,0,&air),"PLAY_PM_RIDE_RUNNING_THROUGH_LAND_SW"));
+    assert(!world_ride_air(1,0,&air));
+    assert(!world_ride_air(2,1,&air));
 }
 
 static void test_throw_and_held(void) {
@@ -857,6 +964,7 @@ int main(void) {
     assert(world_update_interval(origin, (float[]){50,0,0}) == 80);
     assert(world_update_interval(origin, (float[]){0,0,78}) == 200);
     test_outfit();
+    test_remote_flight();
     test_throw_and_held();
     puts("PLA world playback tests passed");
 }

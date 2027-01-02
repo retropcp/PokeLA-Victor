@@ -862,6 +862,9 @@ typedef struct {
     } launches[4];
     int n_launch;
     int64_t flight_at, appeared[WORLD_PARTNERS];
+    bool flight_partner;
+    uint8_t flight_traj[WORLD_THROW_TRAJ_BYTES];
+    BallTrack ball;
     PartnerModel models[WORLD_PARTNERS];
     PartnerUpdate updates[16];
     unsigned party_head;
@@ -885,6 +888,12 @@ static Peer g_peers[MAXPEER];
 static pthread_mutex_t wild_camera_lock = PTHREAD_MUTEX_INITIALIZER;
 static float wild_camera_vp[16];
 static uint64_t wild_camera_ms;
+static _Atomic uint64_t busy_target_until;
+
+bool pla_world_target_busy(void) {
+    uint64_t until=busy_target_until;
+    return until && plat_now_ns()/1000000ull < until;
+}
 static _Atomic bool want_wild_camera, record_wild_actions;
 void pla_world_camera(const float vp[16]) {
     if (!want_wild_camera) return;
@@ -907,7 +916,9 @@ static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 static WildCatalog approved;
 static WildQueue spawn_queue;
 static uint64_t approved_level;
-static bool host_spawns;
+static bool host_spawns, registry_host;
+static WildRegistry registry;
+static int field_pool(WildEntry pool[FIELD_ROOTS], uint64_t ms);
 static void field_publish(const WildReceiver *rx) {
     pthread_mutex_lock(&spawn_lock);
     host_spawns = rx != NULL;
@@ -916,11 +927,191 @@ static void field_publish(const WildReceiver *rx) {
     else {
         memset(&approved, 0, sizeof approved);
         spawn_queue = (WildQueue){0};
+        registry_host = false;
+        memset(&registry, 0, sizeof registry);
     }
     pthread_mutex_unlock(&spawn_lock);
 }
 static void field_reset(Cpu *c);
 static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok);
+
+
+// Camera thread aggregates the native battle mixer and particle callbacks.
+// They can be issued by different game workers. Never post network data here.
+static pthread_mutex_t encounter_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    bool battle;
+    uint16_t move_id;
+    uint8_t stage, sound_id, particle_id;
+    uint64_t particle, sound_at, particle_at;
+} encounter;
+static __thread bool spectator_fx;
+
+static int field_sound_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (!record_wild_actions || spectator_fx || !guest_ptr(c->x[1]) ||
+        !guest_ptr(c->x[1]+32)) return 0;
+    const char *s = (const char *)c->x[1];
+    if (s[0]!='S' && s[0]!='P') return 0;
+    pthread_mutex_lock(&encounter_lock);
+    if (!strcmp(s,"SET_STATE_MIXER_BATTLE")) encounter.battle = true;
+    else if (!strcmp(s,"SET_STATE_MIXER_AMBIENT") || !strcmp(s,"SET_STATE_VS_END")) {
+        encounter.battle = false;
+        encounter.sound_at = encounter.particle_at = 0;
+        encounter.move_id = encounter.stage = 0;
+        encounter.particle = 0;
+    } else if (encounter.battle) {
+        unsigned id=0, stage=0;
+        if (!strncmp(s,"PLAY_EW",7) && sscanf(s+7,"%4u_%2u",&id,&stage)==2 && id && id<=850 && stage && stage<100)
+            encounter.move_id = id;
+        else if (!strncmp(s,"PLAY_BA_SYS_HIT_",16)) stage = WILD_HIT;
+        else if (!strcmp(s,"Play_Ba_sys_poke_down")) stage = WILD_DOWN;
+        else stage = 0;
+        if (stage) {
+            encounter.stage = stage;
+            encounter.sound_at = plat_now_ns()/1000000ull;
+            encounter.sound_id = wild_next_cue(encounter.sound_id);
+        }
+    }
+    pthread_mutex_unlock(&encounter_lock);
+    return 0;
+}
+
+static int field_effect_hook(Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (!record_wild_actions || spectator_fx || c->x[30]!=0x70009d2ad0ull || !in_heap(c->x[0])) return 0;
+    uint64_t asset = *(const uint64_t *)(c->x[0]+0x278);
+    if (!in_heap(asset) || *(const uint64_t *)asset!=0x7004195300ull) return 0;
+    const char *path = *(const char **)(asset+0x78);
+    if (!guest_ptr((uintptr_t)path) || !guest_ptr((uintptr_t)path+30) ||
+        strncmp(path,"bin/effect/battle/particle/ew",29)) return 0;
+    pthread_mutex_lock(&encounter_lock);
+    if (encounter.battle) {
+        encounter.particle = *(const uint64_t *)(asset+0x70);
+        encounter.particle_at = plat_now_ns()/1000000ull;
+        encounter.particle_id = wild_next_cue(encounter.particle_id);
+    }
+    pthread_mutex_unlock(&encounter_lock);
+    return 0;
+}
+
+
+#define FIELD_POSE_OWNER 1024
+typedef struct {
+    uint64_t parent, serial, last;
+    bool sender;
+    RigActivity activity;
+    RigCursor cursor;
+    RigState pose;
+} FieldPose;
+
+static FieldPose field_poses[WILD_MAX];
+static _Atomic uint64_t field_pose_until;
+
+// Only the engaged native generation is eligible. No matching by species
+// or proximity. A renderer may run on a different thread from the lobby.
+static int field_pose_owner(uint64_t owner) {
+    if (!field_pose_until || !in_heap(owner) || *(uint64_t *)owner!=MODEL_OBJ_VTABLE) return 0;
+    uint64_t parent=*(uint64_t *)(owner+0x270);
+    if (!in_heap(parent)) return 0;
+    uint64_t ms=plat_now_ns()/1000000ull;
+    if (ms>field_pose_until) return 0;
+    int result=0;
+    pthread_mutex_lock(&render_lock);
+    for (int i=0;i<WILD_MAX;++i) {
+        const FieldPose *p=field_poses+i;
+        if (p->parent==parent && ms<=p->last+350) {
+            uint64_t root=*(uint64_t *)(parent+0x18)-0x50;
+            if (in_heap(root) && *(uint64_t *)(root+0x60)==p->serial)
+                result=FIELD_POSE_OWNER+i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&render_lock);
+    return result;
+}
+
+static int field_pose(uint64_t root, uint64_t serial, uint64_t ms, uint8_t *packet, const RigState *display) {
+    uint64_t parent=*(uint64_t *)(root+0x58);
+    if (!in_heap(parent)) return 0;
+    int n=0;
+    pthread_mutex_lock(&render_lock);
+    FieldPose *s=field_poses;
+    for (int i=0;i<WILD_MAX;++i) {
+        FieldPose *candidate=field_poses+i;
+        if (candidate->parent==parent) { s=candidate; break; }
+        if (candidate->last<s->last) s=candidate;
+    }
+    if (s->parent!=parent || s->serial!=serial || s->sender!=(packet!=NULL) || ms>s->last+350)
+        *s=(FieldPose){.parent=parent,.serial=serial,.sender=packet!=NULL};
+    s->last=ms;
+    field_pose_until=ms+350;
+    if (packet) n=rig_encode(packet,WILD_POSE_BYTES,0,&s->pose,&s->cursor,true,false);
+    else s->pose=*display;
+    pthread_mutex_unlock(&render_lock);
+    return n;
+}
+
+// Cache spectator state separately from camera membership. A stationary
+// observer can lose sight of a battle without releasing that encounter.
+typedef struct {
+    WildEvent e;
+    uint64_t received;
+    uint16_t played;
+    RigState previous, target;
+    uint64_t sample;
+} WildSpectator;
+static WildSpectator observers[WILD_MAX];
+
+static void field_watch(const WildEvent *e, uint64_t ms, const RigState *pose) {
+    WildSpectator *s = observers;
+    for (int i=0; i<WILD_MAX; ++i) {
+        if (observers[i].e.slot == e->slot) { s=observers+i; break; }
+        if (observers[i].received < s->received) s=observers+i;
+    }
+    if (s->e.slot == e->slot && s->received &&
+        !wild_newer(e->stamp,s->e.stamp,ms-s->received)) return;
+    if (s->e.slot != e->slot || s->e.seed != e->seed || ms > s->received+1200)
+        *s = (WildSpectator){0};
+    if (pose && pose->count) {
+        RigState next=*pose;
+        if (s->sample && ms<s->sample+350 && s->target.count==pose->count) {
+            rig_continue(&next,&s->target);
+            RigState prev;
+            rig_blend(&prev,&s->previous,&s->target,(ms-s->sample)/90.f);
+            s->previous=prev;
+        } else s->previous=next;
+        s->target=next;
+        s->sample=ms;
+    }
+    s->e=*e;
+    s->received=ms;
+}
+
+static bool field_accept(uint64_t from, const float eye[3], const WildEvent *e, uint64_t ms,
+                         const uint8_t *tail, int bytes, const RigState *pose) {
+    WildEvent update;
+    pthread_mutex_lock(&spawn_lock);
+    WildSlot *s = wild_lookup(&registry,e->slot);
+    bool accepted = wild_observe(s,e,from,eye,ms);
+    if (accepted) update = wild_snapshot(s,(uint32_t)ms);
+    pthread_mutex_unlock(&spawn_lock);
+    if (!accepted || !update.phase) return accepted;
+    if (from) field_watch(&update,ms,pose);
+    uint8_t msg[WILD_EVENT_BYTES+WILD_POSE_BYTES];
+    int n = wild_event_write(msg,&update,field.area,true);
+    if (bytes) {
+        memcpy(msg+n,tail,bytes);
+        n+=bytes;
+    }
+    for (int i=0; i<MAXPEER; ++i) {
+        Peer *p=&g_peers[i];
+        if (!p->have || p->id==from || !p->area_ok || p->area!=field.area || !p->play.n_snap) continue;
+        if (wild_distance(p->play.snap[p->play.n_snap-1].p,e->at) <= 90*90)
+            net_lobby_send_field(p->id,msg,n);
+    }
+    return true;
+}
 
 static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
     if (!field.area) return;
@@ -929,6 +1120,26 @@ static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
         for (int i = 0; i < MAXPEER; ++i) {
             Peer *p = &g_peers[i];
             if (p->have && p->id == from && p->area_ok && p->area == field.area) {
+                if (n >= 2 && b[1] == '5' && p->play.n_snap) {
+                    WildEvent e;
+                    RigState pose={0};
+                    if (wild_observation_read(&e,&pose,b,n,field.area,false))
+                        field_accept(from,p->play.snap[p->play.n_snap-1].p,&e,ms,
+                                     b+WILD_EVENT_BYTES,n-WILD_EVENT_BYTES,&pose);
+                    return;
+                }
+                if (n >= 2 && b[1] == '4' && p->play.n_snap) {
+                    WildEntry hint;
+                    const float *eye = p->play.snap[p->play.n_snap-1].p;
+                    if (!wild_request_read(&hint, b, n, field.area, eye)) return;
+                    uint8_t reply[WILD_HEADER+WILD_FULL];
+                    pthread_mutex_lock(&spawn_lock);
+                    WildSlot *s = wild_reserve(&registry, hint, ms, false);
+                    int size = s ? wild_reply(reply, &s->entry, field.area, ms) : 0;
+                    pthread_mutex_unlock(&spawn_lock);
+                    if (size) net_lobby_send_field(from, reply, size);
+                    return;
+                }
                 bool resumed = ms-p->view.received > 1100;
                 if (wild_view_read(&p->view, b, n, field.area, ms) && resumed)
                     p->wild = (WildSender){0};
@@ -936,7 +1147,7 @@ static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
         }
     } else if (field.guest && b[0] == 'W') {
         // The lobby verifies both the host endpoint and roster entry.
-        if (n == 3 && !memcmp(b, "W03", 3)) {
+        if (n == 3 && !memcmp(b, "W04", 3)) {
             if (field.host && field.host != from) {
                 field_publish(NULL);
                 field.rx = (WildReceiver){0};
@@ -946,7 +1157,11 @@ static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
             field.host = from;
             field.advertised = ms;
         } else if (from == field.host) {
-            if (n >= WILD_HEADER && b[1] == '3') {
+            if (n >= 2 && b[1] == '5') {
+                WildEvent e;
+                RigState pose={0};
+                if (wild_observation_read(&e,&pose,b,n,field.area,true)) field_watch(&e,ms,&pose);
+            } else if (n >= WILD_HEADER && b[1] == '3') {
                 WildReceiver batch = {0};
                 if (wild_decode_packet(&batch, b, n, field.area, ms, true)) {
                     field.managed = true;
@@ -966,6 +1181,15 @@ static void field_receive(uint64_t from, const uint8_t *b, int n, uint64_t ms) {
 static WorldTag tags[MAXPEER];
 static int tag_count;
 static pthread_mutex_t tag_lock = PTHREAD_MUTEX_INITIALIZER;
+static WildNotice notices[PLA_WILD_NOTICES];
+static int notice_count;
+int pla_wild_notices(WildNotice out[PLA_WILD_NOTICES]) {
+    pthread_mutex_lock(&tag_lock);
+    int n=notice_count;
+    memcpy(out,notices,n*sizeof *out);
+    pthread_mutex_unlock(&tag_lock);
+    return n;
+}
 int pla_world_tags(WorldTag out[PLA_WORLD_TAGS]) {
     pthread_mutex_lock(&tag_lock);
     int count = tag_count;
@@ -1117,7 +1341,8 @@ static void receive_world(Cpu *c, uint64_t from, const uint8_t *b, int n, uint64
         if (!n) return;
         b = expanded;
     }
-    if (n >= 2 && ((b[1] == '1' && (b[0] == 'T' || b[0] == 'H' || b[0] == 'B')) ||
+    if (n >= 2 && ((b[0] == 'T' && b[1] == '2') ||
+                   (b[1] == '1' && (b[0] == 'T' || b[0] == 'H' || b[0] == 'B')) ||
                    (b[0] == 'B' && (b[1] == '2' || b[1] == '3' || b[1] == '4')))) {
         throw_incoming_pkt(from, b, n, area);
         return;
@@ -1341,15 +1566,25 @@ static void world_net_tick(Cpu *c) {
         extern uint64_t renderer_present_count(void);
         if (renderer_present_count() < 650) return;
     }
+    uint64_t ms = now / 1000000ull;
     uint32_t area = pla_world_area_tag();
     bool authority = in_lobby && net_lobby_is_host();
     if (field.area != area || field.authority != authority) {
         field_reset(c);
         field.area = area;
         field.authority = authority;
+        if (authority && area) {
+            WildEntry live[FIELD_ROOTS];
+            int count = field_pool(live, ms);
+            pthread_mutex_lock(&spawn_lock);
+            registry_host = true;
+            registry.rng = plat_now_ns();
+            for (int i = 0; i < count; ++i) wild_reserve(&registry, live[i], ms, true);
+            pthread_mutex_unlock(&spawn_lock);
+        }
         field.guest = !authority && (in_lobby || (mode == 2 && ENV("LARECOMP_WILD_TEST")));
-        want_wild_camera = field.guest && area;
-        record_wild_actions = area && (field.authority || (mode == 2 && field.guest));
+        want_wild_camera = (field.guest || field.authority) && area;
+        record_wild_actions = area && (field.authority || field.guest);
     }
     pthread_mutex_lock(&render_lock);
     LocalSample sample = local_sample;
@@ -1398,7 +1633,6 @@ static void world_net_tick(Cpu *c) {
             last_me[0] = pos[0], last_me[1] = pos[1], last_me[2] = pos[2], last_me_ns = now;
         } else if (!last_me_ns) last_me[0] = pos[0], last_me[1] = pos[1], last_me[2] = pos[2], last_me_ns = now;
     }
-    uint64_t ms = now / 1000000ull;
     // One broadcast goes to the entire room. The nearest peer sets
     // the required rate. Always keep a small position/map heartbeat so
     // either side can initiate a return, even after both stopped drawing.
@@ -1425,7 +1659,7 @@ static void world_net_tick(Cpu *c) {
         net_lobby_send_world(2, wide, sizeof wide);
         static const uint8_t rides[] = {'C','3'};
         net_lobby_send_world(2, rides, sizeof rides);
-        if (field.authority) net_lobby_send_world(2, (const uint8_t *)"W03", 3);
+        if (field.authority) net_lobby_send_world(2, (const uint8_t *)"W04", 3);
         capability_ms = ms;
     }
     send_compact = mode ? mode == 2 : room_supports_compact(now);
@@ -1639,6 +1873,8 @@ static struct {
     uint16_t item;
     uint8_t launch[WORLD_THROW_BYTES];
     bool pending;
+    uint64_t ball, ball_serial, ball_begin, ball_sent;
+    float ball_pos[3];
 } g_local_throw;
 static struct {
     uint64_t ms;
@@ -1652,6 +1888,10 @@ static uint16_t local_held_item(void) {
     uint16_t item = g_local_throw.held_obj ? g_local_throw.item : 0;
     pthread_mutex_unlock(&throw_lock);
     return item;
+}
+
+bool pla_world_cancel_busy_ball(void) {
+    return pla_world_target_busy() && world_visual_ball(local_held_item(), false);
 }
 
 static ThrowObject *throw_find_locked(uint64_t obj) {
@@ -1891,14 +2131,27 @@ static int wild_start_hook(Cpu *c, uint64_t addr) {
         *(const uint32_t *)(arg+0x178) != 0x8000) return 0;
     uint64_t slot = *(const uint64_t *)(arg+0xa8);
     if (!slot || slot != *(const uint64_t *)(arg+0x170)) return 0;
+    float *pos = (float *)(arg+0x70);
+    const float *rot = (const float *)(arg+0x80);
+    WildEntry hint = {.slot=slot, .seed=*(const uint64_t *)(arg+0xb8),
+        .level=*(const uint8_t *)(arg+0xe8), .mon={.scale=1,
+        .species=*(const uint16_t *)(arg+0xe0), .form=*(const uint8_t *)(arg+0xe4)}};
+    memcpy(hint.mon.at, pos, 12);
+    hint.mon.at[3] = remainderf(2*atan2f(rot[1], rot[3]), 6.2831853f);
+    if (!wild_spawn_valid(&hint)) return 0;
+    uint64_t ms = plat_now_ns()/1000000ull;
     pthread_mutex_lock(&spawn_lock);
     bool controlled = host_spawns && approved_level == g_level;
-    uint64_t ms = plat_now_ns()/1000000ull;
     const WildEntry *match = controlled ? wild_placement(&approved, slot, ms) : NULL;
+    if (registry_host && approved_level == g_level) {
+        WildSlot *existing = wild_lookup(&registry, slot);
+        WildSlot *s = wild_reserve(&registry, hint, ms, true);
+        // Leave untouched native rotations alone on first registration.
+        if (existing && s) match = &s->entry;
+    }
     WildEntry entry = match ? *match : (WildEntry){0};
-    // Stage zero is a serial queue. Never strand a whole field behind
-    // a missing host cell. Allow two host scans for a new placement.
-    bool defer = controlled && wild_wait(&spawn_queue, job, slot, match != NULL, ms);
+    if (controlled) wild_request(&spawn_queue, &hint, match != NULL, ms);
+    bool defer = controlled && !match;
     pthread_mutex_unlock(&spawn_lock);
     if (!entry.id) {
         if (!defer) return 0;
@@ -1907,7 +2160,6 @@ static int wild_start_hook(Cpu *c, uint64_t addr) {
     }
     // The native slot still determines the terrain, region and encounter
     // class. Reject implausible coordinates and unsupported form changes.
-    float *pos = (float *)(arg+0x70);
     if (!(wild_distance(entry.mon.at, pos) <= 60*60) ||
         entry.mon.form != *(const uint16_t *)(arg+0xe4)) return 0;
     memcpy((void *)(arg+0xb8), &entry.seed, 8);
@@ -1945,7 +2197,7 @@ typedef struct {
     bool summon;
     uint64_t glow_start, wake, splash;
     WaterRide water;
-    bool double_jump;
+    bool double_jump, airborne;
     _Atomic uint64_t skin;
     unsigned type;
     RigState pose;
@@ -2142,7 +2394,7 @@ static void ride_drop(Cpu *c, int i) {
     uint64_t wake = model->wake, splash = model->splash;
     model->glow = model->wake = model->splash = 0;
     model->water = (WaterRide){0};
-    model->double_jump = false;
+    model->double_jump = model->airborne = false;
     model->summon = false;
     pthread_mutex_unlock(&render_lock);
     if (!current) return;
@@ -2232,8 +2484,17 @@ static void peer_audio_tick(Cpu *c, Peer *p, uint64_t trainer) {
     for (int k = 0; k < 8; ++k) projectile_gain(c, mix, k);
 }
 
-static void water_effects(Cpu *c, RideModel *m, const float at[3], uint64_t ms) {
+static void ride_cue(Cpu *c, Peer *p, RideModel *m, const char *event) {
+    if (!event || !m->skin || p->audio.gain <= 0 || !partner_alive(m->skin,m->serial)) return;
+    uint64_t emitter = character_emitter(m->skin);
+    if (!emitter) emitter = p->audio.trainer.emitter;
+    if (emitter) partner_post(c,emitter,event);
+}
+
+static void water_effects(Cpu *c, Peer *p, RideModel *m, const float at[3], uint64_t ms) {
     int actions = water_motion(&m->water, at, ms);
+    if (m->double_jump) ride_cue(c,p,m,"PLAY_PM_RIDE_SURFING_2NDJUMP_RND");
+    else if (actions & WATER_JUMP) ride_cue(c,p,m,"PLAY_PM_RIDE_SURFING_JUMP_RND");
     if ((actions & WAKE_OFF) && m->wake) gcall(c, 0x7002b91f14ull, m->wake, 0, 0, 0);
     if ((actions & WAKE_ON) && partner_fx_ready(m->wake))
         gcall(c, 0x7002b90b50ull, m->wake, 1, 0, 0);
@@ -2333,7 +2594,7 @@ static void ride_update(Cpu *c, Peer *p, uint64_t ms) {
     unfreeze(skin);
     peer_volume(c, &p->audio.mount, character_emitter(skin), p->audio.gain);
     ride_summon(c, model, trainer, srt+8);
-    if (model->type == 2) water_effects(c, model, srt+8, ms);
+    if (model->type == 2) water_effects(c, p, model, srt+8, ms);
     if (model->glow_start) {
         float t = fminf(1, (float)(ms-model->glow_start)/500);
         float light = (1-t)*(1-t);
@@ -2640,6 +2901,49 @@ static void wild_record(Cpu *c, char type) {
     pthread_mutex_unlock(&throw_lock);
 }
 
+
+static bool field_component(uint64_t root, uint64_t vt, uint64_t *out) {
+    const uint64_t *b=*(const uint64_t **)(root+0x1d8);
+    const uint64_t *end=*(const uint64_t **)(root+0x1e0);
+    if (!in_heap((uintptr_t)b) || end<b || end-b>256) return false;
+    for (; b<end; ++b) {
+        uint64_t cp=*b-0x48;
+        if (in_heap(cp) && *(const uint64_t *)cp==vt &&
+            *(const uint64_t *)(cp+0x1a8)==*(const uint64_t *)(root+0x58)) {
+            *out=cp;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A second, encounter-specific component changes four frames after
+// contact. Do not infer a battle from targeting or a ball in flight.
+static bool field_engaged(uint64_t root) {
+    uint64_t a,b;
+    return field_component(root,0x70041585b0ull,&a) && *(const uint8_t *)(a+0x3f0)==1 &&
+           field_component(root,0x700413c288ull,&b) && *(const uint32_t *)(b+0x238)==2 &&
+           *(const uint32_t *)(b+0x2b0)==4;
+}
+
+typedef struct {
+    uint64_t root, serial, notice_until, last_notice, next;
+    uint16_t sent;
+    uint8_t phase;
+} FieldActor;
+static FieldActor actors[FIELD_ROOTS];
+
+static WildSpectator *field_remote(uint64_t slot, uint64_t seed, uint64_t ms) {
+    for (int i=0; i<WILD_MAX; ++i) {
+        WildSpectator *s=observers+i;
+        if (s->e.slot == slot && s->e.seed == seed &&
+            ms < s->received+(s->e.phase==WILD_BATTLE ? 1200 : 800)) return s;
+    }
+    return NULL;
+}
+
+static struct { uint64_t root, serial, fired; uint32_t id; } live[FIELD_ROOTS];
+
 static int field_pool(WildEntry pool[FIELD_ROOTS], uint64_t ms) {
     int count = 0;
     pthread_mutex_lock(&throw_lock);
@@ -2657,9 +2961,111 @@ static int field_pool(WildEntry pool[FIELD_ROOTS], uint64_t ms) {
         WildEntry e = {field_roots[i].id, mon, field_roots[i].slot, field_roots[i].seed,
             field_roots[i].level, field_roots[i].move, 0};
         if (ms < field_roots[i].fired+600) e.action = field_roots[i].action;
-        if (wild_spawn_valid(&e)) pool[count++] = e;
+        if (wild_spawn_valid(&e)) {
+            live[i].id=e.id;
+            live[i].root=s->root;
+            live[i].serial=s->serial;
+            live[i].fired=field_roots[i].fired;
+            pool[count++] = e;
+        }
     }
     pthread_mutex_unlock(&throw_lock);
+    return count;
+}
+
+
+static void field_local_events(uint64_t ms, const float *host) {
+    WildEntry pool[FIELD_ROOTS];
+    int count=field_pool(pool,ms);
+    bool battling;
+    WildEvent cue={0};
+    pthread_mutex_lock(&encounter_lock);
+    battling=encounter.battle;
+    if (battling && encounter.sound_at && ms < encounter.sound_at+1600) {
+        cue.stage = encounter.stage;
+        cue.event = encounter.sound_id;
+        cue.move_id = encounter.move_id;
+    }
+    if (battling && encounter.particle_at && ms < encounter.particle_at+1600) {
+        cue.event |= (uint16_t)encounter.particle_id << 8;
+        cue.particle = encounter.particle;
+    }
+    pthread_mutex_unlock(&encounter_lock);
+    for (int i=0; i<count; ++i) {
+        WildEntry *e=pool+i;
+        int idx=0;
+        while (idx<FIELD_ROOTS && live[idx].id!=e->id) ++idx;
+        if (idx==FIELD_ROOTS) continue;
+        FieldActor *a=actors+idx;
+        if (a->serial!=live[idx].serial || a->root!=live[idx].root)
+            *a=(FieldActor){.root=live[idx].root,.serial=live[idx].serial};
+        if (!partner_alive(a->root,a->serial)) continue;
+        WildSpectator *remote=field_remote(e->slot,e->seed,ms);
+        if (remote && remote->e.phase==WILD_BATTLE) continue;
+        float dist=wild_distance(e->mon.at,g_me);
+        bool busy=battling && dist<55*55 && field_engaged(a->root);
+        // A native stop/turn towards the approaching trainer signals
+        // attention. Do not echo a turn applied by the network receiver.
+        if (live[idx].fired && live[idx].fired!=a->last_notice) {
+            a->last_notice=live[idx].fired;
+            float dx=g_me[0]-e->mon.at[0], dz=g_me[2]-e->mon.at[2];
+            float forward=dx*sinf(e->mon.at[3])+dz*cosf(e->mon.at[3]);
+            if (!remote && !battling && dist<14*14 && forward>sqrtf(dist)*.65f)
+                a->notice_until=ms+900;
+        }
+        uint8_t phase=busy ? WILD_BATTLE : ms<a->notice_until ? WILD_NOTICE : WILD_ROAM;
+        if (!phase && (!host || dist>90*90 || wild_distance(host,e->mon.at)<55*55)) {
+            a->phase=0;
+            continue;
+        }
+        if (ms<a->next && a->phase==phase && (!busy || a->sent==cue.event)) continue;
+        WildEvent v=busy ? cue : (WildEvent){0};
+        v.phase=phase;
+        v.slot=e->slot;
+        v.seed=e->seed;
+        v.gait=e->move;
+        v.action=e->action;
+        v.stamp=(uint32_t)ms;
+        memcpy(v.at,e->mon.at,sizeof v.at);
+        a->phase=phase;
+        a->next=ms+(busy ? 90 : WILD_STEP);
+        a->sent=v.event;
+        uint8_t msg[WILD_EVENT_BYTES+WILD_POSE_BYTES];
+        uint8_t *tail=msg+WILD_EVENT_BYTES;
+        int bytes=busy ? field_pose(a->root,a->serial,ms,tail,NULL) : 0;
+        if (field.authority) field_accept(0,g_me,&v,ms,tail,bytes,NULL);
+        else {
+            int n=wild_event_write(msg,&v,field.area,false)+bytes;
+            net_lobby_send_field(0,msg,n);
+        }
+    }
+}
+
+// Snapshot the registered actors once per interest scan. Avoid returning
+// a motion sample to its source. Guest observations have a short lease
+// and never replace a host generation, seed or species.
+static int field_host_pool(WildEntry *pool, uint64_t *owners, uint64_t ms) {
+    int count=field_pool(pool,ms);
+    pthread_mutex_lock(&spawn_lock);
+    for (int i=0; i<count; ++i) {
+        WildEntry *e=pool+i;
+        WildSlot *s=wild_lookup(&registry,e->slot);
+        if (!s) s=wild_reserve(&registry,*e,ms,true);
+        if (!s || s->entry.seed!=e->seed || s->entry.mon.species!=e->mon.species) continue;
+        s->native_ms=s->touched=ms;
+        if (s->owner && s->phase && ms<s->expires) continue;
+        e->id=s->entry.id;
+        s->entry=*e;
+        if (!s->phase || ms>=s->expires) s->owner=0;
+    }
+    count=0;
+    for (int i=0; i<WILD_REGISTRY; ++i) {
+        WildSlot *s=registry.slots+i;
+        if (!s->entry.id || (s->native_ms!=ms && ms>=s->expires)) continue;
+        owners[count]=ms<s->expires ? s->owner : 0;
+        pool[count++]=s->entry;
+    }
+    pthread_mutex_unlock(&spawn_lock);
     return count;
 }
 
@@ -2671,6 +3077,19 @@ static void field_reset(Cpu *c) {
     (void)c;
     field_publish(NULL);
     memset(&field, 0, sizeof field);
+    pthread_mutex_lock(&tag_lock);
+    busy_target_until=0;
+    notice_count=0;
+    pthread_mutex_unlock(&tag_lock);
+    memset(observers, 0, sizeof observers);
+    memset(actors, 0, sizeof actors);
+    field_pose_until=0;
+    pthread_mutex_lock(&render_lock);
+    memset(field_poses,0,sizeof field_poses);
+    pthread_mutex_unlock(&render_lock);
+    pthread_mutex_lock(&encounter_lock);
+    memset(&encounter,0,sizeof encounter);
+    pthread_mutex_unlock(&encounter_lock);
     for (int i = 0; i < MAXPEER; ++i) {
         g_peers[i].view = (WildView){0};
         g_peers[i].wild = (WildSender){0};
@@ -2703,6 +3122,8 @@ static void field_follow(Cpu *c, uint64_t ms) {
         if (!partner_alive(root, sources[i].serial)) continue;
         uint64_t ref = *(const uint64_t *)(root+0x58);
         if (!in_heap(ref) || *(const uint64_t *)(ref+0x18) != root+0x50) continue;
+        if (field_remote(rx->current.entries[i].slot,rx->current.entries[i].seed,ms) ||
+            field_engaged(root)) continue;
         WorldPartner mon = wild_sample(rx, i, ms);
         const float *m = (const float *)(root+0x70);
         float d2 = wild_distance(m+12, mon.at);
@@ -2743,15 +3164,188 @@ static void field_follow(Cpu *c, uint64_t ms) {
     }
 }
 
+
+// Resolve network IDs only against the installed battle particle directory.
+// The field manager's named effect lookup does not preload move resources.
+extern int fs_romfs_list(void (*cb)(const char *, uint64_t, uint64_t, void *), void *);
+typedef struct { uint64_t key, *path; char file[120]; } MoveAsset;
+static MoveAsset move_assets[4096];
+static int asset_count;
+static void move_index(const char *path, uint64_t off, uint64_t size, void *user) {
+    (void)off; (void)size; (void)user;
+    if (asset_count>=4096 || strncmp(path,"bin/effect/battle/particle/ew",29)) return;
+    size_t len=strlen(path);
+    if (len>=sizeof move_assets[0].file || strcmp(path+len-5,".ptcl")) return;
+    MoveAsset *a=&move_assets[asset_count++];
+    strcpy(a->file,path);
+    a->key=fnv64(path);
+    a->path=NULL;
+}
+
+static uint64_t *move_path(uint64_t key) {
+    if (!key) return NULL;
+    if (!asset_count) fs_romfs_list(move_index,NULL);
+    for (int i=0; i<asset_count; ++i) {
+        MoveAsset *a=move_assets+i;
+        if (a->key!=key) continue;
+        if (a->path) return a->path;
+        // 1.1.1 resource path. Pin a single immutable descriptor per
+        // used asset until guest teardown, including asynchronous loads.
+        uint64_t *io=hle_alloc(320);
+        if (!io) return NULL;
+        memset(io,0,320);
+        uint64_t *owner=io+8;
+        char *full=(char *)(owner+16);
+        strcpy(full,"data:/");
+        strcat(full,a->file);
+        owner[0]=0x700417d410ull;
+        owner[9]=0x700417d448ull;
+        owner[10]=1;
+        owner[11]=fnv64(full);
+        owner[12]=(uintptr_t)full;
+        owner[13]=strlen(full);
+        io[4]=io[0]=(uintptr_t)owner;
+        io[1]=key;
+        io[2]=(uintptr_t)(full+6);
+        io[3]=strlen(a->file);
+        return a->path=io;
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint64_t root, serial, key, fx, fx_serial, pending;
+} MoveEffect;
+static MoveEffect move_effects[64];
+
+static void field_particle(Cpu *c, uint64_t root, uint64_t serial, uint64_t key, uint64_t ms) {
+    uint64_t *path=move_path(key);
+    if (!path || !partner_alive(root,serial)) return;
+    MoveEffect *slot=NULL;
+    int count=0;
+    for (unsigned i=0; i<sizeof move_effects/sizeof *move_effects; ++i) {
+        MoveEffect *s=move_effects+i;
+        if (s->root==root && s->serial==serial) {
+            if (s->key==key) {
+                s->pending=ms;
+                return;
+            }
+            ++count;
+        } else if (!slot && (!s->root || !partner_alive(s->root,s->serial))) slot=s;
+    }
+    if (!slot || count>=16) return;
+    uint64_t ref=*(const uint64_t *)0x70042d1120ull;
+    if (!in_heap(ref) || !in_heap(*(uint64_t *)(ref+0x18))) return;
+    path[6]=*(const uint64_t *)(ref+0x18)-0x50;
+    uint64_t heap=*(const uint64_t *)(root+8);
+    if (!in_heap(heap)) return;
+    uint64_t fx=gcall(c,0x70016d3d24ull,root,heap,(uintptr_t)(path+6),0);
+    if (!in_heap(fx) || *(uint64_t *)fx!=0x7004194fa8ull) return;
+    gcall(c,0x7002b90b3cull,fx,0,0,0);
+    uint64_t x5=c->x[5];
+    c->x[5]=0;
+    gcall4(c,0x70009d3ac4ull,fx+0x270,0,(uintptr_t)path,0,heap);
+    c->x[5]=x5;
+    *slot=(MoveEffect){root,serial,key,fx,*(uint64_t *)(fx+0x60),ms};
+    if (ENV("LARECOMP_WORLD_TEST")) LOG("[wild] effect %llx loaded=%d\n",key,partner_fx_ready(fx));
+}
+
+static PartnerSize partner_size(uint64_t root);
+
+static void field_spectate(Cpu *c, uint64_t ms) {
+    WildNotice marks[PLA_WILD_NOTICES];
+    bool busy_target=false;
+    float vp[16];
+    pthread_mutex_lock(&wild_camera_lock);
+    bool fresh=wild_camera_ms && ms<wild_camera_ms+250;
+    memcpy(vp,wild_camera_vp,sizeof vp);
+    pthread_mutex_unlock(&wild_camera_lock);
+    int n=0;
+    spectator_fx=true;
+    for (int i=0; i<WILD_MAX; ++i) {
+        WildSpectator *s=observers+i;
+        WildEvent *e=&s->e;
+        if (!e->slot || ms>=s->received+(e->phase==WILD_BATTLE ? 1200 : 800)) continue;
+        PartnerSource a={0};
+        pthread_mutex_lock(&throw_lock);
+        for (int j=0; j<FIELD_ROOTS; ++j) {
+            if (field_roots[j].slot==e->slot && field_roots[j].seed==e->seed &&
+                field_roots[j].source.level==g_level) {
+                a=field_roots[j].source;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&throw_lock);
+        if (!partner_alive(a.root,a.serial) || field_engaged(a.root)) continue;
+        const float *pos=(const float *)(a.root+0xa0);
+        float d=wild_distance(pos,e->at);
+        if (!(d<60*60)) continue;
+        if (fresh && e->phase==WILD_BATTLE && wild_under_reticle(vp,pos)) busy_target=true;
+        if (e->phase && n<PLA_WILD_NOTICES) {
+            WildNotice *mark=&marks[n++];
+            memcpy(mark->at,pos,12);
+            mark->busy = e->phase == WILD_BATTLE;
+            PartnerSize size = partner_size(a.root);
+            mark->at[1] += size.height ? fmaxf(.85f,size.height*.01f)+.4f : 1.4f;
+        }
+        uint64_t cc,anim;
+        const float *m=(const float *)(a.root+0x70);
+        float turn=remainderf(e->at[3]-atan2f(m[8],m[10]),6.2831853f);
+        if ((d>.0025f || fabsf(turn)>.07f) && field_component(a.root,0x700413ef88ull,&cc))
+            cc_warp(c,cc,e->at,e->at[3]);
+        if (e->phase==WILD_BATTLE && s->sample && ms<s->sample+350) {
+            RigState pose;
+            rig_blend(&pose,&s->previous,&s->target,(ms-s->sample)/90.f);
+            field_pose(a.root,a.serial,ms,NULL,&pose);
+        }
+        if (field_component(a.root,WILD_ANIM,&anim))
+            wild_play(c,anim,e->phase==WILD_BATTLE ? 0 : e->gait,0);
+        unsigned cues = wild_new_cues(s->played, e);
+        s->played = e->event;
+        if (!cues || ms > s->received+400) continue;
+        if (cues & WILD_EFFECT_START) field_particle(c,a.root,a.serial,e->particle,ms);
+        if ((cues & WILD_SOUND_START) && peer_gain_at(e->at)>0) {
+            uint64_t emitter=character_emitter(a.root);
+            if (emitter) {
+                char sound[40];
+                if (e->stage==WILD_HIT) partner_post(c,emitter,"PLAY_BA_SYS_HIT_M");
+                else if (e->stage==WILD_DOWN) partner_post(c,emitter,"Play_Ba_sys_poke_down");
+                else if (e->move_id) {
+                    snprintf(sound,sizeof sound,"PLAY_EW%04u_%02u",e->move_id,e->stage);
+                    partner_post(c,emitter,sound);
+                }
+            }
+        }
+    }
+    for (unsigned i=0; i<sizeof move_effects/sizeof *move_effects; ++i) {
+        MoveEffect *s=move_effects+i;
+        if (!s->pending) continue;
+        if (ms>s->pending+400 || !partner_alive(s->root,s->serial) ||
+            !in_heap(s->fx) || *(uint64_t *)(s->fx+0x60)!=s->fx_serial) s->pending=0;
+        else if (partner_fx_ready(s->fx)) {
+            gcall(c,0x7002b90b50ull,s->fx,1,0,0);
+            s->pending=0;
+        }
+    }
+    busy_target_until=busy_target ? ms+120 : 0;
+    spectator_fx=false;
+    pthread_mutex_lock(&tag_lock);
+    memcpy(notices,marks,n*sizeof *marks);
+    notice_count=n;
+    pthread_mutex_unlock(&tag_lock);
+}
+
 static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok) {
     if (!field.area) return;
     bool replay = mode == 2 && field.guest;
     bool same_host = false;
+    const float *host_eye = NULL;
     if (field.guest && field.host && ms-field.advertised < 6000) {
         for (int i = 0; i < MAXPEER; ++i) {
             const Peer *p = &g_peers[i];
             if (p->have && p->id == field.host && p->area_ok && p->area == field.area) {
                 same_host = true;
+                if (p->play.n_snap) host_eye=p->play.snap[p->play.n_snap-1].p;
                 break;
             }
         }
@@ -2765,29 +3359,43 @@ static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok) {
         field.next_view = ms+250;
         if (fresh) {
             if (replay) wild_view_read(&g_peers[0].view, b, sizeof b, field.area, ms);
-            else if (net_lobby_send_field(0, b, sizeof b) && !field.managed) {
-                // The first job can arrive before the first host response.
-                // Start its bounded grace period once a view is requested.
-                field.managed = true;
-                field_publish(&field.rx);
-            }
+            else net_lobby_send_field(0, b, sizeof b);
         }
     }
+    if (same_host && !replay) {
+        if (!field.managed) {
+            field.managed = true;
+            field_publish(&field.rx);
+        }
+        for (int i = 0; i < 2; ++i) {
+            uint8_t request[WILD_REQUEST_BYTES];
+            pthread_mutex_lock(&spawn_lock);
+            int n = wild_request_next(&spawn_queue, request, field.area, ms);
+            pthread_mutex_unlock(&spawn_lock);
+            if (!n) break;
+            net_lobby_send_field(0, request, n);
+        }
+    }
+    if (me_ok && (field.authority || same_host)) field_local_events(ms,host_eye);
     if ((field.authority || replay) && ms >= field.next_scan) {
         field.next_scan = ms + WILD_STEP;
-        WildEntry pool[FIELD_ROOTS];
+        static WildEntry pool[WILD_REGISTRY], visible[WILD_REGISTRY];
+        static uint64_t owners[WILD_REGISTRY];
         int count = -1;
         for (int i = 0; i < MAXPEER; ++i) {
             Peer *p = &g_peers[i];
             if (!p->have || !p->area_ok || p->area != field.area || !p->play.n_snap ||
                 p->view.area != field.area || ms-p->view.received > 6000) continue;
-            if (count < 0) count = field_pool(pool, ms);
+            if (count < 0) count = replay ? field_pool(pool, ms) : field_host_pool(pool, owners, ms);
             const float *eye = replay ? g_me : p->play.snap[p->play.n_snap-1].p;
             uint8_t b[WILD_MAX_BYTES];
             int size = wild_bootstrap(b, &p->wild, pool, count, eye, field.area, ms);
             if (size && !replay) net_lobby_send_field(p->id, b, size);
             if (ms-p->view.received > 1100) continue;
-            WildSet set = wild_select(&p->view, eye, pool, count);
+            int nv=0;
+            for (int k=0; k<count; ++k)
+                if (replay || owners[k]!=p->id) visible[nv++]=pool[k];
+            WildSet set = wild_select(&p->view, eye, visible, nv);
             int n = wild_encode(b, &p->wild, &set, field.area, ms);
             if (!n) continue;
             if (replay) {
@@ -2807,6 +3415,13 @@ static void field_tick(Cpu *c, uint64_t ms, int mode, bool me_ok) {
         }
     }
     if (field.guest && me_ok) field_follow(c, ms);
+    if (me_ok && (field.authority || same_host)) field_spectate(c,ms);
+    else {
+        busy_target_until = 0;
+        pthread_mutex_lock(&tag_lock);
+        notice_count = 0;
+        pthread_mutex_unlock(&tag_lock);
+    }
 }
 
 // The model owner stores the parent's weak reference at +0x270.
@@ -3089,6 +3704,7 @@ static void throw_peer_release(Cpu *c, int peer_idx) {
     if (p->spawn_wrapper) throw_drop_wrapper(c, p);
     p->held_item = p->spawn_item = 0;
     p->flight_at = 0;
+    p->ball = (BallTrack){0};
     memset(p->appeared, 0, sizeof p->appeared);
     p->n_launch = 0;
     for (int k = 0; k < WORLD_PARTNERS; ++k) {
@@ -3313,6 +3929,12 @@ static int throw_launch_hook(Cpu *c, uint64_t addr) {
         memcpy(b + 10, (const void *)(uintptr_t)traj, 0x4c);
         memset(b + 10 + 0x4c, 0, 4);
         g_local_throw.pending = true;
+        g_local_throw.ball = o && world_visual_ball(item,false) && !b[4] ? obj : 0;
+        if (g_local_throw.ball) {
+            g_local_throw.ball_serial = o->serial;
+            g_local_throw.ball_begin = g_local_throw.ball_sent = plat_now_ns()/1000000ull;
+            memcpy(g_local_throw.ball_pos,b+10,12);
+        }
         if (g_local_throw.held_obj == obj) g_local_throw.held_obj = 0;
     }
     pthread_mutex_unlock(&throw_lock);
@@ -3328,6 +3950,10 @@ static void throw_incoming_pkt(uint64_t from, const uint8_t *b, int n, uint32_t 
     // T1 and legacy H1 have no timestamp. Use the most recent P2
     // so a release doesn't run ahead of the interpolated throwing arm.
     int64_t at = p->play.snap[p->play.n_snap - 1].ms;
+    if (b[0] == 'T' && b[1] == '2') {
+        world_ball_sample(&p->ball,b,n,area,at);
+        return;
+    }
     if (b[0] == 'B') {
         uint8_t expanded[PARTY_STAGING];
         if (b[1] == '4') {
@@ -3387,11 +4013,55 @@ static void throw_incoming_pkt(uint64_t from, const uint8_t *b, int n, uint32_t 
     p->launches[k].partner = b[4] != 0;
     p->launches[k].item = item;
     p->launches[k].at = at;
+    p->ball = (BallTrack){0};
+    if (world_visual_ball(item,false) && !b[4]) {
+        p->ball.item = item;
+        p->ball.start = p->ball.at = at;
+        memcpy(p->ball.pos,p->launches[k].traj,12);
+    }
     p->n_launch++;
     if (p->held_item == item) p->held_vis = false;
 }
 
 extern bool input_zr_down(void);
+// Empty capture balls have no party pose stream. Sample only that local
+// projectile, including its actual bounce. No receiving gameplay launch.
+static void ball_send(int mode, uint32_t area, uint64_t ms) {
+    uint8_t msg[WORLD_BALL_SAMPLE] = {'T','2'};
+    bool send = false;
+    pthread_mutex_lock(&throw_lock);
+    uint64_t obj = g_local_throw.ball;
+    if (obj && ms >= g_local_throw.ball_sent+85) {
+        ThrowObject *o = throw_find_locked(obj);
+        float pos[3];
+        if (!o || o->serial != g_local_throw.ball_serial || ms > g_local_throw.ball_begin+2200 ||
+            !is_throw_vt(*(const uint64_t *)obj) || *(const uint64_t *)obj!=o->vt) {
+            g_local_throw.ball = 0;
+        } else {
+            memcpy(pos,(const void *)(obj+0x620),12);
+            float d = wild_distance(g_local_throw.ball_pos,pos);
+            if (!(d < 35*35)) g_local_throw.ball = 0;
+            else if (d > .0004f) {
+                uint32_t stamp = (uint32_t)ms;
+                memcpy(msg+2,&area,4);
+                memcpy(msg+6,&o->item,2);
+                memcpy(msg+8,&stamp,4);
+                memcpy(msg+12,pos,12);
+                memcpy(g_local_throw.ball_pos,pos,12);
+                g_local_throw.ball_sent = ms;
+                send = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&throw_lock);
+    if (!send) return;
+    if (!mode) net_lobby_send_world(3,msg,sizeof msg);
+    else {
+        world_offset_replay(msg+12);
+        throw_incoming_pkt(1,msg,sizeof msg,area);
+    }
+}
+
 static void throw_send(int mode, uint32_t area, uint64_t ms) {
     uint8_t launch[WORLD_THROW_BYTES];
     bool aiming = input_zr_down();
@@ -3428,6 +4098,7 @@ static void throw_send(int mode, uint32_t area, uint64_t ms) {
             throw_incoming_pkt(1, launch, sizeof launch, area);
         }
     }
+    ball_send(mode,area,ms);
     // Live P2 carries an ordered H2 on every close-range sample.
     if (!mode) return;
     bool changed = pending || g_sent_held.item != item || g_sent_held.visible != visible ||
@@ -3491,22 +4162,38 @@ static bool throw_prepare(Cpu *c, Peer *p, uint16_t item) {
     return false;
 }
 
-// Both types start with the original T1 launch and spin. After a
-// partner ball hits the ground, use the sender's short rebound toward
-// the emergence point, then retire the ball as the partner grows.
-static bool partner_rebound(Peer *p) {
+// Keep the mesh bound to our visual matrix only. Launching a remote
+// party ball as an empty native ball let it capture in the receiver's save.
+static void ball_draw(Peer *p, const float pos[3]) {
+    RenderBinding *r = &g_render[p->own];
+    pthread_mutex_lock(&render_lock);
+    memcpy(r->flight,pos,sizeof r->flight);
+    r->flying = true;
+    r->held_owner = p->spawn_owner;
+    pthread_mutex_unlock(&render_lock);
+}
+
+static bool ball_flight(Peer *p) {
     int64_t t = p->last_rig_tick, age = p->play.draw_t - p->flight_at;
     if (age < 0 || age > 3000 || !throw_ready(p) || !in_heap(p->spawn_owner)) return false;
+    float pos[3];
+    if (!p->flight_partner && p->ball.at > p->flight_at) {
+        if (!world_ball_position(&p->ball,p->play.draw_t,pos)) return false;
+        ball_draw(p,pos);
+        return true;
+    }
     int slot = -1;
     for (int k = 0; k < WORLD_PARTNERS; ++k)
         if (p->appeared[k] && p->appeared[k] >= p->flight_at - 150 &&
             (slot < 0 || p->appeared[k] > p->appeared[slot])) slot = k;
-    if (slot < 0) return age < 650;
+    if (!p->flight_partner || slot < 0) {
+        if (!world_ball_predict(pos,p->flight_traj,age)) return false;
+        ball_draw(p,pos);
+        return true;
+    }
     if (t - p->party_at > 650) return false;
     const WorldPartner *mon = &p->party[slot];
-    if (world_partner_flying(mon)) return true;
-    if (mon->scale > 0.101f) return false;
-    float pos[3];
+    if (!mon->species || mon->scale > 0.101f) return false;
     memcpy(pos, mon->at, sizeof pos);
     if (p->n_party && party_sample(p, 0)->at > p->party_at) {
         const WorldPartner *next = &party_sample(p, 0)->mons[slot];
@@ -3515,12 +4202,7 @@ static bool partner_rebound(Peer *p) {
             for (int j = 0; j < 3; ++j) pos[j] += f * (next->at[j] - pos[j]);
         }
     }
-    RenderBinding *r = &g_render[p->own];
-    pthread_mutex_lock(&render_lock);
-    memcpy(r->flight, pos, sizeof pos);
-    r->flying = true;
-    r->held_owner = p->spawn_owner;
-    pthread_mutex_unlock(&render_lock);
+    ball_draw(p,pos);
     return true;
 }
 
@@ -3552,7 +4234,7 @@ static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
                 partner_contact(&list[count], &model->mon, p->sizes[k])) ++count;
         }
         if (p->flight_at) {
-            if (!p->n_launch && !p->held_vis && partner_rebound(p)) continue;
+            if (!p->n_launch && !p->held_vis && ball_flight(p)) continue;
             p->flight_at = 0;
             throw_show(c, p, false);
             throw_drop_wrapper(c, p);
@@ -3561,21 +4243,32 @@ static void throw_tick(Cpu *c, int mode, uint32_t area, uint64_t ms) {
             int64_t age = p->play.draw_t - p->launches[0].at;
             if (age <= 1000 && (!throw_prepare(c, p, p->launches[0].item) || age < 0)) continue;
             if (age <= 1000) {
-                // Unbind before native flight. The same model now follows
-                // the projectile and changes to its natural in-flight scale.
                 throw_show(c, p, true);
-                throw_clear_held_binding(p);
-                bind_projectile_audio(c, p, true, p->launches[0].partner);
-                bool launched = throw_launch_obj(c, p->spawn_obj, p->launches[0].traj);
-                if (!launched) throw_show(c, p, false);
-                else if (ENV("LARECOMP_WORLD_TEST")) {
-                    float pos[3];
-                    memcpy(pos, p->launches[0].traj, sizeof pos);
-                    LOG("[throw] peer=%d launched item=%x obj=%llx from %.2f %.2f %.2f\n", p->own,
-                        p->spawn_item, (unsigned long long)p->spawn_obj, pos[0], pos[1], pos[2]);
+                if (world_visual_ball(p->launches[0].item,p->launches[0].partner)) {
+                    p->flight_at = p->launches[0].at;
+                    p->flight_partner = p->launches[0].partner;
+                    memcpy(p->flight_traj,p->launches[0].traj,sizeof p->flight_traj);
+                    if (!ball_flight(p)) {
+                        p->flight_at = 0;
+                        throw_show(c,p,false);
+                        throw_drop_wrapper(c,p);
+                    }
+                    if (ENV("LARECOMP_WORLD_TEST"))
+                        LOG("[throw] visual ball partner=%d active=%d\n",p->flight_partner,!!p->flight_at);
+                } else {
+                    // Ordinary items still use their native projectile path.
+                    throw_clear_held_binding(p);
+                    bind_projectile_audio(c, p, true, p->launches[0].partner);
+                    bool launched = throw_launch_obj(c, p->spawn_obj, p->launches[0].traj);
+                    if (!launched) throw_show(c, p, false);
+                    else if (ENV("LARECOMP_WORLD_TEST")) {
+                        float pos[3];
+                        memcpy(pos, p->launches[0].traj, sizeof pos);
+                        LOG("[throw] peer=%d launched item=%x obj=%llx from %.2f %.2f %.2f\n", p->own,
+                            p->spawn_item, (unsigned long long)p->spawn_obj, pos[0], pos[1], pos[2]);
+                    }
+                    throw_drop_wrapper(c, p);
                 }
-                if (launched && p->launches[0].partner) p->flight_at = p->launches[0].at;
-                else throw_drop_wrapper(c, p);
             }
             --p->n_launch;
             memmove(p->launches, p->launches + 1, p->n_launch * sizeof p->launches[0]);
@@ -4178,6 +4871,16 @@ static void state_apply(Cpu *c, Peer *p) {
         char type = p->sq[j].type;
         uint32_t value = p->sq[j].val;
         p->due_type[k] = type, p->due_val[k] = value;
+        RideModel *mount = &mounts[p-g_peers];
+        if (mount->type && k >= 10 && k <= 12) {
+            // Mounted poses already contain aerial and landing actions.
+            // The standing trainer graph would also post human landing FX.
+            if (k == 10) {
+                const char *event = world_ride_air(mount->type, (int32_t)value, &mount->airborne);
+                if (p->bound && age < 200) ride_cue(c,p,mount,event);
+            }
+            continue;
+        }
         if (k == 18 && type == 'T' && mounts[p-g_peers].type == 2) {
             if (p->bound && age < 200) mounts[p-g_peers].double_jump = true;
             continue;
@@ -4192,6 +4895,7 @@ static void state_apply(Cpu *c, Peer *p) {
     // Reset sticky flags on a recycled model. Never replay old one-shot actions
     // and never consume changes dated after the current playback time.
     for (int k = 0; k < NMIRROR; k++) {
+        if (mounts[p-g_peers].type && k >= 10 && k <= 12) continue;
         char type = p->due_type[k] ? p->due_type[k] : o->active_type[k];
         if (type && type != 'T') mirror_apply_one(c, o, k, type, p->due_type[k] ? p->due_val[k] : 0);
         o->active_type[k] = p->due_type[k];
@@ -4281,6 +4985,8 @@ RT_ON_RESET(pla_world_reset) {
     memset(&g_sent_held, 0, sizeof g_sent_held);
     g_throw_serial = g_throw_comp = 0;
     g_throw_scratch = NULL;
+    asset_count=0;
+    memset(move_effects,0,sizeof move_effects);
     partner_mem = ride_mem = ride_rim_args = NULL;
     ride_manager = 0;
     memset(mounts, 0, sizeof mounts);
@@ -4291,6 +4997,19 @@ RT_ON_RESET(pla_world_reset) {
     memset(&partners, 0, sizeof partners);
     memset(field_roots, 0, sizeof field_roots);
     memset(&field, 0, sizeof field);
+    pthread_mutex_lock(&tag_lock);
+    busy_target_until=0;
+    notice_count=0;
+    pthread_mutex_unlock(&tag_lock);
+    memset(observers, 0, sizeof observers);
+    memset(actors, 0, sizeof actors);
+    field_pose_until=0;
+    pthread_mutex_lock(&render_lock);
+    memset(field_poses,0,sizeof field_poses);
+    pthread_mutex_unlock(&render_lock);
+    pthread_mutex_lock(&encounter_lock);
+    memset(&encounter,0,sizeof encounter);
+    pthread_mutex_unlock(&encounter_lock);
     field_publish(NULL);
     want_wild_camera = record_wild_actions = false;
     pthread_mutex_lock(&wild_camera_lock);
@@ -4403,7 +5122,19 @@ static int partner_palette(Cpu *c, int count, const float (*locals)[12],
     RigState pose;
     bool bound;
     pthread_mutex_lock(&render_lock);
-    if (t_partner >= RIDE_OWNER) {
+    if (t_partner >= FIELD_POSE_OWNER) {
+        FieldPose *m=field_poses+(t_partner-FIELD_POSE_OWNER);
+        bound=m->parent==parent;
+        if (bound && m->sender) {
+            RigState captured={0};
+            rig_capture(&captured,locals,count);
+            rig_sample(&captured,&m->pose,&m->activity);
+            m->pose=captured;
+            pthread_mutex_unlock(&render_lock);
+            return 0;
+        }
+        pose=m->pose;
+    } else if (t_partner >= RIDE_OWNER) {
         RideModel *model = &mounts[t_partner-RIDE_OWNER];
         pose = model->pose;
         bound = model->skin == t_pose_owner;
@@ -4454,6 +5185,7 @@ static int pose_hook(Cpu *c, uint64_t addr) {
         if (i == NOWN) {
             partner = ride_owner(owner);
             if (!partner) partner = partner_draw(owner);
+            if (!partner) partner = field_pose_owner(owner);
             if (!partner) return 0;
         }
     }
@@ -4579,6 +5311,8 @@ __attribute__((constructor)) static void pla_world_init(void) {
     rt_register_fnhook_at(THROW_VIS, throw_vis_hook);
     rt_register_fnhook_at(THROW_LAUNCH_BASE, throw_launch_hook);
     rt_register_fnhook_at(THROW_LAUNCH_BALL, throw_launch_hook);
+    rt_register_fnhook_at(0x7002837678ull, field_sound_hook);
+    rt_register_fnhook_at(0x7002b90b50ull, field_effect_hook);
     rt_register_fnhook_at(0x7001cf1c08ull, wild_start_hook);
     rt_register_fnhook_at(0x7001c92924ull, partner_factory_hook);
     rt_register_fnhook_at(PARTNER_MODEL, partner_factory_hook);

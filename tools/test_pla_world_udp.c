@@ -141,6 +141,20 @@ static void direct_routes(net_sock_t host, net_sock_t guest) {
     select_side(false, guest);
     recv_loop(guest, false);
     assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof wild && !memcmp(buf, wild, sizeof wild));
+    for (int i=4; i<=5; ++i) {
+        view[1]=(uint8_t)('0'+i);
+        int size=i==4 ? 34 : 58;
+        assert(net_lobby_send_field(0,view,size));
+        select_side(true,host);
+        recv_loop(host,false);
+        assert(net_lobby_recv_world(NULL,buf,sizeof buf)==size && !memcmp(buf,view,size));
+        wild[1]=i==4 ? '3' : '5';
+        size=i==4 ? 57 : 58;
+        assert(net_lobby_send_field(2,wild,size));
+        select_side(false,guest);
+        recv_loop(guest,false);
+        assert(net_lobby_recv_world(NULL,buf,sizeof buf)==size && !memcmp(buf,wild,size));
+    }
     // A guest sending placement data over the broadcast path has no authority.
     assert(net_lobby_send_world(3, wild, sizeof wild));
     select_side(true, host);

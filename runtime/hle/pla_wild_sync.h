@@ -83,6 +83,18 @@ static inline float wild_distance(const float *a, const float *b) {
     return x*x + y*y + z*z;
 }
 
+// Test the same world-to-clip rows as the trainer tag pass. Account for
+// the lock-on reticle tracking the centre of the body above its origin.
+static inline bool wild_under_reticle(const float vp[16], const float at[3]) {
+    float clip[4];
+    for (int j=0; j<4; ++j) {
+        const float *r=vp+4*j;
+        clip[j]=r[0]*at[0]+r[1]*(at[1]+.65f)+r[2]*at[2]+r[3];
+    }
+    float z=clip[3];
+    return z>.05f && z<45 && fabsf(clip[0])<.42f+.045f*z && fabsf(clip[1])<1.15f+.065f*z;
+}
+
 static inline WildSet wild_select(const WildView *v, const float *player, const WildEntry *pool, int count) {
     WildSet out = {0};
     float ranks[WILD_MAX];
@@ -260,26 +272,231 @@ static inline const WildEntry *wild_placement(const WildCatalog *cache, uint64_t
     return NULL;
 }
 
-// Keep retry deadlines per native job. More than one scheduler can ask
-// about a placement during the same frame. Interleaved retries must not
-// keep extending each other's deadlines.
-typedef struct { uint64_t job, slot, until; } WildWait;
-typedef struct { WildWait pending[16]; } WildQueue;
+// The guest knows which native placement job is loading. Only the host
+// assigns its generation and individual seed. A lost request is retried.
+#define WILD_REQUEST_BYTES 34
+typedef struct { WildEntry hint; uint64_t seen, next; } WildWait;
+typedef struct { WildWait pending[32]; } WildQueue;
 
-static inline bool wild_wait(WildQueue *q, uint64_t job, uint64_t slot, bool ready, uint64_t ms) {
-    WildWait *empty = NULL;
+static inline void wild_request(WildQueue *q, const WildEntry *hint, bool ready, uint64_t ms) {
+    WildWait *w = q->pending;
+    for (unsigned i = 0; i < sizeof q->pending / sizeof q->pending[0]; ++i) {
+        WildWait *p = &q->pending[i];
+        if (p->hint.slot == hint->slot) { w = p; break; }
+        if (p->seen < w->seen) w = p;
+    }
+    if (ready) {
+        if (w->hint.slot == hint->slot) *w = (WildWait){0};
+        return;
+    }
+    if (w->hint.slot != hint->slot) *w = (WildWait){.hint=*hint};
+    w->seen = ms;
+}
+
+static inline int wild_request_next(WildQueue *q, uint8_t *b, uint32_t area, uint64_t ms) {
     for (unsigned i = 0; i < sizeof q->pending / sizeof q->pending[0]; ++i) {
         WildWait *w = &q->pending[i];
-        if (w->job == job && w->slot == slot) {
-            if (!ready && ms < w->until) return true;
-            *w = (WildWait){0};
-            return false;
-        }
-        if (!w->job || ms > w->until + 1000) empty = w;
+        const WildEntry *e = &w->hint;
+        if (!e->slot || ms < w->next || ms > w->seen+1500) continue;
+        memcpy(b, "V4", 2);
+        memcpy(b+2, &area, 4);
+        memcpy(b+6, &e->slot, 8);
+        memcpy(b+14, &e->mon.species, 2);
+        b[16] = e->mon.form;
+        b[17] = e->level;
+        memcpy(b+18, e->mon.at, 16);
+        w->next = ms+250;
+        return WILD_REQUEST_BYTES;
     }
-    if (ready || !empty) return false;
-    *empty = (WildWait){job, slot, ms + 2*WILD_STEP + 100};
+    return 0;
+}
+
+static inline bool wild_request_read(WildEntry *e, const uint8_t *b, int n, uint32_t area, const float eye[3]) {
+    if (!area || n != WILD_REQUEST_BYTES || memcmp(b, "V4", 2) || memcmp(b+2, &area, 4)) return false;
+    WildEntry candidate = {.mon={.scale=1}};
+    memcpy(&candidate.slot, b+6, 8);
+    memcpy(&candidate.mon.species, b+14, 2);
+    candidate.mon.form = b[16];
+    candidate.level = b[17];
+    memcpy(candidate.mon.at, b+18, 16);
+    if (!wild_spawn_valid(&candidate) || !(wild_distance(candidate.mon.at, eye) <= 160*160)) return false;
+    *e = candidate;
     return true;
+}
+
+// Session-local table. Slots can be resident without a renderer or
+// physics controller on the host. IDs survive unload and re-entry.
+#define WILD_REGISTRY 1024
+typedef struct {
+    WildEntry entry;
+    uint64_t touched, native_ms, owner, expires, particle;
+    uint32_t report_stamp;
+    uint16_t move_id, event;
+    uint8_t phase, stage;
+    float home[3];
+} WildSlot;
+typedef struct {
+    WildSlot slots[WILD_REGISTRY];
+    uint32_t generation;
+    uint64_t rng;
+} WildRegistry;
+
+static inline WildSlot *wild_lookup(WildRegistry *r, uint64_t slot) {
+    if (!slot) return NULL;
+    for (int i = 0; i < WILD_REGISTRY; ++i)
+        if (r->slots[i].entry.slot == slot) return &r->slots[i];
+    return NULL;
+}
+
+static inline WildSlot *wild_reserve(WildRegistry *r, WildEntry hint, uint64_t ms, bool native) {
+    WildSlot *s = wild_lookup(r, hint.slot);
+    if (s) {
+        if (!(wild_distance(s->home, hint.mon.at) <= 60*60)) return NULL;
+        s->touched = ms;
+        return s;
+    }
+    if (!wild_spawn_valid(&hint)) return NULL;
+    s = r->slots;
+    for (int i = 1; i < WILD_REGISTRY && s->touched; ++i)
+        if (r->slots[i].touched < s->touched) s = &r->slots[i];
+    if (s->touched && ms < s->touched+60000) return NULL;
+    if (!native) {
+        // SplitMix64 is used only for native gameplay generation seeds.
+        uint64_t z = (r->rng += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27))*0x94d049bb133111ebull;
+        hint.seed = z ^ (z >> 31);
+    }
+    if (!++r->generation) ++r->generation;
+    hint.id = r->generation;
+    *s = (WildSlot){.entry=hint,.touched=ms,.native_ms=native ? ms : 0};
+    memcpy(s->home, hint.mon.at, sizeof s->home);
+    return s;
+}
+
+// Field observations carry no actor pointers, asset paths or arbitrary
+// audio names. The host decides which observation can change a given slot.
+enum { WILD_ROAM, WILD_NOTICE, WILD_BATTLE };
+enum { WILD_HIT = 100, WILD_DOWN };
+#define WILD_EVENT_BYTES 58
+typedef struct {
+    uint64_t slot, seed, particle;
+    float at[4];
+    uint32_t stamp;
+    uint16_t move_id, event;
+    uint8_t phase, stage, gait, action;
+} WildEvent;
+
+// Audio posts and particle starts are independent native callbacks. Preserve
+// both sequence numbers in the same 16 bits and reserve zero for no cue.
+static inline uint8_t wild_next_cue(uint8_t id) {
+    return id == 255 ? 1 : id + 1;
+}
+
+enum { WILD_SOUND_START = 1, WILD_EFFECT_START = 2 };
+static inline unsigned wild_new_cues(uint16_t previous, const WildEvent *e) {
+    if (e->phase != WILD_BATTLE) return 0;
+    unsigned changed = previous ^ e->event;
+    return ((changed & 255) && e->stage ? WILD_SOUND_START : 0) |
+           ((changed >> 8) && e->particle ? WILD_EFFECT_START : 0);
+}
+
+static inline int wild_event_write(uint8_t *b, const WildEvent *e, uint32_t area, bool host) {
+    memcpy(b, host ? "W5" : "V5", 2);
+    memcpy(b+2,&area,4);
+    memcpy(b+6,&e->stamp,4);
+    memcpy(b+10,&e->slot,8);
+    memcpy(b+18,&e->seed,8);
+    memcpy(b+26,e->at,16);
+    memcpy(b+42,&e->move_id,2);
+    memcpy(b+44,&e->event,2);
+    b[46]=e->phase;
+    b[47]=e->stage;
+    b[48]=e->gait;
+    b[49]=e->action;
+    memcpy(b+50,&e->particle,8);
+    return WILD_EVENT_BYTES;
+}
+
+static inline bool wild_event_read(WildEvent *out, const uint8_t *b, int n, uint32_t area, bool host) {
+    if (n != WILD_EVENT_BYTES || !area || memcmp(b, host ? "W5" : "V5", 2) || memcmp(b+2,&area,4))
+        return false;
+    WildEvent e = {0};
+    memcpy(&e.stamp,b+6,4);
+    memcpy(&e.slot,b+10,8);
+    memcpy(&e.seed,b+18,8);
+    memcpy(e.at,b+26,16);
+    memcpy(&e.move_id,b+42,2);
+    memcpy(&e.event,b+44,2);
+    e.phase=b[46];
+    e.stage=b[47];
+    e.gait=b[48];
+    e.action=b[49];
+    memcpy(&e.particle,b+50,8);
+    if (!e.slot || e.phase > WILD_BATTLE || e.move_id > 850 || e.stage > WILD_DOWN ||
+        (e.phase != WILD_BATTLE && (e.move_id || e.stage || e.event || e.particle))) return false;
+    for (int i = 0; i < 4; ++i) if (!(fabsf(e.at[i]) <= (i==3 ? 3.142f : 10000))) return false;
+    *out = e;
+    return true;
+}
+
+// An optional bounded B3 slot-zero rig follows only a battle observation.
+// The receiving slot and species always come from the registered actor.
+#define WILD_POSE_BYTES 384
+static inline bool wild_observation_read(WildEvent *e, RigState *pose, const uint8_t *b,
+                                         int n, uint32_t area, bool host) {
+    if (n < WILD_EVENT_BYTES || n > WILD_EVENT_BYTES+WILD_POSE_BYTES ||
+        !wild_event_read(e,b,WILD_EVENT_BYTES,area,host)) return false;
+    pose->count=0;
+    if (n == WILD_EVENT_BYTES) return true;
+    if (e->phase!=WILD_BATTLE) return false;
+    WorldPartner slot[WORLD_PARTNERS]={{.species=1}};
+    RigState tmp[WORLD_PARTNERS]={0};
+    if (!rig_decode(tmp,slot,b+WILD_EVENT_BYTES,n-WILD_EVENT_BYTES,true)) return false;
+    *pose=tmp[0];
+    return pose->count!=0;
+}
+
+// Native host AI takes precedence over roaming observations. A guest
+// encounter takes precedence over roaming, including the host's own AI.
+// A busy slot cannot be taken over by a second observer or a delayed packet.
+static inline bool wild_observe(WildSlot *s, const WildEvent *e, uint64_t from,
+                                const float eye[3], uint64_t ms) {
+    float limit = e->phase == WILD_ROAM ? 100 : e->phase == WILD_NOTICE ? 24 : 55;
+    if (!s || s->entry.slot != e->slot || s->entry.seed != e->seed ||
+        !(wild_distance(eye,e->at) <= limit*limit) || !(wild_distance(s->home,e->at) <= 60*60)) return false;
+    bool active = ms < s->expires;
+    if (active && s->owner == from && !wild_newer(e->stamp,s->report_stamp,0)) return false;
+    if (active && s->owner != from && e->phase <= s->phase && (from || s->phase)) return false;
+    if (e->phase == WILD_ROAM && from && s->native_ms && ms < s->native_ms+800) return false;
+    s->touched = ms;
+    s->owner = from;
+    s->expires = ms + (e->phase == WILD_BATTLE ? 1200 : 800);
+    s->report_stamp = e->stamp;
+    s->phase = e->phase;
+    s->stage = e->stage;
+    s->particle = e->particle;
+    s->event = e->event;
+    s->move_id = e->move_id;
+    s->entry.move = e->gait;
+    s->entry.action = e->action;
+    memcpy(s->entry.mon.at,e->at,sizeof e->at);
+    return true;
+}
+
+static inline WildEvent wild_snapshot(const WildSlot *s, uint32_t stamp) {
+    WildEvent e = {.slot=s->entry.slot,.seed=s->entry.seed,.stamp=stamp,.phase=s->phase,
+        .stage=s->stage,.event=s->event,.particle=s->particle,.move_id=s->move_id,.gait=s->entry.move,.action=s->entry.action};
+    memcpy(e.at,s->entry.mon.at,sizeof e.at);
+    return e;
+}
+
+static inline int wild_reply(uint8_t *b, const WildEntry *entry, uint32_t area, uint64_t ms) {
+    WildSender tx = {0};
+    WildSet set = {.count=1,.entries={*entry}};
+    int n = wild_encode(b, &tx, &set, area, ms);
+    b[1] = '3';
+    return n;
 }
 
 // W3 batches complete records for nearby jobs. W2 still carries the

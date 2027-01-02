@@ -917,6 +917,34 @@ static void fill_state(Cpu *c) {
         } else if (f > tap_frame) tap = 0;
     }
     uint64_t b = menu ? script_buttons : held | tap | script_buttons;
+    // Ignore a new throw aimed at a spectator battle, with or without ZL.
+    // If the player started aiming elsewhere and releases over a busy
+    // target, keep ZR down briefly while the game processes its B cancel.
+    extern bool pla_world_target_busy(void);
+    extern bool pla_world_cancel_busy_ball(void);
+    extern uint64_t renderer_present_count(void);
+    static bool busy_throw;
+    static uint64_t cancel_until;
+    const uint64_t zr = 1ull << BTN_ZR;
+    if (menu) {
+        cancel_until = 0;
+        busy_throw = false;
+    } else if (cancel_until) {
+        if (renderer_present_count() < cancel_until) b |= zr | (1ull << BTN_B);
+        else {
+            cancel_until = 0;
+            b &= ~zr;
+        }
+    } else if (!(b & zr)) {
+        busy_throw = false;
+        if (input_zr_down() && pla_world_cancel_busy_ball()) {
+            cancel_until = renderer_present_count() + 5;
+            b |= zr | (1ull << BTN_B);
+        }
+    } else {
+        if (!input_zr_down() && pla_world_target_busy()) busy_throw = true;
+        if (busy_throw) b &= ~zr;
+    }
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
