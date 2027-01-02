@@ -141,15 +141,15 @@ static void direct_routes(net_sock_t host, net_sock_t guest) {
     select_side(false, guest);
     recv_loop(guest, false);
     assert(net_lobby_recv_world(NULL, buf, sizeof buf) == sizeof wild && !memcmp(buf, wild, sizeof wild));
-    for (int i=4; i<=5; ++i) {
+    for (int i=4; i<=6; i+=2) {
         view[1]=(uint8_t)('0'+i);
-        int size=i==4 ? 34 : 58;
+        int size=i==4 ? 34 : 54;
         assert(net_lobby_send_field(0,view,size));
         select_side(true,host);
         recv_loop(host,false);
         assert(net_lobby_recv_world(NULL,buf,sizeof buf)==size && !memcmp(buf,view,size));
-        wild[1]=i==4 ? '3' : '5';
-        size=i==4 ? 57 : 58;
+        wild[1]=i==4 ? '3' : '2';
+        size=i==4 ? 57 : 37;
         assert(net_lobby_send_field(2,wild,size));
         select_side(false,guest);
         recv_loop(guest,false);
@@ -214,6 +214,30 @@ static void direct_routes(net_sock_t host, net_sock_t guest) {
         handle_direct_pkt(&src, buf[5], buf+8, 56);
         assert(!g.peers[1].direct_from[0].until); // stale receipt
         g.peers[1].direct_from[0].until = now_ms() + WORLD_RELAY_TIMEOUT_MS;
+    }
+    // One targeted observation and one effect. Guest 3 receives one
+    // direct copy. The host is included only in the first audience.
+    for (int step=0; step<2; ++step) {
+        select_side(false,guest);
+        uint8_t action[54+17]={'A','6'};
+        action[0]=step ? 'M' : 'A';
+        put_u64(action+54,3);
+        put_u64(action+62,step ? 4 : 1);
+        action[70]=2;
+        assert(!world_for_peer(action,3,3));
+        assert(net_lobby_send_world(3,action,sizeof action));
+        select_side(true,host);
+        recv_loop(host,false);
+        assert(net_lobby_recv_world(NULL,buf,sizeof buf)==(step ? 0 : 54));
+        assert(packet(direct,buf,&src)==56+sizeof action && src.sin_port==g.peers[0].addr.sin_port);
+        select_side(false,direct);
+        g.instance_id=3;
+        handle_direct_pkt(&src,buf[5],buf+8,get_u16(buf+6));
+        assert(net_lobby_recv_world(NULL,buf,sizeof buf)==54 && !memcmp(buf,action,54));
+        socklen_t flen=sizeof via;
+        assert(recvfrom(direct,(char *)buf,sizeof buf,0,(struct sockaddr *)&via,&flen)<0);
+        if (!step) assert(recvfrom(fallback,(char *)buf,sizeof buf,0,(struct sockaddr *)&via,&flen)<0);
+        else assert(packet(fallback,buf,&via)==56+sizeof action && via.sin_port==g.host_addr.sin_port);
     }
     // Measure a direct peer and a relay-only peer. Each endpoint shares
     // this test process, so switch the local UID as each socket is pumped.

@@ -11,7 +11,7 @@ discovery still runs on guests. Co-op battles and boss fights remain open.
 
 Native field synchronization
 ----------------------------
-* W04 advertises host capability every two seconds. A compatible guest
+* W06 advertises host capability every two seconds. A compatible guest
   sends a V2 camera report, up to four per second directly to the host.
   A report uses 58 bytes including area, clock and clip X, Y, W rows.
   The host samples its pool of up to 128 field roots once per scan.
@@ -24,18 +24,27 @@ Native field synchronization
   the host. Retries wait 250 ms. One W3 reply costs 57 bytes. Approvals
   are independent of camera visibility. An unloaded host cell costs a
   registry entry rather than another simulated actor or a second camera.
-* V5 carries an observation to the host. W5 sends accepted reactions and
-  battle status to spectators within 90 m. The base costs 58 bytes. A
-  guest more than 55 m from the host's simulation can report its nearby
-  actor every 300 ms, around 0.47 kB/s per actor including IPv4 overhead.
-  The host chooses one reporter per remote slot. Its own loaded actors
-  take priority outside encounters. Ordinary movement still uses W2 for
-  the other observers. All traffic stops for an unobserved remote cell.
-* A battle can append up to 384 bytes of rotating joint channels to a
-  status update. At 90 ms intervals the upper estimate for that stream is
-  5.85 kB/s per battler per path, plus immediate changes during attacks.
-  The status includes the local move and particle IDs. Clients resolve
-  resources from the local game. No resource files or audio are sent.
+* V6 reports distant roaming to the host. A6 reports active encounters
+  directly from the acting peer to observers within 90 m. Each costs
+  54 bytes before the envelope. W2 skips active encounters. Only the
+  host publishes W3 generation records. A6 and M6 append a count and
+  one 8-byte UID per intended observer. The lobby uses the same direct
+  sockets, duplicate filtering and fallback relay as trainer motion.
+  Guests also send one copy to the host for fallback. A host outside
+  the audience filters the local delivery and can still forward the
+  packet to an observer whose direct route is unavailable.
+* A cautious or alerted actor refreshes at 150 ms. Aggression and battle
+  refresh at 90 ms with up to 384 bytes of rotating joint channels.
+  State changes can send immediately. With three observers and 84 bytes
+  of envelope and IPv4 overhead, a full sample costs 547 bytes per
+  destination or about 6.08 kB/s at the regular interval. A distant
+  roaming report every 300 ms is about 0.46 kB/s to the host.
+* M6 batches up to 20 effects per 60 ms. Each instance uses 36 bytes
+  for a key, instance number, position, scale and orientation. The
+  header costs 11 bytes. A single moving emitter and three observers
+  cost about 2.60 kB/s per destination at the maximum regular rate.
+  Static instances refresh after 300 ms. Receivers stop expired effects
+  after 850 ms without a sample. No particle files or audio are sent.
 * Visiting capture balls use a display mesh only. A loaded ball follows
   the existing partner samples. An empty ball gets T2 (24 bytes) at most
   once per 85 ms during motion, up to 2.2 s, or 1.27 kB/s during flight
@@ -58,12 +67,13 @@ Native field synchronization
   and 0.57 kB/s up per guest for this example. Extra off-screen actors,
   separate batches and new arrivals increase placement traffic. The
   largest full set is 1023 bytes before envelopes. W2 and W3 omit joint
-  samples. Only battle observations carry wild poses. No camera images
+  samples. Aggression and battle observations carry wild poses. No camera images
   or audio samples are transmitted.
 * tools/test_pla_world.c covers clipping, nearest selection, clock wrap,
   truncation, duplicate IDs, invalid species, packet loss, late join,
   interpolation and empty membership. tools/test_pla_world_udp.c checks
-  targeted V4, W3, V5 and W5 delivery and rejection of guest W broadcasts.
+  direct and relayed A6/M6 delivery, audience filtering and rejection of
+  guest W broadcasts.
 
 Local presentation
 ------------------

@@ -5,7 +5,7 @@ section. Its position-search attempts and stage numbers are historical.
 
 Native roaming encounters (PLA 1.1.1)
 --------------------------------------
-* Both peers need the same W04-capable build. Start normally. The old
+* Both peers need the same W06-capable build. Start normally. The old
   --wild-preview switch and detached copies are gone. The native roaming
   job is 0x7001cf1c08, called from 0x7000ace34c. Stage +880 equal to
   zero runs before the model and individual exist. Returning zero yields
@@ -49,7 +49,7 @@ Native roaming encounters (PLA 1.1.1)
   Heights Camp flight. W3 sends nearby placement records independently
   of W2 motion. Store by slot for 6.5 s, refresh every 3 s and reject
   older records. A camera turn or empty view preserves these records.
-* With W04, a guest on the same map asks the host to reserve missing
+* With W06, a guest on the same map asks the host to reserve missing
   ordinary slots using V4. The job yields until W3 approval and retries
   every 250 ms. The old 700 ms local fallback could generate a different
   individual on each machine. Leaving the area, disconnecting or losing
@@ -61,15 +61,33 @@ Native roaming encounters (PLA 1.1.1)
   still depend on guest placement discovery and local AI simulation.
   This is partial authority. A request outside validation limits may
   stall a placement while the host remains connected.
-* V5 observations refer to a slot and generation seed. The host checks
-  map, distance and freshness and selects one source. A live battle
-  outranks a notice, which outranks roaming. Native host movement takes
-  priority over guest roaming when the host has the actor loaded. W5
-  sends accepted battles and notices to observers within 90 m. Battle
-  claims expire after 1200 ms without refresh, other claims after 800 ms.
-* The dots approximate attention from a native stop or turn facing the
-  trainer within 14 m. The overlay lasts about 900 ms. This is a heuristic,
-  not a verified read of the internal detection state.
+* Host approval still selects the ordinary generation. V6 carries remote
+  roaming to the host. During reactions the acting machine sends A6 to
+  nearby peers with the slot, seed, position, facing, vigilance and
+  capture permission. W2 skips that active generation while W3 retains
+  its placement. Each sender has a separate clock. A higher priority
+  encounter may replace a lower one. Battle observations expire after
+  1200 ms of silence, other states after 800 ms. Same-priority incidents
+  observed simultaneously can still race.
+* PLA 1.1.1 native vigilance component 0x7004142ba8 has the gauge at
+  +800, plate state at +818, AI state at +824 and capture block at +8D9.
+  A natural Geodude at slot 6f82c47335d36413 showed UI 1, then 2 at
+  100 percent, then +820 and +954 during aggression. +850 changed
+  during its attack. The trace included 68 joints. Do not infer notice
+  from a turn or set the local AI gauge. Changing the live gauge made
+  the test actor react to the spectator.
+* Native plate paths 0x7001332598 and 0x7001332d1c supply the AI weak
+  reference at +4D8. Match a short-lived remote observation by component
+  and serial and substitute the meter and state only in the HUD calls
+  0x7001341aa8 and 0x7001342628. The game handles the dots, exclamation
+  and their sounds. Leave targeting, AI perception and inputs alone.
+* Capture descriptor 0x7001a99ce0 derives byte 6 from +8D9. Clear
+  that output for a matching remote restriction. At 0x7001aa085c
+  called from 0x7001911c44 return the same restriction at impact.
+  Native focus then shows its diamond X and the native ball deflects.
+  An injected A6 replay showed dots, exclamation and the focus X. An
+  Ultra Ball used one item and entered the deflection branch. No overlay
+  or generated button input is needed. Remote balls remain visual only.
 * In a placement-only replay the first W3 arrived six frames after the
   guest asked for its Starly slot. Starting the wait at the first view
   request let the host substitute Geodude with seed F11CC77526B319E1
@@ -91,25 +109,28 @@ Battle work to carry forward
   The replay sampled 83 joints. Up to 384 bytes of rotating B3 channels
   travel with a battle report every 90 ms and on cue changes. The
   spectator interpolates them on the matching live root and generation.
-* Wwise post 0x7002837678 exposed PLAY_EW0416_01 through _05 for Giga
+* Wwise post 0x7002837678 exposed PLAY_EW0616_01 through _05 for Giga
   Impact, followed by PLAY_BA_SYS_HIT_M. SET_STATE_MIXER_AMBIENT ended
   the encounter. At 0x7002b90b50 from 0x70009d2ad0, +278 refers to the
-  effect asset, with its path hash at +70. The two bytes of the event
-  counter track audio and particles independently to avoid double posts.
-* Resolve only installed bin/effect/battle/particle/ew*.ptcl files.
-  Build a component at 0x70016d3d24, load at 0x70009d3ac4 and start it
-  when ready at 0x7002b90b50. A simulated spectator report exercised
-  Rollout particles on a live wild root. Attachment is currently to that
-  root. Exact attacker, target and multi-target attachments are open.
-* A spectator draws a red X over a claimed actor and filters new ZR
-  presses under the reticle. If ZR was already down and the player
-  releases a held ball over the target, hold ZR and B for five frames
-  to request the game's cancel action. An injected observation cancelled
-  a held Leaden Ball, blocked a second attempt and allowed a normal hit
-  after expiry. This is a local targeting guard.
-  It cannot decide hits for airborne balls, prevent all AI reactions or
-  arbitrate simultaneous starts. Verify both inventories with two live
-  clients before treating capture exclusivity as complete.
+  effect asset, with its path hash at +70. The sound sequence is
+  independent of the particle instance counter.
+* Capture move effects from the same native start routine, including
+  field callers 0x7000adc16c, 0x7001d92be8, 0x7001d96660 and
+  0x7001d9798c. Stop requests use 0x7002b91f14. Follow each effect
+  owner's weak reference through +1A8. The charge, moving attack and
+  hit may have different owners. Report the actual world transforms
+  and local asset hashes in M6. The spectator uses separate empty
+  field objects, component 0x70016d3d24 and load 0x70009d3ac4.
+  Only local ew, cmn_bougaiwaza and the excitement effect are eligible.
+* In a single game with an offset for comparison, a natural Geodude
+  produced the native excitement, charge, dash and ew033 hit effects.
+  A separate Shinx battle produced ew086 attack start and two hit
+  components. All seven appeared in the receiver start logs. These
+  tests used temporary instrumentation and isolated copies of the save.
+  Four UDP endpoints exercised targeted direct and fallback delivery.
+  Two live clients, rare move resources, attacker-specific materials,
+  multiple simultaneous targets and both inventories still need checks.
+  Spectator playback does not settle damage, catches or battle joins.
 * Leads in the supplied main image (relative offsets, strings only)
   include cmn_battle_start_wild at 0x385f864, the _with_oybn variant at
   0x37ca776, UpdateBattleStartCoroutine at 0x38a5525, WazaIdKey at

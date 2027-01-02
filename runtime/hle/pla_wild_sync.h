@@ -83,18 +83,6 @@ static inline float wild_distance(const float *a, const float *b) {
     return x*x + y*y + z*z;
 }
 
-// Test the same world-to-clip rows as the trainer tag pass. Account for
-// the lock-on reticle tracking the centre of the body above its origin.
-static inline bool wild_under_reticle(const float vp[16], const float at[3]) {
-    float clip[4];
-    for (int j=0; j<4; ++j) {
-        const float *r=vp+4*j;
-        clip[j]=r[0]*at[0]+r[1]*(at[1]+.65f)+r[2]*at[2]+r[3];
-    }
-    float z=clip[3];
-    return z>.05f && z<45 && fabsf(clip[0])<.42f+.045f*z && fabsf(clip[1])<1.15f+.065f*z;
-}
-
 static inline WildSet wild_select(const WildView *v, const float *player, const WildEntry *pool, int count) {
     WildSet out = {0};
     float ranks[WILD_MAX];
@@ -329,10 +317,9 @@ static inline bool wild_request_read(WildEntry *e, const uint8_t *b, int n, uint
 #define WILD_REGISTRY 1024
 typedef struct {
     WildEntry entry;
-    uint64_t touched, native_ms, owner, expires, particle;
+    uint64_t touched, native_ms, owner, expires;
     uint32_t report_stamp;
-    uint16_t move_id, event;
-    uint8_t phase, stage;
+    uint8_t phase;
     float home[3];
 } WildSlot;
 typedef struct {
@@ -376,33 +363,24 @@ static inline WildSlot *wild_reserve(WildRegistry *r, WildEntry hint, uint64_t m
 
 // Field observations carry no actor pointers, asset paths or arbitrary
 // audio names. The host decides which observation can change a given slot.
-enum { WILD_ROAM, WILD_NOTICE, WILD_BATTLE };
+enum { WILD_ROAM, WILD_NOTICE, WILD_ALERT, WILD_AGGRO, WILD_BATTLE };
+enum { WILD_NO_CATCH = 1, WILD_ATTACK = 2 };
+static inline unsigned wild_expiry(uint8_t phase) {
+    return phase == WILD_BATTLE ? 1200 : 800;
+}
 enum { WILD_HIT = 100, WILD_DOWN };
-#define WILD_EVENT_BYTES 58
+#define WILD_EVENT_BYTES 54
 typedef struct {
-    uint64_t slot, seed, particle;
+    uint64_t slot, seed;
     float at[4];
     uint32_t stamp;
     uint16_t move_id, event;
     uint8_t phase, stage, gait, action;
+    uint8_t ui, meter, state, flags;
 } WildEvent;
 
-// Audio posts and particle starts are independent native callbacks. Preserve
-// both sequence numbers in the same 16 bits and reserve zero for no cue.
-static inline uint8_t wild_next_cue(uint8_t id) {
-    return id == 255 ? 1 : id + 1;
-}
-
-enum { WILD_SOUND_START = 1, WILD_EFFECT_START = 2 };
-static inline unsigned wild_new_cues(uint16_t previous, const WildEvent *e) {
-    if (e->phase != WILD_BATTLE) return 0;
-    unsigned changed = previous ^ e->event;
-    return ((changed & 255) && e->stage ? WILD_SOUND_START : 0) |
-           ((changed >> 8) && e->particle ? WILD_EFFECT_START : 0);
-}
-
-static inline int wild_event_write(uint8_t *b, const WildEvent *e, uint32_t area, bool host) {
-    memcpy(b, host ? "W5" : "V5", 2);
+static inline int wild_event_write(uint8_t *b, const WildEvent *e, uint32_t area, bool direct) {
+    memcpy(b, direct ? "A6" : "V6", 2);
     memcpy(b+2,&area,4);
     memcpy(b+6,&e->stamp,4);
     memcpy(b+10,&e->slot,8);
@@ -414,12 +392,15 @@ static inline int wild_event_write(uint8_t *b, const WildEvent *e, uint32_t area
     b[47]=e->stage;
     b[48]=e->gait;
     b[49]=e->action;
-    memcpy(b+50,&e->particle,8);
+    b[50]=e->ui;
+    b[51]=e->meter;
+    b[52]=e->state;
+    b[53]=e->flags;
     return WILD_EVENT_BYTES;
 }
 
-static inline bool wild_event_read(WildEvent *out, const uint8_t *b, int n, uint32_t area, bool host) {
-    if (n != WILD_EVENT_BYTES || !area || memcmp(b, host ? "W5" : "V5", 2) || memcmp(b+2,&area,4))
+static inline bool wild_event_read(WildEvent *out, const uint8_t *b, int n, uint32_t area, bool direct) {
+    if (n != WILD_EVENT_BYTES || !area || memcmp(b, direct ? "A6" : "V6", 2) || memcmp(b+2,&area,4))
         return false;
     WildEvent e = {0};
     memcpy(&e.stamp,b+6,4);
@@ -432,24 +413,29 @@ static inline bool wild_event_read(WildEvent *out, const uint8_t *b, int n, uint
     e.stage=b[47];
     e.gait=b[48];
     e.action=b[49];
-    memcpy(&e.particle,b+50,8);
-    if (!e.slot || e.phase > WILD_BATTLE || e.move_id > 850 || e.stage > WILD_DOWN ||
-        (e.phase != WILD_BATTLE && (e.move_id || e.stage || e.event || e.particle))) return false;
+    e.ui=b[50];
+    e.meter=b[51];
+    e.state=b[52];
+    e.flags=b[53];
+    if (direct != (e.phase != WILD_ROAM) || e.ui > 2 || e.meter > 100 || e.state > 6 || (e.flags & ~3) ||
+        (!e.phase && (e.ui || e.meter || e.state || e.flags || e.event))) return false;
+    if (!e.slot || !e.seed || e.phase > WILD_BATTLE || e.move_id > 850 || e.stage > WILD_DOWN ||
+        (e.phase != WILD_BATTLE && (e.move_id || e.stage || e.event))) return false;
     for (int i = 0; i < 4; ++i) if (!(fabsf(e.at[i]) <= (i==3 ? 3.142f : 10000))) return false;
     *out = e;
     return true;
 }
 
-// An optional bounded B3 slot-zero rig follows only a battle observation.
+// An optional bounded B3 slot-zero rig follows a battle or field attack.
 // The receiving slot and species always come from the registered actor.
 #define WILD_POSE_BYTES 384
 static inline bool wild_observation_read(WildEvent *e, RigState *pose, const uint8_t *b,
-                                         int n, uint32_t area, bool host) {
+                                         int n, uint32_t area, bool direct) {
     if (n < WILD_EVENT_BYTES || n > WILD_EVENT_BYTES+WILD_POSE_BYTES ||
-        !wild_event_read(e,b,WILD_EVENT_BYTES,area,host)) return false;
+        !wild_event_read(e,b,WILD_EVENT_BYTES,area,direct)) return false;
     pose->count=0;
     if (n == WILD_EVENT_BYTES) return true;
-    if (e->phase!=WILD_BATTLE) return false;
+    if (e->phase < WILD_AGGRO) return false;
     WorldPartner slot[WORLD_PARTNERS]={{.species=1}};
     RigState tmp[WORLD_PARTNERS]={0};
     if (!rig_decode(tmp,slot,b+WILD_EVENT_BYTES,n-WILD_EVENT_BYTES,true)) return false;
@@ -471,24 +457,13 @@ static inline bool wild_observe(WildSlot *s, const WildEvent *e, uint64_t from,
     if (e->phase == WILD_ROAM && from && s->native_ms && ms < s->native_ms+800) return false;
     s->touched = ms;
     s->owner = from;
-    s->expires = ms + (e->phase == WILD_BATTLE ? 1200 : 800);
+    s->expires = ms + wild_expiry(e->phase);
     s->report_stamp = e->stamp;
     s->phase = e->phase;
-    s->stage = e->stage;
-    s->particle = e->particle;
-    s->event = e->event;
-    s->move_id = e->move_id;
     s->entry.move = e->gait;
     s->entry.action = e->action;
     memcpy(s->entry.mon.at,e->at,sizeof e->at);
     return true;
-}
-
-static inline WildEvent wild_snapshot(const WildSlot *s, uint32_t stamp) {
-    WildEvent e = {.slot=s->entry.slot,.seed=s->entry.seed,.stamp=stamp,.phase=s->phase,
-        .stage=s->stage,.event=s->event,.particle=s->particle,.move_id=s->move_id,.gait=s->entry.move,.action=s->entry.action};
-    memcpy(e.at,s->entry.mon.at,sizeof e.at);
-    return e;
 }
 
 static inline int wild_reply(uint8_t *b, const WildEntry *entry, uint32_t area, uint64_t ms) {
@@ -522,4 +497,37 @@ static inline int wild_bootstrap(uint8_t *b, WildSender *tx, const WildEntry *po
     int n = wild_encode(b, &fresh, &batch, area, ms);
     b[1] = '3';
     return n;
+}
+
+// Each particle instance owns a transform. Detached projectiles move
+// independently of the battler, and several instances can overlap.
+#define WILD_FX_HEADER 11
+#define WILD_FX_BYTES 36
+#define WILD_FX_COUNT 20
+typedef struct {
+    uint64_t key;
+    uint32_t id;
+    float pos[3], scale;
+    int16_t q[4];
+} WildFx;
+
+static inline void wild_fx_write(uint8_t *b, const WildFx *e) {
+    memcpy(b,&e->key,8);
+    memcpy(b+8,&e->id,4);
+    memcpy(b+12,e->pos,12);
+    memcpy(b+24,&e->scale,4);
+    memcpy(b+28,e->q,8);
+}
+
+static inline bool wild_fx_read(WildFx *e, const uint8_t *b, const float eye[3]) {
+    memcpy(&e->key,b,8);
+    memcpy(&e->id,b+8,4);
+    memcpy(e->pos,b+12,12);
+    memcpy(&e->scale,b+24,4);
+    memcpy(e->q,b+28,8);
+    if (!e->id || !e->key || !(wild_distance(e->pos,eye) < 90*90) ||
+        !(e->scale >= 0 && e->scale <= 10)) return false;
+    float norm=0;
+    for (int i=0; i<4; ++i) norm+=(float)e->q[i]*e->q[i];
+    return norm > 1.07e9f && norm < 1.08e9f;
 }

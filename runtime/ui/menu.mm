@@ -3571,7 +3571,7 @@ static void perfmon_draw(const ImVec2 &display, float scale) {
     }
 }
 
-static void draw_trainer_tags(const WorldTag *tags, int count, const WildNotice *marks, int nmarks, ImVec2 screen) {
+static void draw_trainer_tags(const WorldTag *tags, int count, ImVec2 screen) {
     float m[16], aspect;
     if (!pla_tag_camera(m, &aspect)) return;
     NetLobbyPlayer players[NET_LOBBY_MAX_PLAYERS];
@@ -3581,33 +3581,15 @@ static void draw_trainer_tags(const WorldTag *tags, int count, const WildNotice 
     float h = fminf(screen.y, screen.x/aspect), w = h*aspect;
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     ImFont *font = g_font ? g_font : ImGui::GetFont();
-    for (int i = -nmarks; i < count; ++i) {
-        const float *p = i < 0 ? marks[-i-1].at : tags[i].head;
+    for (int i = 0; i < count; ++i) {
+        const WorldTag &tag = tags[i];
+        const float *p = tag.head;
         auto row = [&](int j) { return m[j]*p[0] + m[j+1]*p[1] + m[j+2]*p[2] + m[j+3]; };
         float depth = row(12);
         if (!(depth > .05f)) continue;
         float x = row(0)/depth, y = row(4)/depth;
         if (!(fabsf(x) < 1 && fabsf(y) < 1)) continue;
         if (g_settings.mirror_mode) x = -x;
-        if (i < 0) {
-            if (depth > 60) continue;
-            x = (screen.x + w*x)*.5f;
-            y = (screen.y - h*y)*.5f;
-            float r = fmaxf(1.4f, h/295.f);
-            if (marks[-i-1].busy) {
-                dl->AddCircleFilled({x,y}, 4.6f*r, IM_COL32(35,25,30,215));
-                dl->AddCircle({x,y}, 4.5f*r, IM_COL32(255,237,210,230), 24, .65f*r);
-                for (int k : {-1,1})
-                    dl->AddLine({x-2.2f*r,y-k*2.2f*r}, {x+2.2f*r,y+k*2.2f*r},
-                                IM_COL32(255,95,73,255), 1.55f*r);
-                continue;
-            }
-            dl->AddRectFilled({x-7*r,y-3*r}, {x+7*r,y+3*r}, IM_COL32(30,34,49,202), 3*r);
-            for (int k = -1; k <= 1; ++k)
-                dl->AddCircleFilled({x+3.6f*r*k,y}, r, IM_COL32(255,249,223,255));
-            continue;
-        }
-        const WorldTag &tag = tags[i];
         const char *name = nullptr;
         int ms = -1;
         for (int j = 0; j < n; ++j) {
@@ -3653,10 +3635,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     bool race = race_overlay_wanted();  // (run timer, race seed hash: race_overlay.mm)
     bool flyin = pickup_flyin_wanted() && !open;  // (a silent pickup's card)
     WorldTag tags[PLA_WORLD_TAGS];
-    WildNotice marks[PLA_WILD_NOTICES];
-    int nmarks = !open && !kbd ? pla_wild_notices(marks) : 0;
     int ntags = !open && !kbd && g_settings.mp_name_tags ? pla_world_tags(tags) : 0;
-    if (!ntags && !nmarks && !render_needed(open, kbd, inv, trk, trkd, chaos, race, flyin) && !notice) {
+    if (!ntags && !render_needed(open, kbd, inv, trk, trkd, chaos, race, flyin) && !notice) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         g_ov_same = 0;  // (shown again: built afresh first)
         return;
@@ -3681,7 +3661,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         fps_note(now, io.DeltaTime);
         char rk[64];
         // (only the FPS counter and the run timer; input only reaches ImGui while the menu or the name entry is up)
-        if (!ntags && !nmarks && !open && !kbd && !inv && !trk && !trkd && !chaos && !flyin && !perfmon_get_mode() && race_overlay_key(rk, sizeof rk)) {
+        if (!ntags && !open && !kbd && !inv && !trk && !trkd && !chaos && !flyin && !perfmon_get_mode() && race_overlay_key(rk, sizeof rk)) {
             pthread_mutex_lock(&q_lock);
             bool events = !q_events.empty();
             pthread_mutex_unlock(&q_lock);
@@ -3738,7 +3718,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #endif
     ImGui::NewFrame();
 
-    if (ntags || nmarks) draw_trainer_tags(tags, ntags, marks, nmarks, io.DisplaySize);
+    if (ntags) draw_trainer_tags(tags, ntags, io.DisplaySize);
     perfmon_draw(io.DisplaySize, scale);
 
     if (notice) {  // menu_notice: a line at the bottom for a few seconds

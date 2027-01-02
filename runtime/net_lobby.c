@@ -376,7 +376,25 @@ static void world_queue_reset(void) {
     memset(g.world_relay_first, 0, sizeof g.world_relay_first);
 }
 
+// A6 observations and M6 effects carry an authenticated list of nearby
+// observers. The host keeps the existing relay fallback for missing routes,
+// without publishing a second copy or changing who sent the observation.
+static int world_for_peer(const uint8_t *data, int len, uint64_t uid) {
+    if (len < 2 || (memcmp(data, "A6", 2) && memcmp(data, "M6", 2))) return len;
+    unsigned count = data[len-1];
+    if (!count || count > 8 || len < 3 + (int)count * 8) return 0;
+    int payload = len - 1 - count * 8;
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t recipient;
+        memcpy(&recipient, data + payload + 8*i, 8);
+        if (recipient == uid) return payload;
+    }
+    return 0;
+}
+
 static void world_queue_push(uint64_t from, const uint8_t *data, uint16_t len) {
+    len = world_for_peer(data, len, g.instance_id);
+    if (!len) return;
     if (len > NET_WORLD_MAX) return;
     pthread_mutex_lock(&g_world_lock);
     int nxt = (g_world_q_tail + 1) % NET_WORLD_Q;
@@ -2729,6 +2747,7 @@ static void handle_direct_pkt(const struct sockaddr_in *from, uint8_t type, cons
             if (plain[0] == 'V') return;
             for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {  // (relay verified bytes to the other peers)
                 if (i == slot || !g.peers[i].active || !g.peers[i].authed) continue;
+                if (!world_for_peer(plain, (int)ct_len, g.peers[i].uid)) continue;
                 if (g.peers[i].direct_from[slot].uid == src_uid &&
                     t < g.peers[i].direct_from[slot].until) continue;
                 send_pkt(g.direct_sock, &g.peers[i].addr, type, p, len);
@@ -4202,13 +4221,15 @@ static bool send_world_packet(int kind, const uint8_t *data, int len, uint64_t r
     if (g.state == NET_STATE_HOSTING) {
         for (int i = 0; i < NET_LOBBY_MAX_PLAYERS; i++) {
             if (!g.peers[i].active || !g.peers[i].authed) continue;
+            if (!world_for_peer(data, len, g.peers[i].uid)) continue;
             send_pkt(g.direct_sock, &g.peers[i].addr, type, pkt, plen);
         }
     } else {
         struct sockaddr_in dst;
         for (int i = 0; i < g.player_count; i++) {
             if (g.players[i].is_self || g.players[i].is_host) continue;
-            if (peer_endpoint(g.players[i].uid, &dst)) send_pkt(g.direct_sock, &dst, type, pkt, plen);
+            if (world_for_peer(data, len, g.players[i].uid) && peer_endpoint(g.players[i].uid, &dst))
+                send_pkt(g.direct_sock, &dst, type, pkt, plen);
         }
         send_pkt(g.direct_sock, &g.host_addr, type, pkt, plen);
     }
